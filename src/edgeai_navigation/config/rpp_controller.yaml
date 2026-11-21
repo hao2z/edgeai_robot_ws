@@ -7,9 +7,9 @@ FollowPath:
   # 减小更贴合急弯但可能抖动；增大更平顺但可能切弯。自适应开启时调下方min/max/time。
   lookahead_dist: 0.6
   # ② 巡航速度，m/s：先验证路线，再逐步提速；仍受转弯减速和底盘限幅。
-  desired_linear_vel: 0.4
+  desired_linear_vel: 0.3
   # ③ 曲率减速半径阈值，m：实际转弯半径小于它时减速；增大可让更多弯道慢行。
-  regulated_linear_scaling_min_radius: 0.6
+  regulated_linear_scaling_min_radius: 1.5
 
   # ── 按需调整：U弯跳段、原地转向、末段慢行 ──
   # U弯跳到另一侧路径时检查此项：沿路径搜索最近点的范围，m；不是前视距离。
@@ -29,8 +29,8 @@ FollowPath:
   angular_disengage_threshold: 0.25
   forward_sampling_distance: 0.3
   # 对齐速度(rad/s)及角加速度(rad/s²)；启动时自动不超过公共速度平滑器对应边界。
-  rotate_to_heading_angular_vel: 0.9
-  max_angular_accel: 0.8
+  rotate_to_heading_angular_vel: 0.7
+  max_angular_accel: 0.7
   simulate_ahead_time: 1.5
   # 重规划后复查路径航向，避免单次TF缺口导致整个目标跳过对齐。
   rotate_to_heading_once: false

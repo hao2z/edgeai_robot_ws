@@ -8,7 +8,7 @@
     [switch]$DisableJointMapping,  # 显式关闭；兼容 Windows PowerShell 独立终端传参。
     [ValidateRange(30, 3600)][int]$Duration = 3600,
     [string]$Distro = 'Ubuntu-24.04',
-    [ValidateSet('simple', 'competition', 'midterm')][string]$Arena = 'competition',
+    [ValidateSet('simple', 'competition', 'midterm')][string]$Arena = 'midterm',
     # Leave empty to use the selected arena's manifest. Count 0 means infer from the list.
     [ValidatePattern('^(?:[0-9]+:(?:normal|cooperative)(?:,[0-9]+:(?:normal|cooperative))*)$')][string]$Targets = '',
     [ValidateRange(0, 50)][int]$TargetCount = 0,

@@ -47,6 +47,10 @@ def missing_targets(registry, required, require_confirmation=False):
     return [t for t in required if (t['id'], t['type']) not in valid]
 
 
+class SearchBudgetExhausted(RuntimeError):
+    category = 'search_budget_exhausted'
+
+
 class FleetSearchUnits(ExplorationUnits):
     task_name = 'find_targets'
     event_prefix = 'FLEET_SEARCH_'
@@ -69,6 +73,8 @@ class FleetSearchUnits(ExplorationUnits):
         self.visits = {r: 0 for r in self.robots}
         self.retry_goals = {r: [] for r in self.robots}
         self.started_ns = None
+        self.search_limit_reason = None
+        self.search_missing = None
         self.heading, self.spin = {}, {}
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.subscriptions.append(self.node.create_subscription(String, '/targets/estimates', self.targets, qos))
@@ -158,17 +164,24 @@ class FleetSearchUnits(ExplorationUnits):
         self.event('SWEEP_STARTED', robot=robot, goal=goal)
         return True
 
+    def invoke(self, op):
+        if op == 'record_search_result':
+            return self.record_search_result()
+        return super().invoke(op)
+
+    def exhaust_budget(self, reason):
+        self.search_limit_reason = reason
+        raise SearchBudgetExhausted(f'{reason}; missing {self.missing()}')
+
     def poll(self):
         self._advance()
         self.check_owner()
         if self.started_ns is None:self.started_ns = self.now_ns()
         if not self.missing():
-            self.cancel_all_navigation()
-            self.waiting_sweeps.clear()
             self.condition_complete = True
             return dict(complete=True)
         if (self.now_ns()-self.started_ns)/1e9 >= self.search.get('search_timeout_s',120.):
-            self.fail('Fleet target search simulation budget exhausted; missing '+str(self.missing()))
+            self.exhaust_budget('Fleet target search simulation budget exhausted')
         for robot, entry in self.pending.items():
             limit = (self.search.get('search_spin_timeout_s',30.) if entry['record']['kind']=='sweep'
                      else self.search.get('search_navigation_timeout_s',20.))
@@ -256,17 +269,31 @@ class FleetSearchUnits(ExplorationUnits):
             all(self.visits[r]>=self.search.get('search_max_positions',6) for r in self.robots)
             and not any(self.policy.eligibility(r,g,time.monotonic())!='exhausted'
                         for r in self.robots for g in self.retry_goals[r])):
-            self.fail('Fleet observation visit budgets exhausted; missing '+str(self.missing()))
+            self.exhaust_budget('Fleet target search visit budget exhausted')
         return dict(complete=False)
 
     def check_complete(self):
-        return dict(complete=self.condition_complete and not self.pending)
+        return dict(complete=self.condition_complete)
+
+    def record_search_result(self):
+        self.check_owner()
+        missing = self.missing()
+        if self.pending or (missing and not self.search_limit_reason):
+            self.fail('Search result is not ready for handover')
+        self.search_missing = missing
+        self.waiting_sweeps.clear()
+        self.success = True
+        self._save()
+        self.event('PARTIAL' if missing else 'COMPLETED', missing=missing, reason=self.search_limit_reason)
+        return dict(complete=True, missing=missing)
 
     def _save(self):
         super()._save()
         if not hasattr(self,'sweep_attempts'):return
         path=self.directory/'target-search-result.json'
         data=json.loads(path.read_text())
-        data.update(required_targets=self.c['required_targets'], missing=self.missing(),
+        missing = self.missing() if self.search_missing is None else self.search_missing
+        data.update(required_targets=self.c['required_targets'], missing=missing,
+                    all_targets_localized=not missing, search_limit_reason=self.search_limit_reason,
                     search_attempts=self.assignments, sweeps=self.sweep_attempts, visits=self.visits)
         tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(data,indent=2));tmp.replace(path)

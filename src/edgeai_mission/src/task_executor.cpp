@@ -167,6 +167,7 @@ int main(int argc,char ** argv)
           n->reason.clear();finished=false;okay=false;begin=Clock::now();
           fs::remove(n->directory/("task-"+n->task+"-worker-result.json"));
           if(n->task=="explore") {fs::remove(n->directory/"exploration-result.json");}
+          if(n->task=="find_targets") {fs::remove(n->directory/"target-search-result.json");}
           n->worker.launch({"python3","-u",n->c.at("unit_worker_script").get<std::string>(),
               "--task",n->task,"--config",n->config.string()},n->directory/(n->task=="explore"?"fleet-exploration.log":n->task=="find_targets"?"target-search.log":n->task=="s1"?"rescue.log":"cooperative.log"));
           writeJson(n->directory/("task-"+n->task+"-worker-process.json"),{{"pid",n->worker.pid},{"start_ticks",processStart(n->worker.pid)}});

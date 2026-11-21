@@ -354,7 +354,7 @@ class TaskUnits(unittest.TestCase):
 
     def test_c1_missing_target_has_explicit_reason(self):
         u=self.joint();u.node.c['target_id']=2
-        with self.assertRaisesRegex(UnitFailure,'C1 target not localized'):
+        with self.assertRaisesRegex(UnitFailure,'Cooperative target not localized'):
             u.joint_target(dict(frame_id='map',targets=[]))
 
     def test_dispatches_both_without_waiting_for_first_result(self):

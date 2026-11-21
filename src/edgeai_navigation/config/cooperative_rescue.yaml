@@ -17,17 +17,27 @@ navigation_retries: 2
 preplan_recovery:  # 预规划起点占据时由C1任务树调用；成功后必须重新验路。
   enabled: true
   speed_mps: 0.03
-  time_allowance_s: 8.0  # 单个Nav2行为的仿真秒上限。
+  time_allowance_s: 10.0  # 单个Nav2行为的仿真秒上限。
   action_timeout_s: 24.0  # 墙钟；避免低仿真倍率提前取消动作。
   min_progress_m: 0.01
   min_progress_rad: 0.05
   motions:  # 全任务内按车保留尝试历史；每个候选最多一次，服务器检查碰撞。
     - {kind: spin, angle_rad: 0.35}
     - {kind: spin, angle_rad: -0.35}
+    - {kind: spin, angle_rad: 0.60}
+    - {kind: spin, angle_rad: -0.60}
     - {kind: backup, distance_m: -0.05}
     - {kind: forward, distance_m: 0.05}
     - {kind: escape, distance_m: -0.05}
     - {kind: escape, distance_m: 0.05}
+    - {kind: escape, distance_m: -0.02}
+    - {kind: escape, distance_m: 0.02}
+    - {kind: escape, distance_m: -0.10}
+    - {kind: escape, distance_m: 0.10}
+    - {kind: escape, distance_m: -0.15}
+    - {kind: escape, distance_m: 0.15}
+    - {kind: escape, distance_m: -0.20}
+    - {kind: escape, distance_m: 0.20}
 rescue_repair_rounds: 3  # 导航成功但救援距离或朝向不达标：重新停车的重试上限
 radius_m: 0.70
 dwell_s: 10.0  # 两机同时满足距离、朝向和停车条件的连续仿真时间

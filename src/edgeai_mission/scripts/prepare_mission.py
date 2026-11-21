@@ -36,8 +36,7 @@ def mission_targets(targets_file, cooperative, selection='', count=0):
 
 
 def prepare(root, directory, rescue, map_basename, duration, cooperative, backend, rescue_enabled=True,
-            part='integrated', robots_file=None, *, targets_file, target_selection='', target_count=0):
-    if part not in ('integrated','part1'):raise ValueError('Unsupported mapping mission part')
+            *, robots_file=None, targets_file, target_selection='', target_count=0):
     root, directory = Path(root).resolve(), Path(directory).resolve()
     nav = yaml.safe_load((directory/'nav2-runtime.yaml').read_text())
     radii = []
@@ -105,12 +104,10 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
     for name in ('explore','find_targets','s1','c1'):shutil.copyfile(source/'tasks'/f'{name}.xml',trees/f'{name}.xml')
     assignment=yaml.safe_load((source/'exploration.yaml').read_text()) or {}
     shutil.copyfile(source/'integrated.xml',trees/'integrated.xml')
-    if part=='part1':
-        shutil.copyfile(source/'midterm_part1.xml',trees/'midterm_part1.xml')
     settings = dict(project_root=str(root), directory=str(directory), map_basename=str(Path(map_basename).resolve()),
                     joint_mapping=os.environ.get('EDGEAI_JOINT_MAPPING')=='true',
                     fleet=fleet,
-                    post_mapping_localization=part=='integrated',
+                    post_mapping_localization=True,
                     localization_worker_script=str(root/'src/edgeai_mission/scripts/mission_localization.py'),
                     localization=localization,
                     initial_pose_seed=os.environ.get('EDGEAI_JOINT_MAPPING')!='true',
@@ -123,7 +120,7 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
                     initial_relative_pose=relative_pose,
                     # Preserve existing stage budgets in this migration. A competition-wide timer is still pending.
                     wall_timeout_s=float(duration)+2*float(c['wall_timeout_s'])+(float(coop['wall_timeout_s']) if cooperative else 0.)
-                        +(localization['startup_attempts']*localization['startup_timeout_s'] if part=='integrated' else 0.),
+                        +localization['startup_attempts']*localization['startup_timeout_s'],
                     task_wall_timeout_s=dict(explore=float(duration),find_targets=float(c['wall_timeout_s']),s1=float(c['wall_timeout_s']),c1=float(coop['wall_timeout_s'])),
                     task_attempts=dict(explore=1,s1=int(c.get('rescue_max_retries',2))+1,c1=int(coop.get('rescue_repair_rounds',3))+1),
                     task_navigation_attempts=dict(explore=1,s1=int(c.get('navigation_max_retries',2))+1,c1=int(coop.get('navigation_retries',2))+1),
@@ -132,8 +129,7 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
                     target_count=len(required_targets), required_targets=required_targets,
                     target_observation_require_confirmation=c.get('require_confirmation',False),
                     task_trees={task:str(trees/f'{task}.xml') for task in ('explore','find_targets','s1','c1')},
-                    tree=str(trees/('midterm_part1.xml' if part=='part1' else 'integrated.xml')),
-                    demonstration_part=part)
+                    tree=str(trees/'integrated.xml'))
     (directory/'mission-runtime.json').write_text(json.dumps(settings, indent=2))
     return settings
 
@@ -144,11 +140,10 @@ if __name__ == '__main__':
     p.add_argument('--duration',type=float,required=True)
     p.add_argument('--cooperative',choices=('true','false'),required=True)
     p.add_argument('--rescue-enabled',choices=('true','false'),default='true')
-    p.add_argument('--part',choices=('integrated','part1'),default='integrated')
     p.add_argument('--robots-file', type=Path)
     p.add_argument('--targets-file', type=Path, required=True)
     p.add_argument('--targets', default=os.environ.get('EDGEAI_TARGETS', ''))
     p.add_argument('--target-count', type=int, default=os.environ.get('EDGEAI_TARGET_COUNT', '0'))
     a=p.parse_args()
     prepare(a.root,a.directory,a.rescue,a.map,a.duration,a.cooperative=='true',a.backend,a.rescue_enabled=='true',
-            a.part,a.robots_file,targets_file=a.targets_file,target_selection=a.targets,target_count=a.target_count)
+            robots_file=a.robots_file,targets_file=a.targets_file,target_selection=a.targets,target_count=a.target_count)

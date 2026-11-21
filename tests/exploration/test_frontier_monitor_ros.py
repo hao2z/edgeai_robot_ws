@@ -126,7 +126,15 @@ class FrontierMonitorROS(unittest.TestCase):
         state['blocked'] = False
         wait(lambda: latest(1, True, True), 'reachable free-neighbor endpoints')
         snapshot = records[1][-1]
+        self.assertTrue(any(len(candidate['approaches']) > 1 for candidate in snapshot['candidates']))
         for candidate in snapshot['candidates']:
+            approaches = candidate['approaches']
+            self.assertLessEqual(len(approaches), 3)
+            self.assertEqual(approaches[0], {k: candidate[k] for k in ('x', 'y')})
+            for i, approach in enumerate(approaches):
+                self.assertLess(approach['x'], 2.)
+                for prior in approaches[:i]:
+                    self.assertGreaterEqual(math.hypot(approach['x']-prior['x'], approach['y']-prior['y']), .20)
             self.assertTrue(all(math.isfinite(candidate[key]) for key in ('x', 'y')))
             self.assertGreater(candidate['size'], 0)
             x, y = (math.floor((candidate[key]+2.)/.1) for key in ('x', 'y'))

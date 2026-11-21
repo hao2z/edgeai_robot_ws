@@ -47,7 +47,7 @@ class Units:
                 from edgeai_tasks.mission_fleet import validate_fleet
                 validate_fleet(c['fleet'])
                 if len(c['fleet']['task_robots'].get('c1',[]))!=2:
-                    raise ValueError('C1 requires two assigned and localized robots')
+                    raise ValueError('Cooperative-target rescue requires two assigned and localized robots')
             from edgeai_tasks.cooperative_rescue import CooperativeRescue
             from edgeai_tasks.cooperative_policy import JointDwell
             settings_path = self.directory/'cooperative-rescue-config.yaml'
@@ -79,7 +79,7 @@ class Units:
         target=next((t for t in registry.get('targets',[]) if t.get('id')==self.node.c['target_id']
                      and t.get('type')=='cooperative' and t.get('yaw') is not None),None)
         if registry.get('frame_id')!='map' or target is None:
-            raise UnitFailure('C1 target not localized; camera search required')
+            raise UnitFailure('Cooperative target not localized; camera search required')
         return target
 
     def cancel_navigation(self,all_robots=False,shutting_down=False,robots=None):
@@ -231,7 +231,7 @@ class Units:
                                             sample_time_s=stamp/1e9,sample_age_s=age)
             if stamp==self.last_sample:return dict(complete=False,needs_correction=False)
             distances=[];yaw_errors=[];poses=[];reasons=[];waiting=[]
-            if not n.target_ready:waiting.append('C1 estimate unavailable')
+            if not n.target_ready:waiting.append('Cooperative target estimate unavailable')
             for ns in ('robot1','robot2'):
                 p=n.tf_pose(ns+'/base_footprint',Time(nanoseconds=stamp))
                 poses.append(list(p))
@@ -375,7 +375,7 @@ class Units:
                 # Peer motion invalidates parking locks and the dwell window.
                 self.selected=None;self.arrived.clear();self.reset_dwell()
                 return dict(complete=True)
-        raise UnitFailure('No confirmed peer blockage released; retry C1 parking normally')
+        raise UnitFailure('No confirmed peer blockage released; retry cooperative parking normally')
 
     def record_success(self):
         n=self.node
@@ -491,6 +491,7 @@ def main():
     elif a.task in ('explore','find_targets'):
         operations=['acquire','poll','dispatch','check_complete','cancel_all_navigation',
                     'record_success','refresh_frontier_goals']
+        if a.task=='find_targets':operations.append('record_search_result')
     else:
         operations=['cancel_navigation','cancel_all_navigation','dispatch_navigation',
                     'poll_navigation','check_rescue','record_success','handover',

@@ -1,7 +1,7 @@
 """Shared names for mission events in the terminal and RViz."""
 from language import localize
 
-TASKS = dict(explore='双机协同探索', find_targets='搜寻全部救援目标', s1='S1 单机救援', c1='C1 双机救援')
+TASKS = dict(explore='双机协同探索', find_targets='搜寻全部救援目标', s1='单目标救援', c1='协作目标救援')
 UNITS = dict(
     poll='汇总双方导航结果', refresh_frontier_goals='检查前沿更新',
     poll_yield='检查让路进展', diagnose_blockage='诊断空闲车阻挡',
@@ -14,10 +14,10 @@ UNITS = dict(
     inside_rescue_region='核对救援范围', check_rescue='检查救援条件与停留时间',
     correct='微调救援位姿', handover='切换共享地图', wait_navigation_ready='等待双机导航就绪',
     localize='激光定位', activate_localization='启动共享地图与双车定位', reset_localization='重置失败的定位启动',
-    prepare_target='核对 C1 位置', select_parking='选择双机停车点',
+    prepare_target='核对协作目标位置', select_parking='选择双机停车点',
     select_parking_locked='重新选择未到位车辆的停车点', record_success='记录任务成功',
     quiesce='结束探索动作', save_map='保存地图', mapping_supplement='补充建图',
-    cancel_navigation='取消导航', cancel_all_navigation='取消双机导航')
+    cancel_navigation='取消导航', cancel_all_navigation='取消双机导航', record_search_result='记录搜寻结果')
 PHASES = dict(
     STARTING='启动任务调度', WAITING_EXPLORATION='等待探索器就绪', EXPLORING='探索建图',
     FRONTIERS_EXHAUSTED='暂时没有可用前沿', MAPPING_FRONTIER_AVAILABLE='重新发现可用前沿',
@@ -53,6 +53,9 @@ def _mission_description(data):
         return f'开始阶段：{unit}'
     if phase in ('TASK_FINISHED', 'STAGE_FINISHED', 'RESULT'):
         subject = task or unit or '整轮任务'
+        if data.get('success') is True and data.get('missing_targets'):
+            ids = ', '.join(str(target['id']) for target in data['missing_targets'])
+            return f'{subject} · 已结束，未定位目标 ID {ids}'
         result = '成功' if data.get('success') is True else '失败'
         return f'{subject} · {result}'+(f'：{reason}' if reason and result == '失败' else '')
     label = PHASES.get(phase, '')

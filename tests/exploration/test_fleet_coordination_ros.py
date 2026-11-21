@@ -29,7 +29,7 @@ from peer_yield_server import PeerYieldServer
 
 
 class FleetCoordinationROS(unittest.TestCase):
-    def exercise(self, reject_yield=False, replace_frontier=False, shared_only=False):
+    def exercise(self, reject_yield=False, replace_frontier=False, shared_only=False, switch_approach=False):
         rclpy.init()
         peer=rclpy.create_node('fleet_coordination_test')
         yield_node=PeerYieldServer(dict(max_data_age_s=.5,yielding=dict(enabled=True,
@@ -85,6 +85,14 @@ class FleetCoordinationROS(unittest.TestCase):
                 p=handle.request.pose.pose.position
                 received.append((r,p.x,p.y))
                 result=NavigateToPose.Result()
+                if switch_approach:
+                    if len(received) == 1:
+                        result.error_code = 208
+                        handle.abort()
+                    else:
+                        done = True
+                        handle.succeed()
+                    return result
                 if replace_frontier:
                     if len(received)==1:
                         states[r]['phase']='ACTIVE'
@@ -154,6 +162,9 @@ class FleetCoordinationROS(unittest.TestCase):
                 publishers[robot].publish(String(data=json.dumps(states[robot])))
                 source='robot2' if shared_only else 'robot1'
                 goals=[] if done or robot!=source else [dict(x=4.45,y=6.05,size=20.)]
+                if switch_approach and goals:
+                    goals[0].update(frontier_anchor=dict(x=4.45,y=6.05),
+                                    approaches=[dict(x=4.45,y=6.05),dict(x=4.15,y=6.05)])
                 if replace_frontier and received and goals:
                     # Inside the old goal's .7m reservation, so another idle
                     # car cannot take the replacement before cancellation.
@@ -172,6 +183,9 @@ class FleetCoordinationROS(unittest.TestCase):
                     task_trees=dict(explore=str(ROOT/'src/edgeai_mission/config/tasks/explore.xml')),
                     exploration_assignment=dict(completion_hold_s=.2,failure_cooldown_s=.1,max_navigation_attempts=2,
                         max_retry_rounds=1,settle_s=.1))
+                if switch_approach:
+                    config['exploration_assignment'].update(
+                        max_navigation_attempts=1, max_retry_rounds=2, failure_cooldown_s=60.)
                 if replace_frontier:
                     config['exploration_assignment'].update(
                         frontier_update_hold_s=.2,frontier_min_navigation_s=.2,frontier_match_radius_m=.3)
@@ -203,7 +217,11 @@ class FleetCoordinationROS(unittest.TestCase):
                     self.assertTrue(all(s['mode']=='STOPPED' for s in states.values()),evidence)
                     saved=json.loads((directory/'exploration-result.json').read_text())
                     self.assertTrue(saved['success'])
-                    if replace_frontier:
+                    if switch_approach:
+                        self.assertEqual(received, [('robot1',4.45,6.05),('robot1',4.15,6.05)],evidence)
+                        self.assertEqual([a['state'] for a in saved['assignments']], ['FAILED','SUCCEEDED'])
+                        self.assertTrue(saved['assignments'][1]['goal']['frontier_approach_changed'])
+                    elif replace_frontier:
                         self.assertEqual([(r,round(x,2)) for r,x,y in received],
                                          [('robot1',4.45),('robot1',3.95)],evidence)
                         self.assertGreaterEqual(first_terminal_at-canceled_at,.4)
@@ -236,6 +254,10 @@ class FleetCoordinationROS(unittest.TestCase):
 
     def test_robot1_uses_robot2_frontiers_and_shared_updates(self):
         self.exercise(replace_frontier=True,shared_only=True)
+
+
+    def test_planner_failure_switches_coordinates_before_cooldown(self):
+        self.exercise(switch_approach=True)
 
 
 if __name__=='__main__':

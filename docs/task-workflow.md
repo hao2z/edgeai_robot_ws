@@ -2,19 +2,19 @@
 
 代码归属见[模块边界](module-boundaries.md)。救援与搜寻编排安装为`edgeai_tasks`，候选计算安装为`edgeai_search`；布局变更后需重新构建。
 
-更新：2026-11-11。默认流程为建图并找到全部必需目标→冻结地图→顶层定位接管→S1→C1。按固定规则调度；Shell负责启动和清理，不决定下一救援阶段。
+默认流程为建图、搜寻、保存地图、定位接管，再对已定位目标执行单目标救援和协作目标救援。搜寻预算用尽后交接已定位目标，并记录未定位的 ID。任务树按固定规则调度，Shell 负责进程启动和清理。
 
-2026-11-11 新增 `-JointMapping` / `--joint-mapping`：第一任务改为两机同时探索同一张公共 SLAM 地图，完成后确认两机停止，再沿用原有补搜目标、S1 和 C1 任务树。初始双边激光配准与双方入图是启动关卡；建图面积和目标完整性仍由协调树检查。公共 SLAM 故障或状态断流会终止本轮，不继续用失效定位派发任务。建图任务完成后，顶层先读取最终位姿并启用 AMCL，复用已有导航进程；S1/C1 全程保留激光定位，详见[联合建图](joint-mapping.md)。
+使用 `-JointMapping` / `--joint-mapping` 时，两机同时探索同一张公共 SLAM 地图。初始激光配准和双方入图通过后开始建图，面积达标后结束探索并进入搜寻。公共 SLAM 故障或状态断流会终止本轮。救援前，顶层读取最终位姿、启用 AMCL 并复用已有导航进程。两个救援任务共用这次定位接管。详见[联合建图](joint-mapping.md)。
 
 联合探索现由独立任务层节点 `fleet_exploration_coordinator` 分配前沿；两个探索器只计算候选。任务树管理单车终态、超时、有限重试及空闲车让路，顶层仅调用任务和检查阶段门槛。详细边界、诊断局限及尚未接入让路的其他任务见[任务层协调](fleet-task-coordination.md)。
 
 | 层级 | 定义位置 | 职责 |
 |---|---|---|
-| 总任务 | `src/edgeai_mission/config/integrated.xml` | 执行第一任务、S1成功后启动C1 |
+| 总任务 | `src/edgeai_mission/config/integrated.xml` | 执行建图和搜寻，按已定位目标的类型派发救援 |
 | 第一任务 | integrated.xml中的MappingAndTargetSearch、tasks/find_targets.xml | 无前沿后检查已知面积、不足则换位重启探索、按活动车辆分配观察点补搜缺失目标、保存输出 |
-| S1救援（单机/多机共用） | `src/edgeai_mission/config/tasks/s1.xml` | 共用分配规则选任一空闲车及停车点；失败换点/换车，必要时让路；复用 S1 修正与判定 |
+| 单目标救援 | `src/edgeai_mission/config/tasks/s1.xml` | 给空闲机器人分配目标与停车点，处理失败重分配和末端修正 |
 | 定位接管 | `integrated.xml` 的 `EnableLocalization`、`scripts/mission_localization.py` | 顶层持有定位进程、有限启动重试、收敛后放行、退出即取消后续任务 |
-| 双机救援 | `src/edgeai_mission/config/tasks/c1.xml` | 复用定位（不重复收敛）、就绪复查、双位选择、并发导航、共同停留、重选 |
+| 协作目标救援 | `src/edgeai_mission/config/tasks/c1.xml` | 复用定位、检查就绪、选择停车点、并发导航、检查共同停留 |
 | 任务接口 | `src/edgeai_mission/action/ExecuteTask.action`、`src/task_executor.cpp` | 可反馈、可取消的S1/C1任务执行 |
 | 单位适配 | `src/edgeai_mission/scripts/task_units.py` | 计算、派发、轮询、一次判定；复用navigation算法 |
 | 每次导航 | `src/edgeai_navigation/config/behavior_trees/explore_recovery.xml` | 规划、控制与恢复；两机及各到位策略保留共同恢复入口 |
@@ -64,7 +64,7 @@ ros2 service call /mission/stop std_srvs/srv/Trigger '{}'
 
 2026-11-11停留判定修复：C1的短暂TF/时钟回调错序只等待数据，不立即否定已有停留证据；等待期间不推进计时。距最后有效采样超过`max_data_age_s`、时钟回退或实际距离/朝向/停车/定位条件不合格仍清零。`WAITING_DATA`新增原因、样本年龄和`dwell_retained`，避免静默重置。S1真值核验使用任务结束采样时间前的10秒窗口，边界用相邻真值插值；最多等待3墙钟秒补齐末端审计记录，不把停留前转向纳入核验，不改变导航或任务判据。
 
-建图成员、定位成员及任务成员分别写入 `mission-runtime.json` 的 `fleet`。单车建图是 `mapping_robots=[robot1]`，不限制 C1 的两车参与；非建图车从固定初始相对位姿和自身里程计获得先验，再通过 AMCL 收敛。双车建图则直接采用双方最终 SLAM 位姿。C1 不再发布初值、保存地图、关闭 SLAM 或启停定位。定位启动次数及预算在 `src/edgeai_mission/config/localization.yaml`；收敛阈值沿用 `cooperative_rescue.yaml`。独立 Part2 由它的静态地图入口预先准备定位，任务层接口一致。当前机器人适配器支持 robot1/robot2，配置成员并不表示已支持任意数量实体。
+建图成员、定位成员及任务成员分别写入 `mission-runtime.json` 的 `fleet`。单车建图时也可由两车协作救援，非建图车从初始相对位姿和自身里程计获得先验，再通过 AMCL 收敛。双车建图直接采用双方最终 SLAM 位姿。顶层负责地图保存、初始位姿和定位生命周期。定位启动次数及预算在 `src/edgeai_mission/config/localization.yaml`，收敛阈值在 `cooperative_rescue.yaml`。当前适配器支持 robot1 和 robot2。
 
 定位生命周期按命名空间管理：根 `/shared_localization_manager` 管理公共
 `map_server` 与机器人1的 `amcl`，`/robot2/localization_manager` 管理本命名空间的

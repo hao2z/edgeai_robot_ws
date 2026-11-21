@@ -40,7 +40,14 @@ class GoalTrees(unittest.TestCase):
                 planner_help=tree.findall('.//WouldAPlannerRecoveryHelp')
                 self.assertEqual(len(planner_help),2)
                 self.assertIsNotNone(tree.find('.//PlannerStartOccupied'))
-                self.assertEqual(tree.find('.//ScriptCondition').get('code'),'compute_path_error_code == 0')
+                guards = {condition.get('code') for condition in tree.findall('.//ScriptCondition')}
+                self.assertIn('compute_path_error_code == 0', guards)
+                recovery = tree.find(".//RecoveryNode[@name='NavigateRecovery']")
+                self.assertEqual(recovery.get('number_of_retries'), '1' if policy == 'frontier' else '5')
+                self.assertEqual('compute_path_error_code == 207 || compute_path_error_code == 208' in guards,
+                                 policy == 'frontier')
+                self.assertEqual('compute_path_error_code != 207 && compute_path_error_code != 208' in guards,
+                                 policy == 'frontier')
                 for tag in ('BackUp','Spin','RecoveryNode','ClearEntireCostmap'):
                     self.assertEqual(len(tree.findall('.//'+tag)),len(ET.parse(source).findall('.//'+tag)))
 

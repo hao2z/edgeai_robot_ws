@@ -5,7 +5,7 @@ max_candidate_age_s: 1.5
 frontier_match_radius_m: 0.6  # 旧目标附近仍有候选则继续，容忍前沿投影点漂移。
 frontier_update_hold_s: 1.0  # 墙钟；多个新鲜快照连续不含旧前沿后取消；断流不触发。
 frontier_min_navigation_s: 4.0  # 墙钟；下发后至少保留这么久，避免频繁换点。
-max_navigation_attempts: 2  # 同一候选的失败尝试上限；Nav2内部恢复独立执行。
+max_navigation_attempts: 1  # 每车每个前沿区域一轮的失败上限，主点和备选共用。
 failure_cooldown_s: 6.0
 max_retry_rounds: 2
 arrival_cooldown_s: 2.0  # 到达后留出地图更新时间，避免反复下发同一近点。

@@ -27,7 +27,7 @@ ROOT=Path(__file__).resolve().parents[2]
 
 class FleetRescueROS(unittest.TestCase):
     def exercise(self, fail_first=False, correction=False, fail_all=False, target_update=False, start_occupied=False,
-                 multiple=False, partial=False):
+                 multiple=False, partial=False, missing=False, update_fallback=False):
         # Separate participants and action/service discovery between cases.
         domain=205+sorted(unittest.defaultTestLoader.getTestCaseNames(type(self))).index(self._testMethodName)
         rclpy.init(domain_id=domain)
@@ -104,8 +104,13 @@ class FleetRescueROS(unittest.TestCase):
                     c['required_targets'] = [dict(id=t['id'], type=t['type']) for t in targets]
                     settings['dwell_s'] = .8
                     (d/'rescue-config.yaml').write_text(yaml.safe_dump(settings))
+                if missing:
+                    (d/'target-search-result.json').write_text(json.dumps(
+                        dict(success=True, missing=[dict(id=3,type='normal')])))
                 if partial:
                     c.update(cooperative=True, post_mapping_localization=True)
+                if update_fallback:
+                    c['single_rescue_assignment']['assignment_timeout_s'] = .25
                 config=d/'config.json';config.write_text(json.dumps(c))
                 binary=Path(get_package_prefix('edgeai_mission'))/'lib/edgeai_mission/task_executor'
                 action='/mission/tests/'+d.name.replace('-','_')+'/execute'
@@ -134,24 +139,34 @@ class FleetRescueROS(unittest.TestCase):
                         self.assertFalse((d/'rescue-result.json').exists())
                     elif multiple:
                         result = json.loads((d/'rescue-result.json').read_text())
-                        self.assertEqual(result['success'], not partial)
-                        self.assertEqual({t['target_id'] for t in result['target_results']}, {1} if partial else {1,3})
-                        if partial:
+                        self.assertEqual(result['success'], not (partial or missing))
+                        self.assertEqual({t['target_id'] for t in result['target_results']}, {1} if partial or missing else {1,3})
+                        if partial or missing:
                             self.assertEqual([t['target_id'] for t in result['skipped_targets']], [3])
+                            if missing:
+                                self.assertEqual(result['skipped_targets'][0]['category'],'not_localized')
+                                self.assertEqual({a['goal']['target_id'] for a in history['assignments']}, {1})
                         else:
                             assignments = history['assignments']
                             self.assertEqual({a['robot'] for a in assignments}, {'robot1','robot2'})
                             self.assertLess(abs(peers['robot1'].calls[0][0]-peers['robot2'].calls[0][0]), .8)
                     else:
                         result=json.loads((d/'rescue-result.json').read_text())
-                        robot='robot1' if fail_first else 'robot2'
+                        robot='robot1' if fail_first or update_fallback else 'robot2'
                         self.assertEqual(result['robot'],robot,evidence)
                         self.assertEqual(result['success_evidence']['robots'][0]['robot'],robot)
-                        self.assertEqual(len(history['failures']),1 if fail_first else 0,evidence)
-                        self.assertEqual(len(peers['robot2'].calls),2 if target_update else 1)
-                        self.assertEqual(len(peers['robot1'].calls),1 if fail_first else 0)
+                        self.assertEqual(len(history['failures']),1 if fail_first or update_fallback else 0,evidence)
+                        self.assertEqual(len(peers['robot2'].calls),2 if target_update and not update_fallback else 1)
+                        self.assertEqual(len(peers['robot1'].calls),1 if fail_first or update_fallback else 0)
                         if correction:self.assertTrue(peers['robot2'].spin_calls,evidence)
                         if target_update:self.assertTrue(peers['robot2'].canceled_update,evidence)
+                        if target_update and not update_fallback:
+                            self.assertIn('FLEET_RESCUE_TARGET_REPLANNED',evidence)
+                            old_goal, new_goal = [pose.pose.position for _, pose in peers['robot2'].calls]
+                            offset = settings['normal_offset_m']
+                            self.assertAlmostEqual(old_goal.x, 3.0 - offset)
+                            self.assertAlmostEqual(new_goal.x, 2.7 - offset)
+                            self.assertAlmostEqual(new_goal.y, 2.0)
                         if start_occupied:self.assertIn('RESCUE_APPROACH_START_OCCUPIED',evidence)
         finally:
             if process and process.poll() is None:process.terminate();process.wait(timeout=20.)
@@ -164,9 +179,13 @@ class FleetRescueROS(unittest.TestCase):
     def test_robot2_uses_existing_s1_final_heading_correction(self):self.exercise(correction=True)
     def test_both_fail_without_false_success_or_unbounded_retry(self):self.exercise(fail_all=True)
     def test_target_update_reassigns_without_charging_failure(self):self.exercise(target_update=True)
+    def test_target_update_allows_fallback_when_assigned_robot_stays_busy(self):
+        self.exercise(target_update=True, update_fallback=True)
     def test_preplan_start_occupied_still_dispatches_nav2_recovery(self):self.exercise(start_occupied=True)
     def test_distinct_targets_dispatched_to_both_robots(self):self.exercise(multiple=True)
     def test_unreachable_target_does_not_prevent_cooperative_handoff(self):self.exercise(multiple=True, partial=True)
+    def test_unlocalized_target_does_not_block_rescue_of_localized_normal_target(self):
+        self.exercise(multiple=True, missing=True)
 
 
 if __name__=='__main__':

@@ -104,7 +104,7 @@ class CooperativeRescue(LocalizationRuntime):
             if (target is None or not target.get('confirmed',False) or
                     any(not isinstance(target.get(k),(int,float)) or not math.isfinite(target[k])
                         for k in ('x','y','yaw'))):
-                raise ValueError('C1 estimate missing, unconfirmed or invalid')
+                raise ValueError('Cooperative target estimate missing, unconfirmed or invalid')
         except (OSError,ValueError,KeyError,TypeError) as error:
             if self.target_ready:self.event('TARGET_UNAVAILABLE',reason=str(error))
             self.target_ready=False
@@ -236,7 +236,7 @@ class CooperativeRescue(LocalizationRuntime):
         pairs.sort(key=lambda pair:sum(math.dist(poses[ns][:2],p[:2]) for ns,p in zip(robots,pair)))
         selected=None
         margin=float(self.c.get('parking_peer_clearance_m',self.c.get('parked_peer_clearance_m',.05)))
-        if not math.isfinite(margin) or margin<0:raise ValueError('Invalid C1 parked-peer clearance')
+        if not math.isfinite(margin) or margin<0:raise ValueError('Invalid cooperative parking clearance')
         plans={}
         for pair in list({tuple(map(tuple,pair)):pair for pair in pairs}.values())[:12]:
             okay=True
@@ -266,7 +266,7 @@ class CooperativeRescue(LocalizationRuntime):
                                peer=peer or 'robot1',peer_pose=parked,clearance_m=margin)
                     okay=False;break
             if okay:selected=pair;break
-        if selected is None:raise RuntimeError('No verified C1 parking pair with peer occupancy')
+        if selected is None:raise RuntimeError('No verified cooperative parking pair with peer occupancy')
         self.event('PARKING_SELECTED',target_id=self.target['id'],goals=selected)
         return selected
 
@@ -274,11 +274,11 @@ class CooperativeRescue(LocalizationRuntime):
     def execute(self):
         self.handover();self.wait_navigation_active()
         target=next((t for t in self.targets['targets'] if t['id']==self.c['target_id'] and t.get('yaw') is not None),None)
-        if target is None:raise RuntimeError('C1 not localized during mapping; target search required')
+        if target is None:raise RuntimeError('Cooperative target not localized during mapping; target search required')
         self.target=target
         self.target_observation_floor=self.targets.get('stamp_ns',0)
         self.refresh_target()
-        if not self.target_ready:raise RuntimeError('C1 estimate unavailable before navigation')
+        if not self.target_ready:raise RuntimeError('Cooperative target estimate unavailable before navigation')
         nav=yaml.safe_load((self.directory/'nav2-runtime.yaml').read_text())
         self.footprint=parking_geometry(nav,self.c)
         selected=self.select_parking_pair()
@@ -325,7 +325,7 @@ class CooperativeRescue(LocalizationRuntime):
                     try:
                         if not self.localized(ns,require_data=True):reasons.append(ns+' localization quality invalid')
                     except ValueError as error:waiting.append(str(error))
-                if not self.target_ready:waiting.append('C1 estimate unavailable')
+                if not self.target_ready:waiting.append('Cooperative target estimate unavailable')
                 if waiting and not reasons and all(heading_ok) and all(d<=self.c['radius_m'] for d in distances):
                     retained=dwell.awaiting_data(now)
                     if now-last_event>=1.:
@@ -350,7 +350,7 @@ class CooperativeRescue(LocalizationRuntime):
             if done:return dict(success=True,target_id=target['id'],distances_m=distances,yaw_errors_rad=yaw_errors,dwell_s=self.c['dwell_s'],goals=selected)
             if valid and len(distances)==2 and (any(d>self.c['radius_m'] for d in distances) or not all(heading_ok)):
                 if repairs>=self.c.get('rescue_repair_rounds',3):
-                    raise RuntimeError('C1 rescue distance or heading remains invalid after correction rounds')
+                    raise RuntimeError('Cooperative rescue distance or heading remains invalid after correction rounds')
                 repairs+=1
                 self.event('RESCUE_REPAIR',attempt=repairs,distances_m=distances,
                            radius_m=self.c['radius_m'],yaw_errors_rad=yaw_errors,reason='Rescue distance or heading invalid; reselect parking pair')

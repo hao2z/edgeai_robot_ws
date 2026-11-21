@@ -37,7 +37,7 @@ public:
   Result onRun(const std::shared_ptr<const Action::Goal> command) override
   {
     const double distance = std::abs(command->target.x);
-    if (actual_.size() < 3 || distance <= 0.0 || distance > .100001 ||
+    if (actual_.size() < 3 || distance <= 0.0 || distance > kMaxOccupiedEscapeDistance + 1e-6 ||
       !std::isfinite(distance) || !std::isfinite(command->speed) || command->speed == 0.0 ||
       command->target.y != 0.0 || command->target.z != 0.0 ||
       rclcpp::Duration(command->time_allowance).seconds() <= 0.0)
@@ -49,7 +49,7 @@ public:
     allowed_ = occupiedOverlap(grid, padded_, initial_);
     actual_allowed_ = occupiedOverlap(grid, actual_, initial_);
     if (!occupiedEscapeFree(grid, actual_, padded_, initial_, motion_, allowed_)) {
-      RCLCPP_WARN(logger_, "OCCUPIED_ESCAPE_REJECTED: require known cells, no new obstacles, nonincreasing actual and padded overlap, reduced overlap or clear endpoint");
+      RCLCPP_WARN(logger_, "OCCUPIED_ESCAPE_REJECTED: no valid swept exit with reduced final overlap");
       return stop(Action::Result::COLLISION_AHEAD);
     }
     previous_area_ = allowed_.area;
@@ -77,9 +77,8 @@ public:
     const auto current = occupiedOverlap(grid, padded_, pose);
     const auto physical = occupiedOverlap(grid, actual_, pose);
     if (distance >= motion_.amount) {
-      if (current.valid && physical.valid && current.area < allowed_.area - 1e-8 &&
-        current.area <= previous_area_ + 1e-8 && physical.area <= previous_actual_area_ + 1e-8 &&
-        std::includes(allowed_.cells.begin(), allowed_.cells.end(), current.cells.begin(), current.cells.end()) &&
+      if (paddingOverlapAllowed(current, allowed_, actual_allowed_, previous_area_) &&
+        physical.valid && current.area < allowed_.area - 1e-8 && physical.area <= previous_actual_area_ + 1e-8 &&
         std::includes(actual_allowed_.cells.begin(), actual_allowed_.cells.end(), physical.cells.begin(), physical.cells.end())) {
         stopRobot();
         RCLCPP_INFO(logger_, "OCCUPIED_ESCAPE_PROGRESS: overlap reduced %.6f -> %.6f m2; replan from measured pose",
@@ -89,7 +88,8 @@ public:
       return stop(Action::Result::COLLISION_AHEAD);
     }
     RecoveryMotion remaining{motion_.kind, motion_.amount - distance};
-    if (!current.valid || !physical.valid || physical.area > previous_actual_area_ + 1e-8 || current.area > previous_area_ + 1e-8 ||
+    if (!paddingOverlapAllowed(current, allowed_, actual_allowed_, previous_area_) ||
+      !physical.valid || physical.area > previous_actual_area_ + 1e-8 ||
       !occupiedEscapeFree(grid, actual_, padded_, pose, remaining, allowed_, &actual_allowed_)) {
       return stop(Action::Result::COLLISION_AHEAD);
     }

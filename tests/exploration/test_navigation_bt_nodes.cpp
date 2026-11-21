@@ -105,6 +105,18 @@ TEST_F(NavigationBT, SelectsForwardWhenBackupSweepBlocked)
   EXPECT_EQ(bb->get<std::string>("kind"),"forward");EXPECT_GT(bb->get<double>("distance"),0.);
 }
 
+TEST_F(NavigationBT, GloballyOccupiedStartCanSelectTwentyCentimetresOnClearLocalSweep)
+{
+  bb->set<uint16_t>("planner_error",205);
+  factory.registerSimpleAction("RequireLongMotion",[this](BT::TreeNode &){
+    return bb->get<double>("distance") > .10 ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+  });
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><RetryUntilSuccessful num_attempts="8"><Sequence><SelectRecovery goal="{goal}" planner_error="{planner_error}" kind="{kind}" distance="{distance}" angle="{angle}"/><RequireLongMotion/></Sequence></RetryUntilSuccessful></BehaviorTree></root>)",bb);
+  ASSERT_EQ(run(tree),BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(bb->get<std::string>("kind"),"forward");
+  EXPECT_DOUBLE_EQ(bb->get<double>("distance"),.20);
+}
+
 TEST_F(NavigationBT, RejectedRecoveryTriesAnotherMotionWithoutWaiting)
 {
   std::vector<std::pair<std::string,double>> attempts;

@@ -139,6 +139,20 @@ def managed_trees(source, directory, namespace=""):
                 parent.set('actual_footprint',actual)
             if parent.tag in ('SelectRecovery','PathNearRobot'):
                 parent.set('robot_frame',robot_frame)
+        if policy == 'frontier':
+            recovery = tree.find(".//RecoveryNode[@name='NavigateRecovery']")
+            if recovery is not None:
+                recovery.set('number_of_retries', '1')
+                planner_recovery = recovery.find(".//RecoveryNode[@name='ComputePathToPose']")
+                if planner_recovery is not None:
+                    clear = planner_recovery.find('./Sequence')
+                    if clear is not None:
+                        clear.insert(0, ET.Element('ScriptCondition',
+                            code='compute_path_error_code != 207 && compute_path_error_code != 208'))
+                recoverable = recovery.find('./Sequence/Fallback')
+                if recoverable is not None:
+                    ET.SubElement(recoverable, 'ScriptCondition',
+                                  code='compute_path_error_code == 207 || compute_path_error_code == 208')
         path = directory/f'{policy}.xml'
         tree.write(path, encoding='unicode')
         paths[policy] = str(path.resolve())

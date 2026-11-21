@@ -17,7 +17,7 @@ bash edgeai.sh mission
 - [当前成果、证据与待办](docs/project-status.md)
 - [Linux安装与日常命令](docs/linux-quickstart.md)
 - [任务树和职责](docs/task-workflow.md)
-- [中期要求核对](docs/competition/midterm-checklist.md)
+- [中期要求核对](docs/history/midterm/midterm-checklist.md)
 - [控制器参数](docs/rpp-controller.md)、[速度联动](docs/navigation-speed-limits.md)
 - [手动选点测试](docs/navigation-test-environment.md)、[短时诊断](docs/controller-diagnostics.md)
 - [前沿/观察历史基线](docs/history/autonomous-exploration-2026-10-29.md)

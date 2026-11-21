@@ -100,6 +100,11 @@ public:
     return {BT::InputPort<std::string>("robot_frame", "base_footprint", "Axle frame"),
       BT::InputPort<std::string>("distances", "0.05;0.10", "Short translations in metres"),
       BT::InputPort<std::string>("angles", "0.20;0.35", "Short rotations in radians"),
+      BT::InputPort<uint16_t>("planner_error"),
+      BT::InputPort<std::string>("occupied_distances", "0.02;0.035;0.05;0.075;0.10;0.15;0.20",
+        "Forward and reverse candidates for occupied starts, in metres"),
+      BT::InputPort<std::string>("occupied_angles", "0.10;0.20;0.35;0.50;0.60",
+        "Rotation candidates for occupied starts when the local footprint is clear, in radians"),
       BT::InputPort<double>("max_age", .35, "Maximum map/footprint/pose age"),
       BT::InputPort<geometry_msgs::msg::PoseStamped>("goal"),
       BT::InputPort<std::string>("controller_id", "", "Expected RPP feedback source"),
@@ -171,25 +176,33 @@ public:
           "footprint intersects unknown cells or map boundary");
         return BT::NodeStatus::FAILURE;
       }
+      const auto planner_error = getInput<uint16_t>("planner_error");
+      const bool occupied_start = occupied || (planner_error && planner_error.value() == 205);
       std::vector<RecoveryMotion> candidates;
-      for (const auto distance : BT::convertFromString<std::vector<double>>(getInput<std::string>("distances").value())) {
-        if (distance <= 0.0 || distance > .2) {throw std::runtime_error("Recovery translation must be in (0,0.2] m");}
+      for (const auto distance : BT::convertFromString<std::vector<double>>(
+          getInput<std::string>(occupied_start ? "occupied_distances" : "distances").value())) {
+        if (distance <= 0.0 || distance > kMaxOccupiedEscapeDistance) {
+          throw std::runtime_error("Recovery translation must be in (0,0.2] m");
+        }
         candidates.push_back({"backup", distance}); candidates.push_back({"forward", distance});
       }
-      for (const auto angle : BT::convertFromString<std::vector<double>>(getInput<std::string>("angles").value())) {
-        if (angle <= 0.0 || angle > .6) {throw std::runtime_error("Recovery rotation must be in (0,0.6] rad");}
-        candidates.push_back({"spin", angle}); candidates.push_back({"spin", -angle});
+      if (!occupied) {
+        for (const auto angle : BT::convertFromString<std::vector<double>>(
+            getInput<std::string>(occupied_start ? "occupied_angles" : "angles").value())) {
+          if (angle <= 0.0 || angle > .6) {throw std::runtime_error("Recovery rotation must be in (0,0.6] rad");}
+          candidates.push_back({"spin", angle}); candidates.push_back({"spin", -angle});
+        }
       }
       std::optional<RecoveryMotion> best; double best_score = -INFINITY; bool best_connection = false;
       for (const auto & motion : candidates) {
         if (history_.tried(pose, motion)) {continue;}
-        if (occupied ? (motion.amount > .10 || !occupiedEscapeFree(grid, actual_, body, pose, motion, overlap)) :
+        if (occupied ? !occupiedEscapeFree(grid, actual_, body, pose, motion, overlap) :
           !motionFree(grid, body, pose, motion)) {continue;}
         const auto end = advanced(pose, motion, 1.0);
         const bool connection = reference && rppConnectionFree(grid, body, end,
           rpp_["carrot_x"].get<double>(), rpp_["carrot_y"].get<double>(), rpp_.value("allow_reversing", false));
         const double score = footprintPreference(grid, body, end) + (motion.kind == "spin" ? 0.0 : .02) +
-          (motion.kind == "backup" ? .01 : 0.0) + std::min(.1, std::abs(motion.amount)) * .01;
+          (motion.kind == "backup" ? .01 : 0.0) + std::abs(motion.amount) * .01;
         if (!best || (connection && !best_connection) || (connection == best_connection && score > best_score)) {
           best = motion; best_score = score; best_connection = connection;
         }

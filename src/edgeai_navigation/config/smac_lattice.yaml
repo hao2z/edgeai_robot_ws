@@ -7,11 +7,11 @@ GridBased:
   # ① 增大更避开高代价区域；也要配合全局inflation_layer，不改变车身硬碰撞边界。
   cost_penalty: 2.0
   # ② 原地旋转惩罚：减小更愿意原地转，过小可能频繁停转。
-  rotation_penalty: 5.0
+  rotation_penalty: 3.5
   # ③ 普通点倒车搜索；控制器必须支持。false可恢复仅前进对照。
   allow_reverse_expansion: true
   # >=1；越大越偏好前进，不会强制车后目标一定倒车。
-  reverse_penalty: 2.0
+  reverse_penalty: 3.0
 
   non_straight_penalty: 1.05  # >=1；增大更偏好直行
   change_penalty: 0.05  # 增大减少左右转弯方向切换

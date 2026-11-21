@@ -65,7 +65,7 @@ bash scripts/simulation/start-autonomous-exploration.sh --controller rpp --plann
 - 使用一张由 robot1 建立的共享地图，不是两机同时 SLAM 或地图融合。
 - 没有窄通道预约或联合路径调度；停车位可达性与重复运行稳定性仍有失败记录。
 - 尚未统一实现比赛从探索开始计入切换的 13 分钟总预算；C1 自身预算从 S1 后开始。
-- 仍需独立核对真值距离、碰撞、初值扰动下 AMCL 收敛，以及完整干净启动的重复成功证据。比赛核验要求见 [中期清单](../competition/midterm-checklist.md)。
+- 仍需独立核对真值距离、碰撞、初值扰动下 AMCL 收敛，以及完整干净启动的重复成功证据。比赛核验要求见 [中期清单](midterm/midterm-checklist.md)。
 
 ## 遗留问题交接
 

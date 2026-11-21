@@ -15,7 +15,7 @@ derive workspace-relative resource paths from their own location. PID files
 and display authentication live in `../runtime/`.
 
 Current mission and evidence: [project status](../docs/project-status.md).
-`Start-Autonomous-Mission.ps1` is the full midterm mission;
+`Start-Autonomous-Mission.ps1` runs the integrated mapping and rescue mission.
 `Start-Navigation-Test.ps1` isolates navigation with simulation truth;
 `Start-Cooperative-Test.ps1` is a cooperative truth diagnostic, not an autonomous
 mapping acceptance run. Keep these distinct when interpreting success results.

@@ -40,6 +40,7 @@ class FakeNavigation(Node):
         self.phase = 'IDLE'
         self.update_file = None
         self.canceled_update = False
+        self.update_idle_at = None
         self.search_file = None
         self.search_discover_at = 2
         self.spin_calls = []
@@ -128,6 +129,8 @@ class FakeNavigation(Node):
                     handle.canceled()
                     return result
         if self.update_file and len(self.calls) == 1:
+            self.phase = 'ACTIVE'
+            self.publish()
             registry = dict(frame_id='map', targets=[
                 dict(id=1, type='normal', x=2.7, y=2., yaw=3.141592653589793, spread_m=.01),
                 dict(id=3, type='normal', x=9., y=9., yaw=0., spread_m=.001, observations=100)])
@@ -137,6 +140,8 @@ class FakeNavigation(Node):
                 time.sleep(.01)
             if handle.is_cancel_requested:
                 self.canceled_update = True
+                self.phase = 'CANCELING'
+                self.update_idle_at = time.monotonic()+.75
                 handle.canceled()
                 return result
         if self.update_file and len(self.calls) > 1:
@@ -200,6 +205,9 @@ class FakeNavigation(Node):
         return result
 
     def publish(self):
+        if self.update_idle_at is not None and time.monotonic() >= self.update_idle_at:
+            self.update_idle_at = None
+            self.phase = 'IDLE'
         self.map.header.stamp=self.get_clock().now().to_msg()
         self.map_publisher.publish(self.map)
         # Keep asynchronous pairing, with headroom below the 150 ms freshness

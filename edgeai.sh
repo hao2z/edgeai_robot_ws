@@ -9,8 +9,7 @@ case "$command" in
     help|--help|-h)
         cat <<'HELP'
 Usage: bash edgeai.sh COMMAND [options]
-  mission       Explore, rescue S1, then cooperative C1 (RPP, 3600s)
-  midterm       Independent Part1 then Part2; shared 780s wall budget
+  mission       Explore, find targets, then rescue localized targets (RPP, 3600s)
   navigation    Static truth-map navigation; select goals manually in RViz
   cooperative   Static-map C1 diagnostic (--params FILE, or latest run)
   simulation    Simulator only (ros2 launch arguments, e.g. robot_count:=2)
@@ -26,7 +25,6 @@ Mission/navigation: --duration SEC --controller rpp|dwb|mppi --planner lattice|n
                     --joint-mapping (integrated two-robot mapping/exploration)
                     --targets ID:type,... --target-count N (default: selected arena)
                     --runtime-profile debug|performance (default: debug)
-Midterm: add --language en (English) or --language zh (Chinese, default)
 See docs/linux-quickstart.md. GUI capture/window automation remains Windows-only.
 HELP
         ;;
@@ -37,7 +35,6 @@ HELP
         exec bash scripts/simulation/start-autonomous-exploration.sh "${options[@]}" "$@"
         ;;
     test) exec bash scripts/testing/run-tests.sh "$@" ;;
-    midterm) exec bash scripts/simulation/start-midterm-check.sh "$@" ;;
     cooperative) exec bash scripts/simulation/start-cooperative-test.sh "$@" ;;
     simulation)
         source scripts/display/configure-desktop.sh

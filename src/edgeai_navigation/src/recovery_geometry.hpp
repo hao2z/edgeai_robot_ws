@@ -15,6 +15,7 @@ namespace edgeai_navigation
 struct RecoveryPose {double x, y, yaw;};
 using Polygon = std::vector<geometry_msgs::msg::Point>;
 struct RecoveryMotion {std::string kind; double amount;};
+inline constexpr double kMaxOccupiedEscapeDistance = .20;
 
 inline Polygon transformed(const Polygon & body, RecoveryPose pose)
 {
@@ -141,8 +142,16 @@ inline OccupancyOverlap occupiedOverlap(const nav2_costmap_2d::Costmap2D & map,
   return result;
 }
 
-// Exit existing known overlap, including actual body overlap. Both footprints
-// must lose overlap monotonically without touching any new occupied cells.
+inline bool paddingOverlapAllowed(const OccupancyOverlap & overlap,
+  const OccupancyOverlap & allowed, const OccupancyOverlap & actual_allowed, double previous)
+{
+  return overlap.valid && (actual_allowed.cells.empty() ||
+         (overlap.area <= previous + 1e-8 &&
+         std::includes(allowed.cells.begin(), allowed.cells.end(), overlap.cells.begin(), overlap.cells.end())));
+}
+
+// Always check the physical footprint. With padding-only overlap, permit
+// intermediate margin contact if the endpoint reduces the initial overlap.
 inline bool occupiedEscapeFree(nav2_costmap_2d::Costmap2D & map,
   const Polygon & actual, const Polygon & padded, RecoveryPose pose,
   const RecoveryMotion & motion, const OccupancyOverlap & allowed,
@@ -161,8 +170,7 @@ inline bool occupiedEscapeFree(nav2_costmap_2d::Costmap2D & map,
       !std::includes(actual_allowed.cells.begin(), actual_allowed.cells.end(), physical.cells.begin(), physical.cells.end())) {return false;}
     previous_actual = physical.area;
     const auto overlap = occupiedOverlap(map, padded, sample);
-    if (!overlap.valid || overlap.area > previous + 1e-8 ||
-      !std::includes(allowed.cells.begin(), allowed.cells.end(), overlap.cells.begin(), overlap.cells.end())) {return false;}
+    if (!paddingOverlapAllowed(overlap, allowed, actual_allowed, previous)) {return false;}
     previous = overlap.area;
   }
   return previous < allowed.area - 1e-8 ||

@@ -49,6 +49,7 @@ public:
   int available_frontiers = -1;
   Clock::time_point frontier_received{};
   std::string reason, phase = "STARTING";
+  std::optional<Json> missing_targets;
   Child localization;
   bool localization_ready = false;
   Child exploration_task_server, search_task_server, single_task_server, joint_task_server;
@@ -162,8 +163,8 @@ public:
       }
     }
     if(c.at("rescue_enabled").get<bool>() && search_task_server.done()) {reason="Target search task server exited";return false;}
-    if(c.at("rescue_enabled").get<bool>() && single_task_server.done()) {reason="S1 task server exited";return false;}
-    if(c.at("rescue_enabled").get<bool>() && c.at("cooperative").get<bool>() && joint_task_server.done()) {reason="C1 task server exited";return false;}
+    if(c.at("rescue_enabled").get<bool>() && single_task_server.done()) {reason="Single-target rescue task server exited";return false;}
+    if(c.at("rescue_enabled").get<bool>() && c.at("cooperative").get<bool>() && joint_task_server.done()) {reason="Cooperative-target rescue task server exited";return false;}
     auto path = directory/"mission-processes.json";
     if (supervised_processes.is_null()) {
       if (!fs::exists(path)) {return true;}
@@ -395,7 +396,14 @@ public:
     }
     if(result.wait_for(std::chrono::seconds(0))!=std::future_status::ready) {return BT::NodeStatus::RUNNING;}
     const auto terminal=result.get();bool okay=terminal.code==rclcpp_action::ResultCode::SUCCEEDED && terminal.result->success;
-    n.event("TASK_FINISHED",{{"task",task},{"success",okay},{"reason",terminal.result->reason}});
+    Json details{{"task",task},{"success",okay},{"reason",terminal.result->reason}};
+    if(task=="find_targets" && okay) {
+      const auto result=Json::parse(terminal.result->result_json);
+      n.missing_targets=result.at("task_result").at("missing");
+      if(!n.missing_targets->is_array()) {throw std::runtime_error("Invalid target search result");}
+      details["missing_targets"]=*n.missing_targets;
+    }
+    n.event("TASK_FINISHED",details);
     if(task=="explore" && okay) {n.exploration_done=true;n.event("FRONTIERS_EXHAUSTED",{{"source","exploration_task"}});}
     if(!okay) {n.reason=task+": "+terminal.result->reason;}
     return okay?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
@@ -444,6 +452,20 @@ int main(int argc, char ** argv)
     f.registerSimpleCondition("RescueEnabled", [&n](BT::TreeNode &) {return n->c.at("rescue_enabled").get<bool>() ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;});
     f.registerSimpleCondition("JointMappingEnabled", [&n](BT::TreeNode &) {return n->c.value("joint_mapping",false) ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;});
     f.registerSimpleCondition("CooperativeEnabled", [&n](BT::TreeNode &) {return n->c.at("cooperative").get<bool>() ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;});
+    f.registerSimpleCondition("RescueTargetAvailable", [&n](BT::TreeNode & node) {
+      const auto type=node.getInput<std::string>("type").value();
+      const auto & missing=n->missing_targets.value();
+      const auto & required=n->c.at("required_targets");
+      const auto available=std::any_of(required.begin(),required.end(),[&](const Json & target) {
+        const auto kind=target.at("type").get<std::string>();
+        return (type=="any" || type==kind) && (kind!="cooperative" || n->c.at("cooperative").get<bool>()) &&
+          std::none_of(missing.begin(),missing.end(),[&](const Json & absent) {
+            return absent.at("id")==target.at("id") && absent.at("type")==target.at("type");
+          });
+      });
+      if(!available && type=="any") {n->reason="No rescue targets localized";}
+      return available?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
+    },{BT::InputPort<std::string>("type")});
     f.registerSimpleCondition("MapAreaSufficient", [&n](BT::TreeNode &) {
       const double required = n->c.value("mapping", Json::object()).value("min_known_area_m2", 18.0);
       const bool fresh = n->valid_map && Clock::now()-n->map_received < std::chrono::seconds(5);
@@ -483,8 +505,7 @@ int main(int argc, char ** argv)
   } catch (const std::exception & error) {
     if (n) {n->reason = error.what();} else {std::cerr << error.what() << std::endl;}
   }
-  const double completed_wall = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
-  if (n) {n->event("FINISHED", {{"success", success}, {"completed_wall_monotonic_s", completed_wall}});}
+  if (n) {n->event("FINISHED", {{"success", success}});}
   if (tree) {tree->haltTree();}
   if (n) {
     n->exploration_task_server.stop();n->search_task_server.stop();n->single_task_server.stop();n->joint_task_server.stop();
@@ -506,7 +527,11 @@ int main(int argc, char ** argv)
         }
       }
     }
-    Json result{{"success", success}, {"reason", success ? "Completed" : n->reason}, {"scheduler", "fixed_rules"}, {"sim_time", n->now().seconds()}, {"completed_wall_monotonic_s", completed_wall}};
+    Json result{{"success", success}, {"reason", success ? "Completed" : n->reason}, {"scheduler", "fixed_rules"}, {"sim_time", n->now().seconds()}};
+    if(n->missing_targets) {
+      result["missing_targets"]=*n->missing_targets;
+      if(success && !n->missing_targets->empty()) {result["reason"]="Completed with unlocalized targets";}
+    }
     n->event("RESULT", result); writeJson(n->directory/"mission-result.json", result);
   }
   tree.reset(); n.reset();

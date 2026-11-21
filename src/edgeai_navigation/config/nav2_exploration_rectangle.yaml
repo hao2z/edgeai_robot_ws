@@ -324,24 +324,24 @@ velocity_smoother:
     feedback: OPEN_LOOP
     # 最终速度上界，顺序 [vx(m/s), vy(m/s), wz(rad/s)]；导航和恢复均受限。
     max_velocity:
-    - 0.4
+    - 0.3
     - 0.0
-    - 0.9
+    - 0.5
     # 最终速度下界，顺序 [vx, vy, wz]；负号表示倒车/反向旋转，幅值可与正向不同。
     min_velocity:
-    - -0.2
+    - -0.3
     - 0.0
-    - -0.9
+    - -0.5
     # 最终加速度上界，顺序 [ax, ay, az]，单位 m/s²、m/s²、rad/s²。
     max_accel:
-    - 0.4
+    - 0.3
     - 0.0
-    - 0.8
+    - 1.0
     # 最终加速度下界，顺序 [ax, ay, az]；通常为负数。
     max_decel:
-    - -0.4
+    - -0.3
     - 0.0
-    - -0.8
+    - -1.0
     odom_topic: odom
     odom_duration: 0.1
     # 各轴输出死区，顺序[vx,vy,wz]；低于阈值置零，过大可能吞掉精细接近指令。

@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 
 from edgeai_tasks.exploration import ExplorationUnits
+from edgeai_tasks.fleet_assignment import distance
 from edgeai_tasks.rescue_approach import approaches
 from edgeai_tasks.rescue_policy import select_goal
 from edgeai_tasks.cooperative_policy import footprint_clear, separated
@@ -108,17 +109,24 @@ class FleetRescueUnits(ExplorationUnits):
             self.remaining[goal['target_id']] = goal
         else:
             registry = node.read_target_registry(allow_handover=True) or {}
+            search_path = self.directory/'target-search-result.json'
+            search = json.loads(search_path.read_text()) if search_path.exists() else {}
+            missing = {target['id'] for target in search.get('missing', [])
+                       if search.get('success') and target['type'] == 'normal'}
             for target_id in required:
+                if target_id in missing:
+                    self.skip(target_id, 'Target not localized during search', category='not_localized')
+                    continue
                 try:
                     self.remaining[target_id] = select_goal(dict(node.c, target_id=target_id), registry)
                 except ValueError as error:
                     self.skip(target_id, str(error))
         return dict(target_ids=list(self.remaining))
 
-    def skip(self, target_id, reason):
+    def skip(self, target_id, reason, *, category='rescue_incomplete'):
         self.remaining.pop(target_id, None)
         self.waiting_since.pop(target_id, None)
-        self.skipped[target_id] = dict(target_id=target_id, reason=reason)
+        self.skipped[target_id] = dict(target_id=target_id, reason=reason, category=category)
         self.event('TARGET_SKIPPED', target_id=target_id, reason=reason)
 
     @staticmethod
@@ -154,11 +162,13 @@ class FleetRescueUnits(ExplorationUnits):
     def start_rescue(self, robot, goal, pose, options):
         child = self.children[robot]
         node = child.node
+        retained = self.held_assignments.get(robot)
         child.goal = dict(goal)
         child.last = None
         child.reset_dwell()
         child.alignment_started = None
-        node.navigation_started = self.now_ns()/1e9
+        if retained is None:
+            node.navigation_started = self.now_ns()/1e9
         node.navigation_attempts = []
         node.alignment_attempts = []
         node.approach_round_start = len(node.approach_attempts)
@@ -168,7 +178,10 @@ class FleetRescueUnits(ExplorationUnits):
         try:
             updated = node.latest_goal(goal)
             if node.goal_changed(goal, updated):
-                self.release(robot)
+                if retained is None:
+                    self.release(robot)
+                else:
+                    self.held_assignments[robot] = retained
                 return
             if node.c.get('approach_selection', {}).get('enabled'):
                 child.goal.update(node.choose_approach(goal, started=node.navigation_started, candidates=options))
@@ -176,11 +189,51 @@ class FleetRescueUnits(ExplorationUnits):
             self._send(robot, dict(child.goal), pose, 'rescue')
             self.held_assignments[robot] = self.pending[robot]
             node.navigation_attempts.append(self.pending[robot]['record'])
+            if retained is not None:
+                self.event('TARGET_REPLANNED', robot=robot, goal=child.goal)
         except Exception as error:
             self.check_owner()
             if getattr(error, 'category', '') == 'fatal':
                 self.fail(str(error))
             self.release(robot, reason=str(error))
+
+    def ready_for_rescue(self, robot):
+        return (self.states[robot].get('phase') == 'IDLE'
+                and self.now_ns() >= self.settle_until.get(robot, 0)
+                and self.children[robot].node.rescue_client.server_is_ready())
+
+    def rescue_options(self, robot, goal, poses, *, require_registry=False):
+        node = self.children[robot].node
+        try:
+            nominal = node.latest_goal(goal, require_registry=require_registry)
+        except ValueError:
+            return []
+        options = approaches(nominal, node.c) if node.c.get('approach_selection', {}).get('enabled') else [nominal]
+        return [g for g in options
+                if footprint_clear(self.map, self.pose_values(g), self.footprint, self.padding)
+                and all(self.compatible(g, p) for peer, p in poses.items() if peer != robot)]
+
+    def resume_updated_rescue(self, robot, entry):
+        # A canceled action can become terminal before the owner publishes IDLE.
+        now = time.monotonic()
+        wait_started = entry.setdefault('refresh_wait_started', now)
+        if now - wait_started >= self.settings['assignment_timeout_s']:
+            self.release(robot, reason='Could not redispatch updated rescue goal to its assigned robot before timeout')
+            return
+        node = self.children[robot].node
+        node.check_navigation_budget(node.navigation_started)
+        if self.map is None or not self.ready_for_rescue(robot):
+            return
+        poses = {r: self.pose(r) for r in self.robots}
+        if any(p is None for p in poses.values()):
+            return
+        nominal = self.remaining[entry['goal']['target_id']]
+        other_goals = [other['goal'] for r, other in self.held_assignments.items() if r != robot]
+        options = [g for g in self.rescue_options(robot, nominal, poses, require_registry=True)
+                   if all(self.compatible(g, other) for other in other_goals)]
+        if options:
+            options.sort(key=lambda goal: distance(poses[robot], goal))
+            self.start_rescue(robot, options[0], poses[robot], options)
 
     def dispatch_rescues(self):
         wall = time.monotonic()
@@ -191,23 +244,13 @@ class FleetRescueUnits(ExplorationUnits):
             return
         poses = {r: self.pose(r) for r in self.robots}
         ready = {r: p for r, p in poses.items() if p is not None and r not in reserved
-                 and self.states[r].get('phase') == 'IDLE' and self.now_ns() >= self.settle_until.get(r, 0)
-                 and self.children[r].node.rescue_client.server_is_ready()}
+                 and self.ready_for_rescue(r)}
         candidates = {r: [] for r in self.robots}
         if self.map is not None and all(p is not None for p in poses.values()):
             for r in ready:
-                node = self.children[r].node
                 for goal in targets:
-                    if self.policy.eligibility(r, goal, wall) != 'eligible':
-                        continue
-                    try:
-                        nominal = node.latest_goal(goal)
-                    except ValueError:
-                        continue
-                    options = approaches(nominal, node.c) if node.c.get('approach_selection', {}).get('enabled') else [nominal]
-                    candidates[r].extend(g for g in options
-                        if footprint_clear(self.map, self.pose_values(g), self.footprint, self.padding)
-                        and all(self.compatible(g, p) for peer, p in poses.items() if peer != r))
+                    if self.policy.eligibility(r, goal, wall) == 'eligible':
+                        candidates[r].extend(self.rescue_options(r, goal, poses))
         self.candidates = candidates
         chosen = self.policy.allocate_rescues(candidates, ready, reserved, wall, self.compatible)
         for robot, goal in chosen.items():
@@ -261,7 +304,10 @@ class FleetRescueUnits(ExplorationUnits):
                     continue
                 state = entry['record']['state']
                 if state == 'CANCELED':
-                    self.release(robot)
+                    if entry['record'].get('reason') == 'target_updated':
+                        self.resume_updated_rescue(robot, entry)
+                    else:
+                        self.release(robot)
                     continue
                 if state == 'FAILED':
                     # A recovered navigation can abort after entering the region.
@@ -313,7 +359,8 @@ class FleetRescueUnits(ExplorationUnits):
         # In an integrated mission, finish the normal stage and let the C1 tree
         # handle any available cooperative target. The per-target ledger retains failures.
         can_continue = self.c.get('post_mapping_localization') and self.c.get('cooperative')
-        if not all_rescued and not can_continue:
+        rescue_failed = any(target.get('category') != 'not_localized' for target in self.skipped.values())
+        if rescue_failed and not can_continue:
             self.fail('Normal rescue targets exhausted or skipped')
         results = list(self.completed.values())
         summary = dict(results[0]) if len(results) == 1 else {}

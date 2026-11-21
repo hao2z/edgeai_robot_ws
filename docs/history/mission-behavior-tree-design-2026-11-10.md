@@ -10,7 +10,7 @@
 
 ## 1. 比赛边界：必须区分两种运行模式
 
-直接核对 [中期任务原文](../competition/KTH_EdgeAI_Midterm_Check_Task_Description.docx) 第1、4、5、7节后，定义以下模式。它们共享行为与调度机制，入口条件不同。
+直接核对 [中期任务原文](midterm/KTH_EdgeAI_Midterm_Check_Task_Description.docx) 第1、4、5、7节后，定义以下模式。它们共享行为与调度机制，入口条件不同。
 
 | 模式 | 地图和目标来源 | 起点及流程 | 用途 |
 |---|---|---|---|

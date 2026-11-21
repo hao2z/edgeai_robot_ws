@@ -5,7 +5,6 @@
 语言在启动脚本顶部的 `$Language` 参数设置，默认 `zh`（中文）。也可直接传参：
 
 ```powershell
-.\Start-Midterm-Check.ps1 -Language en
 .\Start-Autonomous-Mission.ps1 -Language en
 .\Start-Autonomous-Mission.ps1 -JointMapping  # 双机激光配准、公共SLAM、并行前沿探索（新模式）
 # 中文：-Language zh；导航测试、协作测试、纯仿真入口也支持同一参数。
@@ -32,7 +31,7 @@
 
 `midterm`场地最多两台机器人；四台机器人开发测试使用`-Arena simple`。
 
-常规算法、配置和ROS Action回归保留在`tests/exploration/`。人工仿真检查在`tests/simulation/`，执行前需停止已有仿真；`verify-simulation-extension.sh`明确使用开发场地和四机器人配置，检查传感器及可选运动，不代表中期任务验收。
+常规算法、配置和 ROS Action 回归保留在 `tests/exploration/`。人工仿真检查在 `tests/simulation/`，执行前需停止已有仿真。`verify-simulation-extension.sh` 使用开发场地和四机器人配置检查传感器及可选运动。
 
 已删除无独立检查能力的`tests/simulation/launch-test.sh`，使用上述纯仿真入口替代。已删除路径失效的`run-authority-tests.sh`包装，策略与ROS回归仍分别运行：
 

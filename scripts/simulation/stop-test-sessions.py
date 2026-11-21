@@ -57,12 +57,8 @@ def stop_orphan_lock_holders():
             while time.monotonic() < deadline:
                 time.sleep(.1)
 
-# Stop the parent first: stopping only Part1 could otherwise launch Part2.
-registrations = list((root/'runtime').glob('midterm-*.json'))
-registrations += list((root/'runtime').glob('exploration-*.json'))
-for registration in registrations:
-    # Other runtime reports (e.g. midterm-release-checks.json) are not PID records.
-    if not re.fullmatch(r'(midterm|exploration)-\d+\.json', registration.name):continue
+for registration in (root/'runtime').glob('exploration-*.json'):
+    if not re.fullmatch(r'exploration-\d+\.json', registration.name):continue
     if not registration.exists():continue
     try:
         record = json.loads(registration.read_text())
@@ -78,14 +74,14 @@ for registration in registrations:
         try:
             return (Path(f'/proc/{pid}/stat').read_text().split()[21] == record['start_ticks']
                     and any(name in Path(f'/proc/{pid}/cmdline').read_bytes() for name in
-                            (b'run-open-source-exploration.sh',b'cooperative_truth_test.py',b'midterm_check.py')))
+                            (b'run-open-source-exploration.sh',b'cooperative_truth_test.py')))
         except FileNotFoundError:
             return False
 
     if matches():
         print(f'Stopping previous test: PID={pid}, domain={record["domain"]}', flush=True)
         os.kill(pid, signal.SIGTERM)
-        for _ in range(1000 if registration.name.startswith('midterm-') else 350):
+        for _ in range(350):
             if not matches():
                 break
             time.sleep(.1)

@@ -3,13 +3,19 @@
   <BehaviorTree ID="IntegratedMission">
     <Sequence>
       <SubTree ID="MappingAndTargetSearch" mapping_attempts="{mapping_attempts}"/>
+      <MissionStage step="save_map"/>
       <Fallback>
         <Inverter><RescueEnabled/></Inverter>
         <Sequence>
-          <!-- Localization belongs to the mission and stays alive through S1/C1. -->
+          <RescueTargetAvailable type="any"/>
+          <!-- Keep localization alive across both rescue tasks. -->
           <RetryUntilSuccessful num_attempts="{localization_attempts}"><EnableLocalization/></RetryUntilSuccessful>
-          <ExecuteTask task="s1"/>
           <Fallback>
+            <Inverter><RescueTargetAvailable type="normal"/></Inverter>
+            <ExecuteTask task="s1"/>
+          </Fallback>
+          <Fallback>
+            <Inverter><RescueTargetAvailable type="cooperative"/></Inverter>
             <Inverter><CooperativeEnabled/></Inverter>
             <ExecuteTask task="c1"/>
           </Fallback>
@@ -17,7 +23,7 @@
       </Fallback>
     </Sequence>
   </BehaviorTree>
-  <!-- First task: mapping and visual localization of every required rescue target. -->
+  <!-- First task: mapping and visual search for the configured rescue targets. -->
   <BehaviorTree ID="MappingAndTargetSearch">
     <Sequence>
       <Repeat num_cycles="{mapping_attempts}">
@@ -46,7 +52,6 @@
         <Inverter><RescueEnabled/></Inverter>
         <ExecuteTask task="find_targets"/>
       </Fallback>
-      <MissionStage step="save_map"/>
     </Sequence>
   </BehaviorTree>
 </root>

@@ -83,7 +83,7 @@ class SessionLoggingTest(unittest.TestCase):
             robot='robot2',goal=dict(x=1.,y=2.))))
         reducer.consume('rescue',json.dumps(dict(event='FLEET_RESCUE_REASSIGN',
             robot=None,reason='No eligible parking')))
-        self.assertIn('Assign single rescue parking',records[0][0][2])
+        self.assertIn('Assign single-target rescue parking',records[0][0][2])
         self.assertEqual(records[0][1]['robot'],'robot2')
         self.assertIn('Rescue fallback',records[1][0][2])
 
@@ -103,7 +103,7 @@ class SessionLoggingTest(unittest.TestCase):
         self.assertEqual(records[0][0][3], 'Goal succeeded')
         evidence = 'MISSION_TASK_FEEDBACK: {"task":"c1","unit":"check_rescue"}'
         reducer.consume('mission', evidence)
-        self.assertEqual(records[-1][0][2], 'C1 cooperative rescue · Check rescue conditions and dwell time')
+        self.assertEqual(records[-1][0][2], 'Cooperative-target rescue · Check rescue conditions and dwell time')
         self.assertEqual(records[-1][0][3], evidence)
 
     def test_language_validation(self):

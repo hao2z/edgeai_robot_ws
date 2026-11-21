@@ -12,6 +12,22 @@ def point(x, y=0.):
 
 
 class AssignmentTests(unittest.TestCase):
+    def test_frontier_planning_failure_switches_approach_before_cooldown(self):
+        policy = AssignmentPolicy(dict(max_navigation_attempts=1, max_retry_rounds=2))
+        goal = dict(point(1), frontier_anchor=point(1), approaches=[point(1), point(1.05), point(1.3)])
+        payload = dict(frame_id='map', available=True, stamp_ns=1, candidates=[goal])
+        goal, = candidate_snapshot(payload, 1, 1.)
+        self.assertEqual(policy.frontier_goal('robot1', goal), goal)
+        policy.failed('robot1', goal, 0., 'planner failure', planning_failed=True)
+        alternative = policy.frontier_goal('robot1', goal)
+        self.assertEqual(alternative['x'], 1.3)
+        self.assertEqual(policy.eligibility('robot1', alternative, 0.), 'eligible')
+        self.assertEqual(policy.allocate({'robot1': [alternative]}, {'robot1': point(0)},
+                                         {'robot2': goal}, 0.), {})
+        policy.failed('robot1', alternative, 1., 'planner failure', planning_failed=True)
+        self.assertEqual(policy.eligibility('robot1', goal, 100.), 'exhausted')
+        self.assertEqual(policy.frontier_goal('robot2', goal), goal)
+
     def test_rescue_minimizes_longest_approach_and_keeps_targets_distinct(self):
         policy = AssignmentPolicy(dict(max_navigation_attempts=1))
         near, far = dict(point(1), target_id=1), dict(point(-2), target_id=2)

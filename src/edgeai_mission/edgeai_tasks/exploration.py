@@ -9,7 +9,7 @@ from pathlib import Path
 import time
 
 
-from edgeai_tasks.fleet_assignment import ROBOTS, DEFAULTS, distance, AssignmentPolicy
+from edgeai_tasks.fleet_assignment import ROBOTS, DEFAULTS, distance, frontier_distance, AssignmentPolicy
 
 
 class ExplorationFailure(RuntimeError):
@@ -33,6 +33,19 @@ def candidate_snapshot(payload, now_ns, max_age_s):
             goal = {k: float(raw[k]) for k in ('x', 'y', 'size')}
             if not all(math.isfinite(v) for v in goal.values()) or goal['size'] < 0:
                 return None
+            if 'approaches' in raw:
+                options = raw['approaches']
+                if not isinstance(options, list) or not 1 <= len(options) <= 3:
+                    return None
+
+                def point(value):
+                    return {key: float(value[key]) for key in ('x', 'y')}
+
+                anchor = point(raw['frontier_anchor'])
+                approaches = [point(option) for option in options]
+                if not all(math.isfinite(v) for position in [anchor, *approaches] for v in position.values()):
+                    return None
+                goal.update(frontier_anchor=anchor, approaches=approaches)
             result.append(goal)
         unique = {(g['x'], g['y']): g for g in result}
         return [unique[k] for k in sorted(unique)]
@@ -62,7 +75,7 @@ class FrontierUpdates:
         c = self.settings
         if (entry['record'].get('kind') != 'frontier'
                 or entry['cancel_reason'] is not None or candidates is None
-                or any(distance(entry['goal'], g) <= c['frontier_match_radius_m']
+                or any(frontier_distance(entry['goal'], g) <= c['frontier_match_radius_m']
                        for g in candidates)):
             self.missing.pop(robot, None)
             return False
@@ -313,7 +326,9 @@ class ExplorationUnits:
             if pose is not None:
                 poses[r] = pose
         reserved = {r: p['goal'] for r, p in self.pending.items()}
-        goals = self.policy.allocate(snapshots, poses, reserved, time.monotonic())
+        candidates = {r: [self.policy.frontier_goal(r, g) for g in snapshots[r]]
+                      for r in poses}
+        goals = self.policy.allocate(candidates, poses, reserved, time.monotonic())
         for robot, goal in goals.items():
             self._send(robot, goal, poses[robot], 'frontier')
         self._report(snapshots)
@@ -379,7 +394,9 @@ class ExplorationUnits:
         record = dict(robot=robot, kind=entry['record'].get('kind'),
                       goal=dict(entry['goal']), reason=reason, stamp_ns=self.now_ns())
         self.failures.append(record)
-        self.policy.failed(robot, entry['goal'], time.monotonic(), reason)
+        self.policy.failed(robot, entry['goal'], time.monotonic(), reason,
+                           planning_failed=entry.get('cancel_reason') is None and
+                           entry['record'].get('error_code') in (207, 208))
         entry['record'].update(state='FAILED', reason=reason)
         self.event('NAV_FAILED', **record)
         # Peer obstruction recovery is handled before Nav2 returns its terminal result.
@@ -464,7 +481,7 @@ class ExplorationUnits:
             elif not candidates:
                 state = 'CANDIDATES_EMPTY'
             else:
-                kinds = {self.policy.eligibility(r, g, wall) for g in candidates}
+                kinds = {self.policy.eligibility(r, self.policy.frontier_goal(r, g), wall) for g in candidates}
                 state = 'READY' if 'eligible' in kinds else 'ALL_SUPPRESSED' if 'suppressed' in kinds else 'BUDGET_EXHAUSTED'
             states[r] = state
         if states != self.last_state:

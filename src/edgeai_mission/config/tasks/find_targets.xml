@@ -2,15 +2,18 @@
   <BehaviorTree ID="FindRequiredTargetsFleet">
     <Sequence>
       <TaskUnit operation="acquire"/>
-      <UntilDone>
-        <Sequence>
-          <TaskUnit operation="poll"/>
-          <TaskUnit operation="dispatch"/>
-          <TaskUnit operation="check_complete"/>
-        </Sequence>
-      </UntilDone>
+      <Fallback>
+        <UntilDone>
+          <Sequence>
+            <TaskUnit operation="poll"/>
+            <TaskUnit operation="dispatch"/>
+            <TaskUnit operation="check_complete"/>
+          </Sequence>
+        </UntilDone>
+        <TaskErrorIs category="search_budget_exhausted"/>
+      </Fallback>
       <TaskUnit operation="cancel_all_navigation"/>
-      <TaskUnit operation="record_success"/>
+      <TaskUnit operation="record_search_result"/>
     </Sequence>
   </BehaviorTree>
 </root>

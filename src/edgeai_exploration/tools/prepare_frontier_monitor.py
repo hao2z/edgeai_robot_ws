@@ -14,6 +14,22 @@ def apply(output, replace):
         '  FrontierExplorerCoreParams params_;')
     replace(output,header,'#pragma once','#pragma once\n#include <std_msgs/msg/int32.hpp>\n'
         '#include <std_msgs/msg/string.hpp>\n#include <sstream>\n#include <locale>\n#include <cmath>')
+    replace(output, 'include/frontier_exploration_ros2/frontier_types.hpp',
+        '  std::optional<std::pair<double, double>> goal_point;',
+        '  std::optional<std::pair<double, double>> goal_point;\n'
+        '  std::vector<std::pair<double, double>> approach_points;')
+    search = 'src/frontier_search.cpp'
+    replace(output, search, '  double best_any_distance_sq',
+        '  std::vector<std::pair<double, double>> approaches;\n  double best_any_distance_sq')
+    replace(output, search, '      const double centroid_distance_sq = squared_distance(world, frontier_centroid);',
+        '      approaches.push_back(world);\n'
+        '      const double centroid_distance_sq = squared_distance(world, frontier_centroid);')
+    replace(output, search, '  return FrontierCandidate{\n    frontier_centroid,',
+        '  auto candidate = FrontierCandidate{\n    frontier_centroid,')
+    replace(output, search, '    robot_center_distance_m,\n  };',
+        '    robot_center_distance_m,\n  };\n'
+        '  candidate.approach_points = std::move(approaches);\n'
+        '  return candidate;')
     core='include/frontier_exploration_ros2/frontier_explorer_core.hpp'
     shutil.copyfile(Path(__file__).with_name('frontier_endpoint_clearance.hpp'),
                     output/'include/frontier_exploration_ros2/frontier_endpoint_clearance.hpp')
@@ -35,21 +51,42 @@ def apply(output, replace):
     for (const auto & frontier : frontiers) {
       if (!frontier.goal_point || frontier.size <= 0) {continue;}
       const auto goal = build_dispatch_goal_pose(frontier, pose);
-      const std::pair<double, double> point{goal.pose.position.x, goal.pose.position.y};
-      if (!std::isfinite(point.first) || !std::isfinite(point.second)) {continue;}
-      int x = 0, y = 0;
-      if (!map->worldToMapNoThrow(point.first, point.second, x, y) ||
-          map->getCost(x, y) != 0) {continue;}
-      if (!costmap->worldToMapNoThrow(point.first, point.second, x, y)) {continue;}
-      const int global_cost = costmap->getCost(x, y);
-      if (global_cost < 0 || global_cost >= params.occ_threshold) {continue;}
-      if (local_costmap && local_costmap->worldToMapNoThrow(point.first, point.second, x, y)) {
-        const int local_cost = local_costmap->getCost(x, y);
-        if (local_cost < 0 || local_cost >= params.occ_threshold) {continue;}
-      }
-      if (!endpoint_clearance.allows(*map, point.first, point.second, params.occ_threshold)) {continue;}
+      const std::pair<double, double> preferred{goal.pose.position.x, goal.pose.position.y};
       auto projected = frontier;
-      projected.goal_point = point;
+      projected.approach_points.clear();
+      const auto accept = [&](const std::pair<double, double> & point) {
+          int x = 0, y = 0;
+          if (!std::isfinite(point.first) || !std::isfinite(point.second) ||
+              !map->worldToMapNoThrow(point.first, point.second, x, y) ||
+              map->getCost(x, y) != 0 ||
+              !costmap->worldToMapNoThrow(point.first, point.second, x, y)) {return;}
+          const int global_cost = costmap->getCost(x, y);
+          if (global_cost < 0 || global_cost >= params.occ_threshold) {return;}
+          if (local_costmap && local_costmap->worldToMapNoThrow(point.first, point.second, x, y)) {
+            const int local_cost = local_costmap->getCost(x, y);
+            if (local_cost < 0 || local_cost >= params.occ_threshold) {return;}
+          }
+          for (const auto & accepted : projected.approach_points) {
+            if (std::hypot(accepted.first - point.first, accepted.second - point.second) < 0.20) {return;}
+          }
+          if (endpoint_clearance.allows(*map, point.first, point.second, params.occ_threshold)) {
+            projected.approach_points.push_back(point);
+          }
+        };
+      accept(preferred);
+      auto nearby = frontier.approach_points;
+      const auto distance = [&frontier](const auto & p) {
+          return std::hypot(p.first - frontier.centroid.first, p.second - frontier.centroid.second);
+        };
+      std::stable_sort(nearby.begin(), nearby.end(), [&](const auto & a, const auto & b) {
+          return distance(a) < distance(b);
+        });
+      for (const auto & point : nearby) {
+        if (projected.approach_points.size() >= 3) {break;}
+        accept(point);
+      }
+      if (projected.approach_points.empty()) {continue;}
+      projected.goal_point = projected.approach_points.front();
       safe.push_back(projected);
     }
     return safe;
@@ -135,7 +172,15 @@ def apply(output, replace):
         if (!first) {json << ',';} first = false;
         const auto point = *frontier.goal_point;
         json << "{\\"x\\":" << point.first << ",\\"y\\":" << point.second
-             << ",\\"size\\":" << frontier.size << '}';
+             << ",\\"size\\":" << frontier.size
+             << ",\\"frontier_anchor\\":{\\"x\\":" << frontier.centroid.first
+             << ",\\"y\\":" << frontier.centroid.second << "},\\"approaches\\":[";
+        bool first_approach = true;
+        for (const auto & approach : frontier.approach_points) {
+          if (!first_approach) {json << ',';} first_approach = false;
+          json << "{\\"x\\":" << approach.first << ",\\"y\\":" << approach.second << '}';
+        }
+        json << "]}";
       }
     }
     json << "]}";

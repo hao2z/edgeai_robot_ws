@@ -56,7 +56,9 @@ class MissionConfig(unittest.TestCase):
             self.assertEqual(Path(config['task_trees']['s1']).read_text(),
                              (ROOT/'src/edgeai_mission/config/tasks/s1.xml').read_text())
             self.assertEqual(config['single_rescue_assignment']['max_navigation_attempts'],1)
-            self.assertEqual(config['exploration_assignment']['max_navigation_attempts'],2)
+            self.assertEqual(config['exploration_assignment']['max_navigation_attempts'],
+                             yaml.safe_load((ROOT/'src/edgeai_mission/config/exploration.yaml').read_text())
+                             ['max_navigation_attempts'])
 
     def test_search_and_scan_geometry_derived_from_runtime(self):
         with tempfile.TemporaryDirectory() as temporary:

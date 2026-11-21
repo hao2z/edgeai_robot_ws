@@ -62,9 +62,9 @@ def handle(op,response):
  scenario=c.get('scenario')
  if a.task=='explore' and op=='check_complete' and scenario=='explore_incomplete':data['complete']=False
  if a.task=='s1' and op=='check_rescue' and scenario=='localization_runtime_died':data['complete']=False
- if a.task=='find_targets' and scenario in ('missing_c1','search_exhausted'):
-  if op=='select_target':success=False
-  if op=='search_target':success=scenario!='search_exhausted'
+ if a.task=='find_targets' and op=='poll' and (scenario or '').startswith('search_'):
+  success=False
+  data.update(category='fatal' if scenario=='search_fault' else 'search_budget_exhausted',reason='missing target')
  if scenario in ('retry','exhausted','updated') and op=='poll_navigation':
   success=counts[op]>({'retry':1,'exhausted':100,'updated':2}[scenario])
   if scenario=='updated':data['category']='target_updated'
@@ -87,7 +87,7 @@ def handle(op,response):
   if op=='yield_peer':
    success=scenario=='preplan_peer'
    if scenario=='preplan_peer_fatal':data['category']='fatal'
- if op=='record_success' and success:okay=True
+ if op in ('record_success','record_search_result') and success:okay=True
  response.success=success
  if a.task==c.get('fail_step'):data['category']='fatal'
  response.message=json.dumps(dict(success=success,**data))
@@ -99,7 +99,15 @@ try:
  while rclpy.ok():rclpy.spin_once(node,timeout_sec=.02)
 except (KeyboardInterrupt,rclpy.executors.ExternalShutdownException):pass
 finally:
- (d/('task-'+a.task+'-worker-result.json')).write_text(json.dumps(dict(success=okay)))
+ result=dict(success=okay)
+ if a.task=='find_targets' and okay:
+  missing_type={'search_normal_only':'cooperative','search_single_robot_partial':'normal',
+                'search_cooperative_only':'normal'}.get(c.get('scenario'))
+  missing=[t for t in c['required_targets']
+           if c.get('scenario')=='search_no_targets' or
+           (t['type']==missing_type and (c.get('scenario')!='search_single_robot_partial' or t['id']==3))]
+  result['task_result']=dict(missing=missing)
+ (d/('task-'+a.task+'-worker-result.json')).write_text(json.dumps(result))
  node.destroy_node()
  if rclpy.ok():rclpy.shutdown()
 raise SystemExit(0 if okay or c.get('false_zero_exit') else 1)
@@ -131,7 +139,7 @@ while True:
 
 
 class MissionROS(unittest.TestCase):
-    def exercise(self, *, cooperative=False, rescue=True, joint=False, localization=False, ready_delay=0., fail=None, block=None, timeout=5., complete=True, dead_process=False, omit_result=None, false_zero_exit=False, owned_navigation=False, scenario=None, kill_task_server=False, known_cells=100, grow_map=False, publish_map=True, tree='integrated.xml'):
+    def exercise(self, *, cooperative=False, rescue=True, joint=False, localization=False, ready_delay=0., fail=None, block=None, timeout=5., complete=True, dead_process=False, omit_result=None, false_zero_exit=False, owned_navigation=False, scenario=None, kill_task_server=False, known_cells=100, grow_map=False, publish_map=True):
         rclpy.init();peer=rclpy.create_node('mission_test_peer')
         publisher=peer.create_publisher(Empty,'/exploration_complete',QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
         maps=peer.create_publisher(OccupancyGrid,'/map',QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -154,15 +162,15 @@ class MissionROS(unittest.TestCase):
                     joint_mapping=joint,initial_pose_seed=not joint,
                     backend='frontier',initial_relative_pose=[0.,-.6,0.],
                     required_targets=[dict(id=1,type='normal')]+([dict(id=2,type='cooperative')] if cooperative else []),
-                    worker_script=str(worker),tree=str(ROOT/'src/edgeai_mission/config'/tree),
+                    worker_script=str(worker),tree=str(ROOT/'src/edgeai_mission/config/integrated.xml'),
                     unit_worker_script=str(units),task_trees={t:str(ROOT/'src/edgeai_mission/config/tasks'/f'{t}.xml') for t in ('explore','find_targets','s1','c1')},
                     task_wall_timeout_s=dict(explore=timeout),
                     exploration_timeout_s=timeout,wall_timeout_s=25.,fail_step=fail,
                     block_step=block or ('supplement_mapping' if scenario in ('frontier_during_supplement','monitor_missing') else None),
                     mapping=dict(min_known_area_m2=18.,supplement_attempts=3,reposition_timeout_s=60.),
                     omit_result=omit_result,false_zero_exit=false_zero_exit,owned_navigation=owned_navigation,scenario=scenario)
-                if tree=='midterm_part2.xml':
-                    c.update(demonstration_part='part2',initial_pose_seed=False,external_navigation=True)
+                if scenario=='search_single_robot_partial':
+                    c['required_targets'].append(dict(id=3,type='normal'))
                 if scenario=='missing_mapping_reference':c['initial_pose_seed']=False
                 config=d/'config.json';config.write_text(json.dumps(c))
                 if localization:
@@ -264,6 +272,24 @@ class MissionROS(unittest.TestCase):
         self.assertTrue(any(e['phase']=='MAPPING_READY' for e in events))
         self.assertTrue(any(e['phase']=='FRONTIERS_EXHAUSTED' and e.get('source')=='exploration_task' for e in events))
 
+    def test_target_search_budget_routes_only_to_available_rescue_tasks(self):
+        for scenario, task, cooperative in [('search_normal_only','s1',True),
+                ('search_cooperative_only','c1',True),('search_single_robot_partial','s1',False)]:
+            with self.subTest(scenario=scenario):
+                result,calls,events=self.exercise(cooperative=cooperative,scenario=scenario)
+                self.assertTrue(result['success'],result)
+                self.assertEqual(len(result['missing_targets']),1)
+                self.assertEqual(calls,['explore','quiesce','find_targets','save_map',task])
+                units=[e['unit'] for e in events if e['phase']=='UNIT_CALL' and e['task']=='find_targets']
+                self.assertEqual(units,['acquire','poll','cancel_all_navigation','record_search_result'])
+
+    def test_target_search_no_targets_or_fatal_fault_blocks_rescue(self):
+        for scenario, reason in [('search_no_targets','No rescue targets localized'),('search_fault','missing target')]:
+            with self.subTest(scenario=scenario):
+                result,calls,_=self.exercise(scenario=scenario)
+                self.assertFalse(result['success'],result)
+                self.assertIn(reason,result['reason'])
+                self.assertNotIn('s1',calls)
 
     def test_joint_task_completion_cannot_be_replaced_by_aggregate_event(self):
         result,calls,_=self.exercise(joint=True,rescue=False,timeout=2.,scenario='explore_incomplete')

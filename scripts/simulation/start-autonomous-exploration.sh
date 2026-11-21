@@ -69,7 +69,7 @@ else
 fi
 export EDGEAI_LANGUAGE=${EDGEAI_LANGUAGE:-zh}
 [[ $EDGEAI_LANGUAGE =~ ^(zh|en)$ ]] || { echo 'Language must be zh or en.' >&2; exit 2; }
-if [[ ${EDGEAI_JOINT_MAPPING:-false} == true && ( ( $arena == midterm && ${EDGEAI_COOPERATIVE_RESCUE:-true} == false ) || ${EDGEAI_MIDTERM_PART:-integrated} != integrated || ${EDGEAI_NAVIGATION_TEST:-false} == true || ${EDGEAI_SCAN360:-false} == true || ${EDGEAI_TURN_TEST:-false} == true || ${EDGEAI_RECOVERY_TEST:-false} == true ) ]]; then
+if [[ ${EDGEAI_JOINT_MAPPING:-false} == true && ( ( $arena == midterm && ${EDGEAI_COOPERATIVE_RESCUE:-true} == false ) || ${EDGEAI_NAVIGATION_TEST:-false} == true || ${EDGEAI_SCAN360:-false} == true || ${EDGEAI_TURN_TEST:-false} == true || ${EDGEAI_RECOVERY_TEST:-false} == true ) ]]; then
     echo 'Joint mapping requires an integrated two-robot mission.' >&2; exit 2
 fi
 [[ ${EDGEAI_DEPTH_OBSTACLES:-config} =~ ^(config|true|false)$ ]] || { echo 'Depth obstacles must be config, true or false.' >&2; exit 2; }
@@ -85,8 +85,8 @@ fi
 if [[ ${EDGEAI_JOINT_MAPPING:-false} == true ]] && ! grep -qx 'joint-monitor-v2-candidates' "$cache/frontier-install/edgeai-recovery-owner"; then
     echo 'Rebuild the joint exploration monitor: bash scripts/setup/build-frontier-runtime.sh' >&2; exit 1
 fi
-if ! grep -qx 'frontier-endpoint-clearance-v1' "$cache/frontier-install/edgeai-recovery-owner"; then
-    echo 'Rebuild the frontier endpoint check: bash scripts/setup/build-frontier-runtime.sh' >&2; exit 1
+if ! grep -qx 'frontier-approaches-v1' "$cache/frontier-install/edgeai-recovery-owner"; then
+    echo 'Rebuild the frontier approach exporter: bash scripts/setup/build-frontier-runtime.sh' >&2; exit 1
 fi
 export EDGEAI_RUNTIME_PROFILE=${EDGEAI_RUNTIME_PROFILE:-debug}
 [[ $EDGEAI_RUNTIME_PROFILE =~ ^(debug|performance)$ ]] || { echo 'Runtime profile must be debug or performance.' >&2; exit 2; }
@@ -132,6 +132,21 @@ print('Required targets: ' + ','.join(f"{t['id']}:{t['type']}" for t in targets)
 TARGET_CHECK
 fi
 echo "ROS backend=$EDGEAI_ROS_BACKEND controller=$controller arena=$arena domain=$domain duration=${duration}s runtime=$EDGEAI_RUNTIME_PROFILE gui=$EDGEAI_GUI rviz=$EDGEAI_RVIZ fps=$EDGEAI_RVIZ_FPS"
+if [[ ${EDGEAI_NAVIGATION_TEST:-false} != true && ${EDGEAI_TURN_TEST:-false} != true &&
+      ${EDGEAI_RECOVERY_TEST:-false} != true ]]; then
+    mission_source="$PROJECT_ROOT/src/edgeai_mission"
+    mission_bin="$EDGEAI_BUILD_ROOT/install/edgeai_mission/lib/edgeai_mission"
+    for binary in mission_coordinator task_executor; do
+        executable="$mission_bin/$binary"
+        if [[ ! -x $executable || "$mission_source/src/$binary.cpp" -nt $executable ||
+              "$mission_source/src/mission_process.hpp" -nt $executable ||
+              "$mission_source/action/ExecuteTask.action" -nt $executable ]]; then
+            echo "Mission executable missing or out of date: $binary." >&2
+            echo 'Run: bash scripts/setup/build-workspace.sh --packages-select edgeai_mission' >&2
+            exit 1
+        fi
+    done
+fi
 if $check_only; then
     for package in edgeai_simulation edgeai_mapping edgeai_navigation edgeai_exploration edgeai_perception edgeai_mission; do
         bash "$PROJECT_ROOT/scripts/ros/ros-command.sh" ros2 pkg prefix "$package"

@@ -2,7 +2,7 @@
 
 > 2026-11-10 更新：默认任务入口现为双机器人流程：robot1 探索/S1 → 共享地图与双 AMCL → C1。
 > 单机对照使用 `Start-Autonomous-Mission.ps1 -SingleRobot`。
-> 当前结果、预算限制与入口见 [项目状态](../project-status.md)。
+> 当前结果、预算限制与入口见 [项目状态](../../project-status.md)。
 
 场景依据 `KTH_EdgeAI_Midterm_Check_Task_Description.docx` 第 3 节和 Figure 1，使用文档原始的 0–5 米坐标。中期场景与原 `competition_rooms.sdf` 开发场景分开。
 
@@ -17,9 +17,9 @@ powershell -ExecutionPolicy Bypass -File .\Start-Autonomous-Mission.ps1
 
 robot1 世界起点为 (0.45, 0.55)、朝北，保持根命名空间；robot2 等待并使用独立前缀。检测使用 0.16 m 尺寸和 `1:normal,2:cooperative` 映射。探索自然完成后，第一任务先检查S1/C1并对缺失目标执行有预算的补充搜寻，全部必需目标定位后才进入S1救援。超时或进程异常不算探索完成。S1 完成后保存最终地图和目标、停止 SLAM，并启动共享地图与两机 AMCL，随后执行 C1。单机对照加 `-SingleRobot`，仅完成 S1。
 
-S1 参数在 `src/edgeai_navigation/config/midterm_single_rescue.yaml`，C1 参数在 `cooperative_rescue.yaml`；距离、停车与连续停留由任务树独立判定，不能仅以导航成功代替救援成功。S1要求0.50m内连续10秒，C1要求两机同时在0.70m内连续10秒。Windows 默认探索预算3600秒，各阶段另有预算，尚未统一成中期共享13分钟计时；详见 [任务流程](../task-workflow.md)。
+S1 参数在 `src/edgeai_navigation/config/midterm_single_rescue.yaml`，C1 参数在 `cooperative_rescue.yaml`；距离、停车与连续停留由任务树独立判定，不能仅以导航成功代替救援成功。S1要求0.50m内连续10秒，C1要求两机同时在0.70m内连续10秒。Windows 默认探索预算3600秒，各阶段另有预算，尚未统一成中期共享13分钟计时；详见 [任务流程](../../task-workflow.md)。
 
-救援导航明确失败（ABORTED，包括 TF_ERROR）后，默认保留 S1 目标额外重试 2 次；等待至少 1 秒墙钟时间，确认控制槽空闲、控制权未改变及配对 TF/里程计不超过 0.15 秒后重发。单次等待恢复上限为 5 秒墙钟时间，各次共用原导航和救援总预算。取消或控制权切换不会被重试覆盖。参数为 `navigation_max_retries`、`navigation_retry_delay_s`、`navigation_retry_wait_s` 和 `retry_tf_max_age_s`，详见 [救援执行说明](../normal-rescue.md)。
+救援导航明确失败（ABORTED，包括 TF_ERROR）后，默认保留 S1 目标额外重试 2 次；等待至少 1 秒墙钟时间，确认控制槽空闲、控制权未改变及配对 TF/里程计不超过 0.15 秒后重发。单次等待恢复上限为 5 秒墙钟时间，各次共用原导航和救援总预算。取消或控制权切换不会被重试覆盖。参数为 `navigation_max_retries`、`navigation_retry_delay_s`、`navigation_retry_wait_s` 和 `retry_tf_max_age_s`，详见 [救援执行说明](../../normal-rescue.md)。
 
 仅查看双机环境、不开启任务时显式使用：
 

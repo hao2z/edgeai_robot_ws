@@ -15,7 +15,7 @@
 
 - 建图与目标：[联合建图](joint-mapping.md)、[目标地图绑定](target-map-anchoring.md)。
 - 调试：[运动测试](navigation-test-environment.md)、[控制器诊断](controller-diagnostics.md)、[性能](simulation-performance.md)。
-- 比赛：[原始文档与要求](competition/)、[场地](competition/midterm-environment.md)。
+- 比赛：[原始文档与要求](competition/)、[中期验收归档](history/README.md#中期验收)。
 - 已验证版本的结果与边界：[命名空间验证记录](native-namespace-validation.md)。
 
 日期报告已收拢到[历史目录](history/README.md)。历史文字描述当时实现，不作为当前接口或参数依据，也不随代码更新。

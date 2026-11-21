@@ -109,6 +109,28 @@ TEST(RecoveryHistory, SmallRecoveryTranslationDoesNotForgetAttempt)
   history.clear();EXPECT_FALSE(history.tried({2.,2.,0.},{"backup",.1}));
 }
 
+TEST(RecoveryGeometry, PaddingOnlyExitCanCrossAnotherPaddingCellButNotTouchTheBody)
+{
+  nav2_costmap_2d::Costmap2D map(600,600,.005,0,0,0);
+  const RecoveryPose pose{2.,2.,0.};
+  const auto padded = body();
+  auto actual = padded;
+  for (auto & p : actual) {p.x -= std::copysign(.01,p.x); p.y -= std::copysign(.01,p.y);}
+  map.setCost(337,434,254);
+  map.setCost(338,434,254);
+  map.setCost(428,434,254);
+  const auto overlap = occupiedOverlap(map,padded,pose);
+  ASSERT_TRUE(overlap.valid);
+  ASSERT_GT(overlap.area,0.);
+  ASSERT_TRUE(occupiedOverlap(map,actual,pose).cells.empty());
+  EXPECT_TRUE(occupiedEscapeFree(map,actual,padded,pose,{"forward",.20},overlap));
+  map.setCost(428,432,254);
+  EXPECT_FALSE(occupiedEscapeFree(map,actual,padded,pose,{"forward",.20},overlap));
+  map.setCost(428,432,0);
+  map.setCost(428,434,255);
+  EXPECT_FALSE(occupiedEscapeFree(map,actual,padded,pose,{"forward",.20},overlap));
+}
+
 TEST(RecoveryGeometry, BodyOverlapAllowsPartialProgressAndRejectsUnknown)
 {
   nav2_costmap_2d::Costmap2D map(600,600,.005,0,0,0);

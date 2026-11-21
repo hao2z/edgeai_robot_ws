@@ -19,7 +19,7 @@ if [[ ${EDGEAI_EXPLORER:-frontier} != frontier ]]; then
 fi
 if [[ ! -f "$cache/frontier-install/edgeai-recovery-owner" ]] ||
    ! grep -qx '11864e4ac6789dc81fd71bad51e43339c01deca2 repeat-gain-v4-monitor' "$cache/frontier-install/edgeai-recovery-owner" ||
-   ! grep -qx 'frontier-endpoint-clearance-v1' "$cache/frontier-install/edgeai-recovery-owner"; then
+   ! grep -qx 'frontier-approaches-v1' "$cache/frontier-install/edgeai-recovery-owner"; then
     echo 'Build the coordinated explorer first: bash scripts/setup/build-frontier-runtime.sh' >&2
     exit 1
 fi
@@ -251,7 +251,7 @@ if [[ $mission_enabled == true ]]; then
         --root "$PROJECT_ROOT" --directory "$temp_dir" --rescue "$mission_rescue" \
         --map "${map_basename:-$temp_dir/map}" --duration "$duration" --backend "$backend" \
         --cooperative "$cooperative" --rescue-enabled "${EDGEAI_RESCUE:-true}" \
-        --part "${EDGEAI_MIDTERM_PART:-integrated}" --robots-file "$robots_file" --targets-file "$targets_config"
+        --robots-file "$robots_file" --targets-file "$targets_config"
     target_types=$(python3 -c 'import json,sys; rows=json.load(open(sys.argv[1]))["required_targets"]; print(",".join(str(t["id"])+":"+t["type"] for t in rows))' "$temp_dir/mission-runtime.json")
     perception_args+=(-p "target_types:=$target_types")
     mission_executable="$(ros2 pkg prefix edgeai_mission)/lib/edgeai_mission/mission_coordinator"

@@ -184,12 +184,14 @@ class Rescue(Node):
         if self.get_clock().now().nanoseconds/1e9-started > self.c['navigation_timeout_s']:
             raise RuntimeError('Rescue navigation simulation timeout (shared across retries)')
 
-    def latest_goal(self, goal):
+    def latest_goal(self, goal, *, require_registry=False):
         """Refresh geometry for the selected ID; never change rescue identity."""
         if self.c['goal_source'] != 'detected_target':
             return dict(goal)
         registry = self.read_target_registry()
         if registry is None:
+            if require_registry:
+                raise ValueError('Updated rescue target estimate unavailable')
             return dict(goal)
         nominal=select_goal(dict(self.c, target_id=goal['target_id']), registry)
         if 'approach_angle_rad' in goal:

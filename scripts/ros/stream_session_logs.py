@@ -16,14 +16,14 @@ COOPERATIVE = dict(
     TEST_SETUP='准备独立地图与双车粗略起点', AMCL_ACTIVE='AMCL已激活',
     INITIAL_POSE_SENT='已下发粗略初始位姿', AUTHORITY_ACQUIRED='已取得导航控制权',
     LOCALIZATION_FAILED='双车定位未收敛',
-    WAITING_S1='等待 S1 完成', HANDOVER_REQUESTED='准备共享地图交接', HANDOVER='开始共享地图交接',
+    WAITING_S1='等待单目标救援完成', HANDOVER_REQUESTED='准备共享地图交接', HANDOVER='开始共享地图交接',
     NAVIGATION_WAITING='等待导航组件激活', NAVIGATION_READY='双机导航已就绪',
     LOCALIZING='正在校准双机定位', LOCALIZED='双机定位已通过',
     PARKING_SELECTED='已选定双机停车点', PLAN_REJECTED='候选停车点不可达',
     PLAN_BLOCKED_BY_PARKED_PEER='候选路径被对方车身阻挡',
     JOINT_DWELL='开始检查双机救援停留', RESCUE_REPAIR='重新调整双机救援位姿',
-    TARGET_UNAVAILABLE='C1 位置暂不可用', TARGET_UPDATED='已更新 C1 位置',
-    NAVIGATING='前往救援停车点', NAV_RESULT='救援导航结果', RESULT='C1 救援结果')
+    TARGET_UNAVAILABLE='协作目标位置暂不可用', TARGET_UPDATED='已更新协作目标位置',
+    NAVIGATING='前往救援停车点', NAV_RESULT='救援导航结果', RESULT='协作目标救援结果')
 
 ROS_LINE = re.compile(r'\[(?:DEBUG|INFO|WARN|ERROR|FATAL)\]\s+\[[^\]]+\]\s+\[([^\]]+)\]:\s*(.*)')
 RECOVERY_KINDS = dict(spin='旋转', backup='后退', drive_on_heading='前进', escape_occupied='重叠脱困')
@@ -106,9 +106,10 @@ class EventReducer:
         phase = name[len(prefix):]
         data.setdefault('phase', phase)
         failure = data.get('success') is False or data.get('details', {}).get('success') is False
+        search_budget = phase == 'TASK_FEEDBACK' and data.get('details', {}).get('category') == 'search_budget_exhausted'
         warning = phase in ('MAPPING_AREA_INSUFFICIENT', 'TASK_STOP_UNCONFIRMED',
-                            'PLAN_REJECTED', 'PLAN_BLOCKED_BY_PARKED_PEER', 'TARGET_UNAVAILABLE')
-        level = 'ERROR' if failure or phase=='LOCALIZATION_FAILED' else ('WARN' if warning else
+                            'PLAN_REJECTED', 'PLAN_BLOCKED_BY_PARKED_PEER', 'TARGET_UNAVAILABLE') or search_budget or data.get('missing_targets')
+        level = 'ERROR' if (failure and not search_budget) or phase=='LOCALIZATION_FAILED' else ('WARN' if warning else
             ('OK' if data.get('success') is True or phase=='LOCALIZATION_READY' else 'INFO'))
         if source == 'mission':
             description = mission_description(data, self.selected_language)
@@ -210,6 +211,7 @@ class EventReducer:
                     COMPLETED=('双车探索完成', 'Fleet exploration completed'),
                     CLOSED=('探索协调结束', 'Exploration coordination closed'))
                 if searching:names.update(STARTED=('双车搜寻启动','Fleet target search started'),
+                    PARTIAL=('搜寻结束，交接已定位目标','Search ended; handing over localized targets'),
                     ASSIGNED=('前往观察候选点','Navigate to observation candidate'),
                     ARRIVED=('搜寻动作完成','Search action completed'),
                     SWEEP_STARTED=('转圈观察','Observation sweep started'),
@@ -217,17 +219,20 @@ class EventReducer:
                     COMPLETED=('所需目标已找全','All required targets localized'),
                     CLOSED=('双车搜寻结束','Fleet target search closed'),
                     FAILED=('双车搜寻失败','Fleet target search failed'))
-                if rescuing:names.update(STARTED=('单机救援分配启动','Single rescue allocation started'),
-                    SELECTED=('分配单机救援停车点','Assign single rescue parking'),
-                    ASSIGNED=('前往单机救援停车点','Navigate to single rescue parking'),
+                if rescuing:names.update(STARTED=('单目标救援分配启动','Single-target rescue allocation started'),
+                    SELECTED=('分配单目标救援停车点','Assign single-target rescue parking'),
+                    ASSIGNED=('前往单目标救援停车点','Navigate to single-target rescue parking'),
+                    TARGET_REPLANNED=('原机器人继续救援，已更新停车点','Assigned robot resumes rescue with updated parking goal'),
                     REASSIGN=('救援失败回退，重新分配','Rescue fallback; reallocate'),
                     ARRIVED=('已到达救援停车点','Rescue parking reached'),
                     NAV_FAILED=('救援导航失败','Rescue navigation failed'),
                     TARGET_COMPLETED=('单个目标救援成功','Target rescued'),
                     TARGET_SKIPPED=('跳过本轮无法完成的目标','Target skipped'),
-                    COMPLETED=('普通目标救援阶段结束','Normal rescue stage finished'),
-                    CLOSED=('单机救援分配结束','Single rescue allocation closed'),
-                    FAILED=('单机救援分配失败','Single rescue allocation failed'))
+                    COMPLETED=('单目标救援阶段结束','Single-target rescue stage finished'),
+                    CLOSED=('单目标救援分配结束','Single-target rescue allocation closed'),
+                    FAILED=('单目标救援分配失败','Single-target rescue allocation failed'))
+                if phase == 'ASSIGNED' and (data.get('goal') or {}).get('frontier_approach_changed'):
+                    names['ASSIGNED'] = ('更换前沿进场点', 'Try another approach to the same frontier')
                 description = names.get(phase, (phase, phase))[self.selected_language == 'en']
                 if data.get('robot'):
                     description += ' · '+data['robot']
@@ -237,6 +242,8 @@ class EventReducer:
                 target_id = data.get('target_id', data.get('goal', {}).get('target_id'))
                 if rescuing and target_id is not None:
                     description += f' · ID {target_id}'
+                if phase == 'PARTIAL' and data.get('missing'):
+                    description += ' · ID '+', '.join(str(target['id']) for target in data['missing'])
                 if data.get('reason'):
                     description += ' · '+data['reason']
                 if data.get('classification'):
@@ -246,7 +253,7 @@ class EventReducer:
                 level = 'INFO'
                 if phase == 'FAILED' or data.get('success') is False:
                     level = 'ERROR'
-                elif phase in ('NAV_FAILED', 'TARGET_SKIPPED') or data.get('skipped'):
+                elif phase in ('NAV_FAILED', 'TARGET_SKIPPED', 'PARTIAL') or data.get('skipped'):
                     level = 'WARN'
                 elif phase in ('COMPLETED', 'TARGET_COMPLETED'):
                     level = 'OK'

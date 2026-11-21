@@ -1,6 +1,6 @@
 # 双机器人联合建图
 
-入口为 `Start-Autonomous-Mission.ps1 -JointMapping` 或 `bash edgeai.sh mission --joint-mapping`。保留不带选项的单机建图集成任务，中期检查的独立 P1/P2 不启用联合模式。
+入口为 `Start-Autonomous-Mission.ps1 -JointMapping` 或 `bash edgeai.sh mission --joint-mapping`。默认由单台机器人建图。
 
 配置集中在 `src/edgeai_mapping/config/joint_mapping.yaml`。两车初始相对位姿是粗估值，不读取世界坐标；机器人在初始激光配准完成前应保持静止。配准要求重叠、残差、几何可观性及多个不同时间样本一致，不确定或超时直接报告启动失败。
 

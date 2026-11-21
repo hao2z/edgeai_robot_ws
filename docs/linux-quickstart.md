@@ -20,15 +20,14 @@ bash edgeai.sh check
 
 ## 日常操作
 
-主任务、中期检查和手动导航测试支持 `--language en` / `--language zh`，默认中文。例如 `bash edgeai.sh midterm --language en`。其他子进程继承 `EDGEAI_LANGUAGE`，也可使用 `EDGEAI_LANGUAGE=en bash edgeai.sh cooperative`。项目可读事件和自定义 RViz 面板随语言切换，原始 ROS 日志保持原文。
+主任务和手动导航测试支持 `--language en` / `--language zh`，默认中文。例如 `bash edgeai.sh mission --language en`。其他子进程继承 `EDGEAI_LANGUAGE`，也可使用 `EDGEAI_LANGUAGE=en bash edgeai.sh cooperative`。项目可读事件和自定义 RViz 面板随语言切换，原始 ROS 日志保持原文。
 
-联合建图集成任务：`bash edgeai.sh mission --joint-mapping`，参数和接口见 [联合建图](joint-mapping.md)。这是独立启用的新模式；不带选项保持原单机建图流程，中期检查 P1/P2 入口不启用它。
+联合建图集成任务：`bash edgeai.sh mission --joint-mapping`，参数和接口见 [联合建图](joint-mapping.md)。默认由单台机器人建图。
 
 | 命令 | 用途 |
 |---|---|
-| `bash edgeai.sh mission` | 默认完整任务：RPP、Smac Lattice、中期场地、双机器人；探索阶段3600秒墙钟上限 |
-| `bash edgeai.sh midterm` | 独立Part1建图找目标 → 场景重启 → Part2 S1/C1；共用780秒墙钟，详见中期检查清单 |
-| `bash edgeai.sh mission --single-robot` | 单机建图和S1救援对照 |
+| `bash edgeai.sh mission` | 默认集成任务，使用 RPP、Smac Lattice 和 midterm 场地，探索阶段墙钟上限为 3600 秒；可用 `--arena competition` 切换场地 |
+| `bash edgeai.sh mission --single-robot` | 单机建图和单目标救援对照 |
 | `bash edgeai.sh navigation` | 加载仿真真值地图与定位，单机手动选点测试 |
 | `bash edgeai.sh cooperative` | 使用上一轮运行参数，跳过探索/S1，直接做静态地图C1专项 |
 | `bash edgeai.sh diagnose --duration 20 --hz 10` | 只读采样最新会话的控制器和速度链，保存诊断摘要 |
@@ -63,7 +62,7 @@ bash edgeai.sh cooperative --filter-check
 
 ## 任务树与结果
 
-第一任务先建图并补齐所有必需救援目标，再执行S1、地图交接和C1。总树在src/edgeai_mission/config/integrated.xml，补搜树在config/tasks/find_targets.xml，S1/C1各有独立任务树。修改源码或新增包后先重新构建。
+第一阶段先建图并搜寻目标，随后保存地图、启动定位，再对已定位目标执行单目标救援和协作目标救援。总树在 `src/edgeai_mission/config/integrated.xml`，搜寻树在 `config/tasks/find_targets.xml`。若启动提示任务程序过期，运行 `bash scripts/setup/build-workspace.sh --packages-select edgeai_mission`。
 
 会话内查看target-search-result.json、rescue-result.json、cooperative-result.json和mission-result.json；任务树快照在mission-trees/，单位结果在task-unit-events.jsonl。第一任务搜寻复用midterm_single_rescue.yaml的search_*配置，实际目标清单见mission-runtime.json的required_targets。探索、补搜和救援预算独立，--duration不是总任务时限。
 

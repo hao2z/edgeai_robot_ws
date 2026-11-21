@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import signal
-import shutil
 import subprocess
 import sys
 import time
@@ -15,7 +14,7 @@ from ament_index_python.packages import get_package_share_directory
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'scripts/ros'))
-from language import localize, language
+from language import language
 sys.path[:0]=[str(ROOT/'src/edgeai_simulation/launch'),str(ROOT/'src/edgeai_simulation/tools')]
 from simulation_support import make_world
 from generate_navigation_truth_map import generate
@@ -28,12 +27,8 @@ def main():
     parser.add_argument('--duration',type=float,default=600.)
     parser.add_argument('--domain',type=int,default=86)
     parser.add_argument('--filter-check',action='store_true',help='Compare raw and filtered SLAM in the initial robot arrangement')
-    parser.add_argument('--midterm-part2',action='store_true',help='Both robots start in the start area; coordinator executes S1 then C1')
-    parser.add_argument('--prepared-map',type=Path,help='Prebuilt map in arena/world coordinates, used only in Part2')
-    parser.add_argument('--verification-seconds',type=float,default=0.,help='Keep the stopped Part2 scene open after success')
     args=parser.parse_args();os.environ['EDGEAI_LANGUAGE']=language();directory=args.directory.resolve();directory.mkdir(parents=True,exist_ok=True)
-    if args.midterm_part2 and args.filter_check:parser.error('Part2 cannot run the filter diagnostic')
-    if args.duration<=0 or args.verification_seconds<0:parser.error('Invalid time budget')
+    if args.duration<=0:parser.error('Invalid time budget')
     nav=yaml.safe_load(args.params.read_text())
     # Use current shared costmap layers when replaying an older controller snapshot.
     shared=yaml.safe_load((ROOT/'src/edgeai_navigation/config/nav2_exploration_rectangle.yaml').read_text())
@@ -55,23 +50,15 @@ def main():
     (directory/'nav2-runtime.yaml').write_text(yaml.safe_dump(nav,sort_keys=False))
     share=ROOT/'src/edgeai_simulation';targets=share/'config/targets_midterm.yaml'
     world=directory/'truth-world.sdf';make_world(share,targets,world,share/'worlds/midterm.sdf')
-    if args.prepared_map:
-        metadata=yaml.safe_load(args.prepared_map.read_text())
-        image=args.prepared_map.parent/metadata['image']
-        destination=directory/('cooperative-map'+image.suffix)
-        shutil.copyfile(image,destination);metadata['image']=destination.name
-        (directory/'cooperative-map.yaml').write_text(yaml.safe_dump(metadata))
-    else:generate(world,directory/'cooperative-map')
+    generate(world,directory/'cooperative-map')
     data=yaml.safe_load(targets.read_text())
     (directory/'cooperative-targets.json').write_text(json.dumps(dict(frame_id="map",targets=[
         dict(id=t['id'],type=t['type'],x=t['pose'][0],y=t['pose'][1],yaw=t['pose'][5],
              confirmed=True,spread_m=0.,observations=1,source='specified arena coordinates')
         for t in data['targets']]),indent=2))
-    if args.midterm_part2:
-        shutil.copyfile(directory/'cooperative-targets.json',directory/'targets.json')
     robots=yaml.safe_load((share/'config/robots_midterm.yaml').read_text())
     # First robot starts beside S1, as after successful single rescue.
-    if not args.filter_check and not args.midterm_part2:robots['robots'][0]['pose']=[1.,3.65,.01,0.,0.,1.5707963267948966]
+    if not args.filter_check:robots['robots'][0]['pose']=[1.,3.65,.01,0.,0.,1.5707963267948966]
     (directory/'robots.yaml').write_text(yaml.safe_dump(robots))
     (directory/'cooperative-test-initial.json').write_text(json.dumps([
         [r['pose'][0],r['pose'][1],r['pose'][5]] for r in robots['robots']]))
@@ -154,39 +141,6 @@ def main():
                 bootstrap.finish_initialization()
             finally:
                 os.dup2(previous_stderr,2);os.close(previous_stderr)
-        if args.midterm_part2:
-            from ament_index_python.packages import get_package_prefix
-            sys.path.insert(0,str(ROOT/'src/edgeai_mission/scripts'))
-            from prepare_mission import prepare
-            settings=prepare(ROOT,directory,ROOT/'src/edgeai_navigation/config/midterm_single_rescue.yaml',
-                directory/'map',args.duration,True,'frontier',targets_file=targets)
-            settings.update(tree=str(ROOT/'src/edgeai_mission/config/midterm_part2.xml'),
-                initial_pose_seed=False,cooperative_static_test=True,external_navigation=True,
-                post_mapping_localization=False,wall_timeout_s=args.duration,demonstration_part='part2')
-            (directory/'mission-runtime.json').write_text(json.dumps(settings,indent=2))
-            (directory/'ready').touch()
-            # Reuse coordinator process supervision without changing task logic.
-            owned={str(i):dict(pid=child.pid,start_ticks=Path(f'/proc/{child.pid}/stat').read_text().split()[21])
-                   for i,child in enumerate(processes+[bootstrap.process])}
-            (directory/'mission-processes.json').write_text(json.dumps(owned))
-            binary=Path(get_package_prefix('edgeai_mission'))/'lib/edgeai_mission/mission_coordinator'
-            coordinator=launch('mission',[str(binary),'--ros-args','-p','use_sim_time:=true',
-                '-p','config:='+str(directory/'mission-runtime.json')])
-            startup_phase='S1/C1 task trees'
-            end=time.monotonic()+args.duration
-            print(localize('PART2_READY: 两车起始区定位完成；任务树开始 S1 → C1'),flush=True)
-            while coordinator.poll() is None:
-                if time.monotonic()>end:raise subprocess.TimeoutExpired('Part2 mission',args.duration)
-                if bootstrap.process.poll() is not None:raise RuntimeError('Part2 localization/navigation exited')
-                rclpy.spin_once(bootstrap,timeout_sec=.05)
-            saved=directory/'mission-result.json'
-            result=0 if coordinator.returncode==0 and saved.exists() and json.loads(saved.read_text()).get('success') else 1
-            print('PART2_RESULT: '+(saved.read_text() if saved.exists() else 'No confirmed result'),flush=True)
-            if result==0 and args.verification_seconds>0:
-                print(localize(f'核验阶段：保持停车画面 {args.verification_seconds:.0f} 秒；结果位于 {directory}'),flush=True)
-                until=time.monotonic()+args.verification_seconds
-                while time.monotonic()<until:rclpy.spin_once(bootstrap,timeout_sec=.1)
-            return result
         # Exercise the same task Action and behavior tree as the default mission.
         from ament_index_python.packages import get_package_prefix
         import rclpy

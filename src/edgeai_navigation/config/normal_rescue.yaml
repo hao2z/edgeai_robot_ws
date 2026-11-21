@@ -5,7 +5,7 @@ goal_source: detected_target  # detected_target 或 map_pose
 search_enabled: true
 search_suspects:
   enabled: false  # 中期场景默认启用；其他目标尺寸需配置检测节点。
-search_timeout_s: 120.0
+search_timeout_s: 120.0  # 搜寻仿真时间上限；到时交接已定位的目标。
 search_max_positions: 6
 search_spacing_m: 1.0
 search_clearance_m: 0.40

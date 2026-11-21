@@ -32,12 +32,13 @@ class OccupiedEscapeROS(unittest.TestCase):
                 t=TransformStamped();t.header.frame_id='odom';t.child_frame_id='base_footprint';t.header.stamp=node.get_clock().now().to_msg()
                 t.transform.translation.x=state['x'];t.transform.translation.y=.5;t.transform.rotation.w=1.;broadcaster.sendTransform(t)
                 m=Costmap();m.header.frame_id='odom';m.header.stamp=t.header.stamp
-                m.metadata.resolution=.005;m.metadata.size_x=m.metadata.size_y=200;m.metadata.origin.orientation.w=1.
-                data=[0]*40000;column=121 if state['mode']=='actual' else 123
-                for y in range(200):data[y*200+column]=255 if state['mode']=='unknown' else 254
+                m.metadata.resolution=.005;m.metadata.size_x=250;m.metadata.size_y=200
+                m.metadata.origin.position.x=-.25;m.metadata.origin.orientation.w=1.
+                data=[0]*50000;column=171 if state['mode']=='actual' else 173
+                for y in range(200):data[y*250+column]=255 if state['mode']=='unknown' else 254
                 if state['mode']=='partial':
                     for y in range(200):
-                        for x in range(110,124):data[y*200+x]=254
+                        for x in range(160,174):data[y*250+x]=254
                 m.data=data;pub.publish(m)
             timer=node.create_timer(.02,tick)
             def wait(future,seconds=10):
@@ -64,9 +65,9 @@ class OccupiedEscapeROS(unittest.TestCase):
                         self.assertTrue(wait(lifecycle.call_async(req)).success)
                     action=ActionClient(node,DriveOnHeading,'/escape_occupied')
                     self.assertTrue(action.wait_for_server(timeout_sec=5));spin(.3)
-                    def attempt(mode,move):
+                    def attempt(mode,move,distance=-.05):
                         state.update(x=.5,v=0.,mode=mode,move=move,nonzero=0);spin(.2)
-                        request=DriveOnHeading.Goal();request.target.x=-.05;request.speed=.03;request.time_allowance.sec=8
+                        request=DriveOnHeading.Goal();request.target.x=distance;request.speed=.03;request.time_allowance.sec=10
                         handle=wait(action.send_goal_async(request));self.assertTrue(handle.accepted)
                         result=wait(handle.get_result_async());spin(.1)
                         self.assertAlmostEqual(state['v'],0.,places=5)
@@ -84,6 +85,9 @@ class OccupiedEscapeROS(unittest.TestCase):
                     self.assertEqual(result.status,4,(Path(tmp)/'behavior.log').read_text())
                     self.assertGreater(state['nonzero'],0);self.assertLess(state['x'],.46)
                     self.assertIn('OCCUPIED_ESCAPE_PROGRESS',(Path(tmp)/'behavior.log').read_text())
+                    result=attempt('partial',True,distance=-.20)
+                    self.assertEqual(result.status,4,(Path(tmp)/'behavior.log').read_text())
+                    self.assertLess(state['x'],.44)
                     for mode in ('padding','actual'):
                         result=attempt(mode,False)
                         self.assertEqual(result.status,6);self.assertGreater(state['nonzero'],0)

@@ -12,7 +12,7 @@ import yaml
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path[:0]=[str(ROOT/'src/edgeai_mission'),str(ROOT/'src/edgeai_exploration')]
-from edgeai_tasks.fleet_search import FleetSearchUnits, clone_candidates, commit_candidate, missing_targets
+from edgeai_tasks.fleet_search import FleetSearchUnits, SearchBudgetExhausted, clone_candidates, commit_candidate, missing_targets
 from edgeai_tasks.search_candidates import SpatialCandidates
 from edgeai_tasks.exploration import AssignmentPolicy
 
@@ -76,6 +76,25 @@ class FleetSearchTests(unittest.TestCase):
         self.assertEqual([(r,g['x']) for r,g in sent],[('robot1',1.),('robot2',4.)])
         self.assertEqual(unit.planners['robot1'].attempted,{0})
         self.assertEqual(unit.planners['robot2'].attempted,{1})
+
+    def test_search_timeout_leaves_cancellation_and_partial_handover_to_tree(self):
+        unit, _ = self.make_unit()
+        now = [0]
+        unit.now_ns = lambda: now[0]
+        unit._advance = lambda: None
+        unit.missing = lambda: [dict(id=1, type='normal')]
+        unit.event = lambda *args, **kwargs: None
+        unit._save = lambda: None
+        unit.started_ns = 0
+        now[0] = 120_000_000_000
+        sweep = dict(record=dict(kind='sweep', sent_ns=now[0]-500_000_000))
+        unit.pending['robot1'] = sweep
+        with self.assertRaises(SearchBudgetExhausted):
+            unit.poll()
+        self.assertIs(unit.pending['robot1'], sweep)
+        unit.pending.clear()
+        self.assertEqual(unit.record_search_result(), dict(complete=True, missing=unit.missing()))
+        self.assertTrue(unit.success)
 
     def suspect_unit(self, positions):
         unit,sent=self.make_unit()
