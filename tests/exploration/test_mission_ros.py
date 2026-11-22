@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import sys
 import rclpy
 from ament_index_python.packages import get_package_prefix
 from geometry_msgs.msg import TransformStamped
@@ -17,6 +18,10 @@ from rclpy.qos import QoSProfile, DurabilityPolicy
 from tf2_ros import StaticTransformBroadcaster
 
 ROOT=Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(ROOT/'src/edgeai_mission/scripts'))
+from prepare_mission import load_task2b_plan
+
+COMPETITION_TARGETS=[dict(id=i,type='normal') for i in (1,2,3)] + [dict(id=10,type='cooperative')]
 WORKER='''import argparse,json,time,signal,subprocess
 from pathlib import Path
 p=argparse.ArgumentParser();p.add_argument('--step');p.add_argument('--config');a=p.parse_args()
@@ -41,7 +46,7 @@ UNITS='''import argparse,json,time,signal,subprocess
 from pathlib import Path
 import rclpy
 from std_srvs.srv import Trigger
-p=argparse.ArgumentParser();p.add_argument('--task');p.add_argument('--config');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--task');p.add_argument('--config');p.add_argument('--target-ids',type=int,nargs='+',default=[]);a=p.parse_args()
 c=json.loads(Path(a.config).read_text());d=Path(c['directory']);okay=False;first=True;counts={}
 rclpy.init();node=rclpy.create_node(a.task+'_fake_units')
 signal.signal(signal.SIGTERM,lambda *_:(_ for _ in ()).throw(KeyboardInterrupt()))
@@ -100,6 +105,9 @@ try:
 except (KeyboardInterrupt,rclpy.executors.ExternalShutdownException):pass
 finally:
  result=dict(success=okay)
+ if a.task in ('s1','c1') and okay:
+  result['completed_target_ids']=[] if a.task=='s1' and c.get('scenario')=='rescue_incomplete' else a.target_ids
+  if c.get('scenario')=='task2b_partial' and a.target_ids==[1,3]:result['completed_target_ids']=[1]
  if a.task=='find_targets' and okay:
   missing_type={'search_normal_only':'cooperative','search_single_robot_partial':'normal',
                 'search_cooperative_only':'normal'}.get(c.get('scenario'))
@@ -139,7 +147,7 @@ while True:
 
 
 class MissionROS(unittest.TestCase):
-    def exercise(self, *, cooperative=False, rescue=True, joint=False, localization=False, ready_delay=0., fail=None, block=None, timeout=5., complete=True, dead_process=False, omit_result=None, false_zero_exit=False, owned_navigation=False, scenario=None, kill_task_server=False, known_cells=100, grow_map=False, publish_map=True):
+    def exercise(self, *, cooperative=False, rescue=True, joint=False, localization=False, ready_delay=0., fail=None, block=None, timeout=5., complete=True, dead_process=False, omit_result=None, false_zero_exit=False, owned_navigation=False, scenario=None, kill_task_server=False, known_cells=100, grow_map=False, publish_map=True, task2b_plan=None):
         rclpy.init();peer=rclpy.create_node('mission_test_peer')
         publisher=peer.create_publisher(Empty,'/exploration_complete',QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
         maps=peer.create_publisher(OccupancyGrid,'/map',QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -171,6 +179,17 @@ class MissionROS(unittest.TestCase):
                     omit_result=omit_result,false_zero_exit=false_zero_exit,owned_navigation=owned_navigation,scenario=scenario)
                 if scenario=='search_single_robot_partial':
                     c['required_targets'].append(dict(id=3,type='normal'))
+                if scenario in ('task2b_full','task2b_partial'):
+                    c['wall_timeout_s']=45.
+                    c['required_targets'] += [dict(id=i,type='normal') for i in (3,4)]
+                    c['task2b_plan']=[dict(id=name,target_id=target,
+                        kind='cooperative' if target==2 else 'normal',requires_success=deps)
+                        for name,target,deps in [('first',4,[]),('left',1,['first']),
+                                                ('right',3,['first']),('joint',2,['left','right'])]]
+                if task2b_plan is not None:
+                    c['wall_timeout_s']=45.
+                    c['required_targets']=COMPETITION_TARGETS
+                    c['task2b_plan']=load_task2b_plan(task2b_plan,COMPETITION_TARGETS)
                 if scenario=='missing_mapping_reference':c['initial_pose_seed']=False
                 config=d/'config.json';config.write_text(json.dumps(c))
                 if localization:
@@ -185,7 +204,7 @@ class MissionROS(unittest.TestCase):
                 log=(d/'coordinator.log').open('w+')
                 executable=Path(get_package_prefix('edgeai_mission'))/'lib/edgeai_mission/mission_coordinator'
                 process=subprocess.Popen([str(executable),'--ros-args','-p','use_sim_time:=false','-p','config:='+str(config)],stdout=log,stderr=log)
-                began=time.monotonic();deadline=began+35.;cancel_sent=None
+                began=time.monotonic();deadline=began+max(35.,c['wall_timeout_s']+10.);cancel_sent=None
                 while process.poll() is None and time.monotonic()<deadline:
                     rclpy.spin_once(peer,timeout_sec=.02)
                     odom=Odometry();odom.header.stamp=peer.get_clock().now().to_msg();odom.pose.pose.orientation.w=1.
@@ -246,6 +265,9 @@ class MissionROS(unittest.TestCase):
         ready=next(i for i,e in enumerate(events) if e['phase']=='LOCALIZATION_READY')
         s1=next(i for i,e in enumerate(events) if e['phase']=='TASK_REQUESTED' and e['task']=='s1')
         self.assertLess(ready,s1)
+        self.assertEqual(events[s1]['target_ids'],[1])
+        self.assertEqual([(r['target_ids'],r['completed_target_ids']) for r in result['rescue_results']],
+                         [([1],[1]),([2],[2])])
         c1_units=[e.get('unit') for e in events if e.get('task')=='c1' and e['phase']=='UNIT_CALL']
         self.assertIn('wait_navigation_ready',c1_units)
         self.assertNotIn('localize',c1_units)
@@ -257,6 +279,40 @@ class MissionROS(unittest.TestCase):
         self.assertEqual(calls.count('localization'),1)
         self.assertIn('s1',calls);self.assertIn('c1',calls)
         self.assertTrue(any(e['phase']=='LOCALIZATION_STATE_RETRY' for e in events))
+
+    def test_incomplete_single_rescue_keeps_failure_and_dispatches_cooperative_target(self):
+        result,calls,_=self.exercise(cooperative=True,localization=True,scenario='rescue_incomplete')
+        self.assertFalse(result['success'],result)
+        self.assertEqual(calls[-2:],['s1','c1'],result)
+        self.assertEqual([(r['success'],r['completed_target_ids']) for r in result['rescue_results']],
+                         [(False,[]),(True,[2])])
+
+    def test_task2b_batches_parallel_targets_and_respects_success_dependencies(self):
+        for scenario in ('task2b_full','task2b_partial'):
+            with self.subTest(scenario=scenario):
+                result,_,events=self.exercise(cooperative=True,localization=True,scenario=scenario)
+                complete=scenario=='task2b_full'
+                self.assertEqual(result['success'],complete,result)
+                dispatched=[e['target_ids'] for e in events if e['phase']=='TASK_REQUESTED' and e.get('stage')=='2B']
+                self.assertEqual(dispatched,[[4],[1,3],[2]] if complete else [[4],[1,3]])
+                states={r['id']:r['state'] for r in result['task2b_results']}
+                self.assertEqual(states['left'],'succeeded')
+                self.assertEqual(states['joint'],'succeeded' if complete else 'blocked')
+
+    def test_task2b_competition_plans(self):
+        plans=Path(os.environ.get('EDGEAI_TASK2B_TEST_PLANS',
+                                 ROOT/'src/edgeai_mission/config/task2b'))
+        for name,expected in [('competition_dependencies',[[2],[1,3],[10]]),
+                              ('competition_parallel_then_t2',[[1,3],[2]]),
+                              ('competition_cooperative_first',[[10],[2]])]:
+            with self.subTest(plan=name):
+                result,_,events=self.exercise(cooperative=True,localization=True,
+                                              task2b_plan=plans/f'{name}.yaml')
+                self.assertTrue(result['success'],result)
+                dispatched=[sorted(e['target_ids']) for e in events
+                            if e['phase']=='TASK_REQUESTED' and e.get('stage')=='2B']
+                self.assertEqual(dispatched,expected)
+                self.assertEqual({t['state'] for t in result['task2b_results']},{'succeeded'})
 
     def test_localization_start_failure_blocks_rescue(self):
         result,calls,_=self.exercise(localization=True,scenario='localization_start_failed')

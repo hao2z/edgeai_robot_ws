@@ -1,6 +1,9 @@
 #include <iostream>
 #include <map>
 #include <cstdlib>
+#include <algorithm>
+#include <set>
+#include <sys/file.h>
 #include "mission_process.hpp"
 #include "behaviortree_cpp/bt_factory.h"
 #include "rclcpp/rclcpp.hpp"
@@ -18,6 +21,7 @@ public:
   fs::path config, directory;
   std::string task, reason;
   std::shared_ptr<TaskHandle> active;
+  int rescue_lock{-1};
   rclcpp_action::Server<Task>::SharedPtr server;
   Child worker;
   std::string feedback_phase;
@@ -49,7 +53,26 @@ public:
     c=readJson(config);directory=c.at("directory").get<std::string>();
     server=rclcpp_action::create_server<Task>(this,"/mission/tasks/"+task+"/execute",
       [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const Task::Goal> goal) {
-        return active || goal->task_id.empty() ? rclcpp_action::GoalResponse::REJECT : rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+        using Response = rclcpp_action::GoalResponse;
+        const bool rescue = task=="s1" || task=="c1";
+        const auto & ids=goal->target_ids;
+        if(active || rescue_lock>=0 || goal->task_id.empty() || (rescue ? ids.empty() : !ids.empty()) ||
+           (task=="c1" && ids.size()!=1)) {return Response::REJECT;}
+        const auto targets=c.value("required_targets",Json::array());
+        const std::string type=task=="s1"?"normal":"cooperative";
+        std::set<int32_t> seen;
+        for(const auto id:ids) {
+          if(id<0 || !seen.insert(id).second || (!targets.empty() &&
+             std::none_of(targets.begin(),targets.end(),[&](const Json & target) {
+               return target.at("id")==id && target.at("type")==type;
+             }))) {return Response::REJECT;}
+        }
+        if(rescue) {
+          rescue_lock=open((directory/"rescue-task.lock").c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0600);
+          if(rescue_lock<0) {return Response::REJECT;}
+          if(flock(rescue_lock,LOCK_EX|LOCK_NB)!=0) {close(rescue_lock);rescue_lock=-1;return Response::REJECT;}
+        }
+        return Response::ACCEPT_AND_EXECUTE;
       },
       [](const std::shared_ptr<TaskHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
       [this](std::shared_ptr<TaskHandle> handle) {active=handle;});
@@ -165,11 +188,19 @@ int main(int argc,char ** argv)
       try {
         if(!tree) {
           n->reason.clear();finished=false;okay=false;begin=Clock::now();
+          n->feedback_seen.clear();n->feedback_phase.clear();n->logged_operation.clear();
           fs::remove(n->directory/("task-"+n->task+"-worker-result.json"));
           if(n->task=="explore") {fs::remove(n->directory/"exploration-result.json");}
           if(n->task=="find_targets") {fs::remove(n->directory/"target-search-result.json");}
-          n->worker.launch({"python3","-u",n->c.at("unit_worker_script").get<std::string>(),
-              "--task",n->task,"--config",n->config.string()},n->directory/(n->task=="explore"?"fleet-exploration.log":n->task=="find_targets"?"target-search.log":n->task=="s1"?"rescue.log":"cooperative.log"));
+          const auto & ids=n->active->get_goal()->target_ids;
+          std::vector<std::string> command{"python3","-u",n->c.at("unit_worker_script").get<std::string>(),
+              "--task",n->task,"--config",n->config.string()};
+          if(!ids.empty()) {
+            command.push_back("--target-ids");
+            for(const auto id:ids) {command.push_back(std::to_string(id));}
+            fs::remove(n->directory/(n->task=="s1"?"rescue-result.json":"cooperative-result.json"));
+          }
+          n->worker.launch(command,n->directory/(n->task=="explore"?"fleet-exploration.log":n->task=="find_targets"?"target-search.log":n->task=="s1"?"rescue.log":"cooperative.log"));
           writeJson(n->directory/("task-"+n->task+"-worker-process.json"),{{"pid",n->worker.pid},{"start_ticks",processStart(n->worker.pid)}});
           tree.emplace(factory.createTreeFromFile(n->c.at("task_trees").at(n->task).get<std::string>()));
           tree->rootBlackboard()->set("complete",false);tree->rootBlackboard()->set("needs_correction",false);
@@ -196,9 +227,19 @@ int main(int argc,char ** argv)
         const auto path=n->directory/("task-"+n->task+"-worker-result.json");
         auto data=fs::exists(path)?readJson(path):Json{{"success",false},{"reason","No worker cleanup result"}};
         okay=okay && n->worker.success() && data.value("success",false);
-        auto result=std::make_shared<Task::Result>();result->success=okay;
+        auto result=std::make_shared<Task::Result>();
+        result->task_id=n->active->get_goal()->task_id;
+        result->target_ids=n->active->get_goal()->target_ids;
+        result->completed_target_ids=data.value("completed_target_ids",std::vector<int32_t>{});
+        data["stage_completed"]=okay;
+        const std::set<int32_t> requested(result->target_ids.begin(),result->target_ids.end());
+        const std::set<int32_t> completed(result->completed_target_ids.begin(),result->completed_target_ids.end());
+        okay=okay && requested==completed;
+        result->success=okay;
+        if(!okay && data.at("stage_completed")==true) {n->reason="Requested rescue targets incomplete";}
         result->reason=okay?"Completed":n->reason.empty()?data.value("reason","Task failed"):n->reason;
         result->result_json=data.dump();
+        if(n->rescue_lock>=0) {close(n->rescue_lock);n->rescue_lock=-1;}
         if(n->active->is_canceling()) {n->active->canceled(result);}else if(okay) {n->active->succeed(result);}else {n->active->abort(result);}
         n->active.reset();tree.reset();
       }
@@ -207,6 +248,11 @@ int main(int argc,char ** argv)
   }
   if(tree) {tree->haltTree();}n->worker.stop();
   fs::remove(n->directory/("task-"+n->task+"-worker-process.json"));
-  if(n->active) {auto result=std::make_shared<Task::Result>();result->reason="Task server stopped";n->active->abort(result);}
+  if(n->rescue_lock>=0) {close(n->rescue_lock);}
+  if(n->active) {
+    auto result=std::make_shared<Task::Result>();result->reason="Task server stopped";
+    result->task_id=n->active->get_goal()->task_id;result->target_ids=n->active->get_goal()->target_ids;
+    n->active->abort(result);
+  }
   n.reset();if(rclcpp::ok()) {rclcpp::shutdown();}return 0;
 }

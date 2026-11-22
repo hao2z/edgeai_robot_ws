@@ -43,6 +43,7 @@ def setup(context):
                        LaunchConfiguration('world_file').perform(context))
     gz_share = Path(get_package_share_directory('ros_gz_sim'))
     gui = LaunchConfiguration('gui').perform(context).lower() == 'true'
+    depth_obstacles = LaunchConfiguration('depth_obstacles').perform(context).lower() == 'true'
     truth = LaunchConfiguration('truth').perform(context).lower() == 'true'
     navigation_test = LaunchConfiguration('navigation_test').perform(context).lower() == 'true'
     if navigation_test and (not truth or LaunchConfiguration('slam').perform(context).lower()=='true'):
@@ -105,8 +106,8 @@ def setup(context):
         topic = lambda name: '/' + prefix + name
         robot_xml=raw_xml
         robot_disabled=set(disabled_sensors)
-        if os.environ.get('EDGEAI_JOINT_MAPPING')!='true' and robot is not fleet[0]:
-            # The waiting/localizing follower needs lidar, not a second RGB-D renderer.
+        if os.environ.get('EDGEAI_JOINT_MAPPING')!='true' and not depth_obstacles and robot is not fleet[0]:
+            # Skip secondary RGB-D rendering when neither search nor depth navigation uses it.
             robot_disabled.add('rgbd_camera')
             root=ET.fromstring(robot_xml)
             for gazebo in root.findall('gazebo'):
@@ -246,6 +247,7 @@ def generate_launch_description():
         DeclareLaunchArgument('world_file', default_value=str(share / 'worlds/midterm.sdf')),
         DeclareLaunchArgument('imu_file', default_value=str(share / 'config/imu.yaml')),
         DeclareLaunchArgument('gui', default_value='true'),
+        DeclareLaunchArgument('depth_obstacles', default_value='false'),
         DeclareLaunchArgument('rviz', default_value='false'),
         DeclareLaunchArgument('slam', default_value='false'),
         DeclareLaunchArgument('truth', default_value='true'),

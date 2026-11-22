@@ -1,0 +1,9 @@
+# Start with the two independent targets. TC1 waits only for T1.
+tasks:
+  - id: rescue_t1
+    target_id: 1
+  - id: rescue_t3
+    target_id: 3
+  - id: rescue_tc1
+    target_id: 10
+    requires_success: [rescue_t1]

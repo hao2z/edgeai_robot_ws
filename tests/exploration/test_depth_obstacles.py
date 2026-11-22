@@ -66,30 +66,32 @@ class DepthObstacles(unittest.TestCase):
         self.assertEqual(config['depth_obstacle_filter']['ros__parameters']['input_topic'], 'camera/points')
 
     def test_rviz_switch_and_fleet_generation(self):
-        runner = (ROOT/'scripts/simulation/run-open-source-exploration.sh').read_text()
-        code = runner.split("<<'TEST_RVIZ'\n",1)[1].split('\nTEST_RVIZ\n',1)[0]
+        generator = ROOT/'scripts/ros/prepare_session_rviz.py'
         for controller in ('rpp','dwb','mppi'):
             for enabled in (False,True):
-                for fleet in (False,True):
+                for mode in ('single','cooperative','joint'):
                     with tempfile.TemporaryDirectory() as directory:
                         nav = Path(directory)/'nav.yaml'
                         output = Path(directory)/'view.rviz'
                         nav.write_text(yaml.safe_dump(load_navigation(
                             ROOT/'src/edgeai_navigation/config',controller,depth_obstacles=enabled)))
-                        subprocess.run([sys.executable,'-',str(ROOT/'src/edgeai_exploration/rviz/exploration.rviz'),
-                                        str(output),'false',controller,str(nav)],input=code,text=True,check=True,
-                                       env=dict(os.environ,EDGEAI_COOPERATIVE_RESCUE=str(fleet).lower()))
+                        subprocess.run([sys.executable,str(generator),str(ROOT/'src/edgeai_exploration/rviz/exploration.rviz'),
+                                        str(output),'false',controller,str(nav)],check=True,
+                                       env=dict(os.environ,EDGEAI_COOPERATIVE_RESCUE=str(mode=='cooperative').lower(),
+                                                EDGEAI_JOINT_MAPPING=str(mode=='joint').lower()))
                         displays = yaml.safe_load(output.read_text())['Visualization Manager']['Displays']
                         def flatten(items):
                             for item in items:
                                 yield item
                                 yield from flatten(item.get('Displays', []))
                         clouds = [d for d in flatten(displays) if d['Class']=='rviz_default_plugins/PointCloud2']
-                        self.assertEqual(len(clouds),1)  # Only robot1 has an RGB-D sensor.
+                        topics=['/robot1/camera/obstacle_points']
+                        if mode=='joint' or (mode=='cooperative' and enabled):
+                            topics.append('/robot2/camera/obstacle_points')
+                        self.assertEqual([cloud['Topic']['Value'] for cloud in clouds],topics)
                         for cloud in clouds:
                             self.assertEqual(cloud['Enabled'],enabled)
                             self.assertEqual(cloud['Topic']['Reliability Policy'],'Best Effort')
-                        self.assertEqual(clouds[0]['Topic']['Value'],'/camera/obstacle_points')
 
     def test_byte_layout_padding_endian_and_nan(self):
         from sensor_msgs.msg import PointCloud2, PointField

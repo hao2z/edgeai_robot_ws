@@ -165,7 +165,8 @@ def main():
                     rclpy.spin_once(peer,timeout_sec=.025);rclpy.spin_once(bootstrap,timeout_sec=.025)
                 if not future.done():raise subprocess.TimeoutExpired('C1 task Action',args.duration)
                 return future.result()
-            handle=wait(client.send_goal_async(ExecuteTask.Goal(task_id=directory.name+':c1')))
+            handle=wait(client.send_goal_async(ExecuteTask.Goal(
+                task_id=directory.name+':c1',target_ids=[coop['target_id']])))
             if not handle.accepted:raise RuntimeError('C1 task rejected')
             terminal=wait(handle.get_result_async())
             result=0 if terminal.status==4 and terminal.result.success else 1

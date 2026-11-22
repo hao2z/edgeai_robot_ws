@@ -8,10 +8,12 @@
     [switch]$DisableJointMapping,  # 显式关闭；兼容 Windows PowerShell 独立终端传参。
     [ValidateRange(30, 3600)][int]$Duration = 3600,
     [string]$Distro = 'Ubuntu-24.04',
-    [ValidateSet('simple', 'competition', 'midterm')][string]$Arena = 'midterm',
+    [ValidateSet('simple', 'competition', 'midterm')][string]$Arena = 'competition',
     # Leave empty to use the selected arena's manifest. Count 0 means infer from the list.
     [ValidatePattern('^(?:[0-9]+:(?:normal|cooperative)(?:,[0-9]+:(?:normal|cooperative))*)$')][string]$Targets = '',
     [ValidateRange(0, 50)][int]$TargetCount = 0,
+    # Optional YAML plan for a Task 2B test after Task 2A.
+    [string]$Task2BPlan = '',
     [ValidateRange(0,232)][int]$DomainId = 86,
     [ValidateSet('mppi', 'dwb', 'rpp')][string]$Controller = 'rpp',
     [ValidateSet('lattice','navfn')][string]$Planner = 'lattice',
@@ -65,7 +67,15 @@ if ($MPPISource -and $Controller -ne 'mppi') { throw 'MPPISource requires Contro
 if ($TurnTest -and $RecoveryTest) { throw 'Choose either TurnTest or RecoveryTest.' }
 $linuxRoot = (& $wslExe -d $Distro -- wslpath -a -u ($PSScriptRoot.Replace('\','/')) | Out-String).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve repository path in WSL.' }
-& $wslExe -d $Distro -- env "EDGEAI_RUNTIME_PROFILE=$RuntimeProfile" "EDGEAI_JOINT_MAPPING=$($env:EDGEAI_JOINT_MAPPING)" "EDGEAI_LANGUAGE=$Language" "EDGEAI_ROS_BACKEND=$Backend" "EDGEAI_DEPTH_OBSTACLES=$DepthObstacles" "EDGEAI_TARGETS=$Targets" "EDGEAI_TARGET_COUNT=$TargetCount" "EDGEAI_COOPERATIVE_RESCUE=$cooperativeRescueFlag" bash "$linuxRoot/scripts/simulation/start-autonomous-exploration.sh" --check --duration $Duration --controller $Controller --planner $Planner --arena $Arena --domain $DomainId
+$task2bArgs = @()
+if ($Task2BPlan) {
+    if ($NavigationTest -or $TurnTest -or $RecoveryTest -or $Scan360) { throw 'Task2BPlan requires an integrated mission.' }
+    $Task2BPlan = (Resolve-Path -LiteralPath $Task2BPlan).ProviderPath
+    $linuxPlan = (& $wslExe -d $Distro -- wslpath -a -u ($Task2BPlan.Replace('\','/')) | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the Task 2B plan path in WSL.' }
+    $task2bArgs = @("EDGEAI_TASK2B_PLAN=$linuxPlan")
+}
+& $wslExe -d $Distro -- env @task2bArgs "EDGEAI_RUNTIME_PROFILE=$RuntimeProfile" "EDGEAI_JOINT_MAPPING=$($env:EDGEAI_JOINT_MAPPING)" "EDGEAI_LANGUAGE=$Language" "EDGEAI_ROS_BACKEND=$Backend" "EDGEAI_DEPTH_OBSTACLES=$DepthObstacles" "EDGEAI_TARGETS=$Targets" "EDGEAI_TARGET_COUNT=$TargetCount" "EDGEAI_COOPERATIVE_RESCUE=$cooperativeRescueFlag" bash "$linuxRoot/scripts/simulation/start-autonomous-exploration.sh" --check --duration $Duration --controller $Controller --planner $Planner --arena $Arena --domain $DomainId
 if ($LASTEXITCODE -ne 0) { throw "ROS backend '$Backend' failed its runtime check. Build this backend with scripts/setup/prepare-open-source.sh before starting a test." }
 if ($CheckOnly) { return }
 if (-not $InCurrentWindow) {
@@ -76,6 +86,7 @@ if (-not $InCurrentWindow) {
     $consoleArgs += @('-Planner', $Planner)
     $consoleArgs += @('-DepthObstacles', $DepthObstacles, '-TargetCount', $TargetCount)
     if ($Targets) { $consoleArgs += @('-Targets', $Targets) }
+    if ($Task2BPlan) { $consoleArgs += @('-Task2BPlan', "`"$Task2BPlan`"") }
     if ($JointMapping) { $consoleArgs += '-JointMapping' } else { $consoleArgs += '-DisableJointMapping' }
     if ($TurnTest) { $consoleArgs += '-TurnTest' }
     if ($NavigationTest) { $consoleArgs += '-NavigationTest' }
@@ -135,7 +146,7 @@ $mppiSourceFlag = if ($MPPISource) { 'true' } else { 'false' }
 # Use the same managed Linux entry as a direct WSL invocation. PowerShell owns
 # only Windows windows/capture; Linux owns test execution and history retention.
 Write-Host (Get-ProjectText '正在启动 WSL 托管任务……' 'Starting the managed WSL test entry...')
-& $wslExe -d $Distro -- env "EDGEAI_RUNTIME_PROFILE=$RuntimeProfile" "EDGEAI_LANGUAGE=$Language" "EDGEAI_JOINT_MAPPING=$($env:EDGEAI_JOINT_MAPPING)" "EDGEAI_ROS_BACKEND=$Backend" "EDGEAI_DEPTH_OBSTACLES=$DepthObstacles" "EDGEAI_TARGETS=$Targets" "EDGEAI_TARGET_COUNT=$TargetCount" EDGEAI_MANAGED_SESSION=true "EDGEAI_COOPERATIVE_RESCUE=$cooperativeRescueFlag" "EDGEAI_GLOBAL_PLANNER=$Planner" "EDGEAI_NAVIGATION_TEST=$navigationTestMode" "EDGEAI_MPPI_USE_SOURCE=$mppiSourceFlag" "EDGEAI_MPPI_INVERT_LINEAR=$invertLinear" "EDGEAI_MOTION_FRAME=$MotionFrame" "EDGEAI_MOTION_ABLATION=$motionAblation" "EDGEAI_MOTION_TEST=$MotionTest" "EDGEAI_POINT_TEST_SCENARIO=$PointScenario" "EDGEAI_CONTROLLER=$Controller" "EDGEAI_SESSION_DIR=$linuxSession" "EDGEAI_SCAN360=$scanMode" "EDGEAI_TURN_TEST=$turnMode" "EDGEAI_RECOVERY_TEST=$recoveryMode" FORCE_COLOR=1 "EDGEAI_CAPTURE_ACK=$captureAck" bash $linuxRoot/scripts/simulation/start-autonomous-exploration.sh $Duration $mapPath $Arena $DomainId
+& $wslExe -d $Distro -- env @task2bArgs "EDGEAI_RUNTIME_PROFILE=$RuntimeProfile" "EDGEAI_LANGUAGE=$Language" "EDGEAI_JOINT_MAPPING=$($env:EDGEAI_JOINT_MAPPING)" "EDGEAI_ROS_BACKEND=$Backend" "EDGEAI_DEPTH_OBSTACLES=$DepthObstacles" "EDGEAI_TARGETS=$Targets" "EDGEAI_TARGET_COUNT=$TargetCount" EDGEAI_MANAGED_SESSION=true "EDGEAI_COOPERATIVE_RESCUE=$cooperativeRescueFlag" "EDGEAI_GLOBAL_PLANNER=$Planner" "EDGEAI_NAVIGATION_TEST=$navigationTestMode" "EDGEAI_MPPI_USE_SOURCE=$mppiSourceFlag" "EDGEAI_MPPI_INVERT_LINEAR=$invertLinear" "EDGEAI_MOTION_FRAME=$MotionFrame" "EDGEAI_MOTION_ABLATION=$motionAblation" "EDGEAI_MOTION_TEST=$MotionTest" "EDGEAI_POINT_TEST_SCENARIO=$PointScenario" "EDGEAI_CONTROLLER=$Controller" "EDGEAI_SESSION_DIR=$linuxSession" "EDGEAI_SCAN360=$scanMode" "EDGEAI_TURN_TEST=$turnMode" "EDGEAI_RECOVERY_TEST=$recoveryMode" FORCE_COLOR=1 "EDGEAI_CAPTURE_ACK=$captureAck" bash $linuxRoot/scripts/simulation/start-autonomous-exploration.sh $Duration $mapPath $Arena $DomainId
 $result = $LASTEXITCODE
 if ($observer -and -not $observer.WaitForExit(15000)) { $observer.Kill() }
 Write-Host (Get-ProjectText "自主任务已结束（退出码 $result），窗口保留以便检查。" "Exploration process ended with code $result. The window stays open for inspection.")

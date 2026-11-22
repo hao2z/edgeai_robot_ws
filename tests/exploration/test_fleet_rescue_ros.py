@@ -27,7 +27,7 @@ ROOT=Path(__file__).resolve().parents[2]
 
 class FleetRescueROS(unittest.TestCase):
     def exercise(self, fail_first=False, correction=False, fail_all=False, target_update=False, start_occupied=False,
-                 multiple=False, partial=False, missing=False, update_fallback=False):
+                 multiple=False, partial=False, missing=False, update_fallback=False, selected_only=False):
         # Separate participants and action/service discovery between cases.
         domain=205+sorted(unittest.defaultTestLoader.getTestCaseNames(type(self))).index(self._testMethodName)
         rclpy.init(domain_id=domain)
@@ -90,7 +90,7 @@ class FleetRescueROS(unittest.TestCase):
                 targets = [dict(id=1,type='normal',x=3.,y=2.,yaw=math.pi,spread_m=.01)]
                 if multiple:
                     targets.append(dict(id=3,type='normal',x=.2,y=3.,yaw=-math.pi/2,spread_m=.01))
-                (d/'targets.json').write_text(json.dumps(dict(frame_id='map',targets=targets)))
+                (d/'targets.json').write_text(json.dumps(dict(frame_id='map',targets=targets[:1] if missing else targets)))
                 if target_update:peers['robot2'].update_file=d/'targets.json'
                 geometry=dict(footprint=json.dumps([[-.2,-.15],[.2,-.15],[.2,.15],[-.2,.15]]),footprint_padding=.01)
                 (d/'nav2-runtime.yaml').write_text(yaml.safe_dump(dict(global_costmap=dict(global_costmap=dict(ros__parameters=geometry)))))
@@ -126,26 +126,35 @@ class FleetRescueROS(unittest.TestCase):
                         evidence=(d/'rescue.log').read_text() if (d/'rescue.log').exists() else (d/'executor.log').read_text()
                         self.assertTrue(future.done(),evidence)
                         return future.result()
-                    handle=wait(client.send_goal_async(ExecuteTask.Goal(task_id='assigned-s1')))
+                    if selected_only:
+                        self.assertFalse(wait(client.send_goal_async(ExecuteTask.Goal(task_id='empty'))).accepted)
+                        self.assertFalse(wait(client.send_goal_async(ExecuteTask.Goal(task_id='duplicate',target_ids=[3,3]))).accepted)
+                    ids=[3] if selected_only else [target['id'] for target in targets]
+                    handle=wait(client.send_goal_async(ExecuteTask.Goal(task_id='assigned-s1',target_ids=ids)))
                     self.assertTrue(handle.accepted)
                     terminal=wait(handle.get_result_async())
                     evidence=(d/'rescue.log').read_text()+'\n'+(d/'task-unit-events.jsonl').read_text()
-                    self.assertEqual(terminal.status,6 if fail_all else 4,terminal.result.reason+'\n'+evidence)
+                    self.assertEqual(terminal.status,6 if fail_all or partial or missing else 4,terminal.result.reason+'\n'+evidence)
+                    self.assertEqual(terminal.result.task_id,'assigned-s1')
+                    self.assertEqual(list(terminal.result.target_ids),ids)
+                    self.assertEqual(set(terminal.result.completed_target_ids),set() if fail_all else {1} if partial or missing else set(ids))
                     self.assertTrue(all(n.mode=='STOPPED' for n in peers.values()),evidence)
                     history=json.loads((d/'s1-assignment-result.json').read_text())
                     if fail_all:
                         self.assertFalse(history['success'])
                         self.assertEqual(sum(f['kind']=='rescue' for f in history['failures']),2,evidence)
-                        self.assertFalse((d/'rescue-result.json').exists())
+                        self.assertFalse(json.loads((d/'rescue-result.json').read_text())['success'])
                     elif multiple:
                         result = json.loads((d/'rescue-result.json').read_text())
                         self.assertEqual(result['success'], not (partial or missing))
-                        self.assertEqual({t['target_id'] for t in result['target_results']}, {1} if partial or missing else {1,3})
+                        self.assertEqual({t['target_id'] for t in result['target_results']}, {1} if partial or missing else set(ids))
                         if partial or missing:
                             self.assertEqual([t['target_id'] for t in result['skipped_targets']], [3])
                             if missing:
                                 self.assertEqual(result['skipped_targets'][0]['category'],'not_localized')
                                 self.assertEqual({a['goal']['target_id'] for a in history['assignments']}, {1})
+                        elif selected_only:
+                            self.assertEqual({a['goal']['target_id'] for a in history['assignments']},{3})
                         else:
                             assignments = history['assignments']
                             self.assertEqual({a['robot'] for a in assignments}, {'robot1','robot2'})
@@ -183,6 +192,7 @@ class FleetRescueROS(unittest.TestCase):
         self.exercise(target_update=True, update_fallback=True)
     def test_preplan_start_occupied_still_dispatches_nav2_recovery(self):self.exercise(start_occupied=True)
     def test_distinct_targets_dispatched_to_both_robots(self):self.exercise(multiple=True)
+    def test_only_requested_target_is_dispatched(self):self.exercise(multiple=True,selected_only=True)
     def test_unreachable_target_does_not_prevent_cooperative_handoff(self):self.exercise(multiple=True, partial=True)
     def test_unlocalized_target_does_not_block_rescue_of_localized_normal_target(self):
         self.exercise(multiple=True, missing=True)

@@ -10,7 +10,9 @@ if not 1 <= frame_rate <= 120:
     raise SystemExit('EDGEAI_RVIZ_FPS must be 1..120')
 manager['Global Options']['Frame Rate']=frame_rate
 nav=yaml.safe_load(Path(sys.argv[5]).read_text())
-depth_enabled='depth_layer' in nav['local_costmap']['local_costmap']['ros__parameters']['plugins']
+local=nav['local_costmap']['local_costmap']['ros__parameters']
+depth_enabled='depth_layer' in local['plugins'] and local['depth_layer'].get('enabled',True)
+joint_mapping=os.environ.get('EDGEAI_JOINT_MAPPING')=='true'
 if sys.argv[3]=='true':manager['Views']['Current']['Focal Point'].update(X=2.5,Y=2.5)
 for display in manager['Displays']:
     if display.get('Name')=='Depth costmap input (cyan)':
@@ -24,7 +26,7 @@ if sys.argv[4]=='rpp':
         'Name':'RPP lookahead point','Enabled':True,'Value':True,
         'Color':'255; 190; 0','Radius':0.05,'History Length':1,
         'Topic':{'Value':'/lookahead_point','Depth':1,'Reliability Policy':'Reliable','Durability Policy':'Volatile'}})
-if os.environ.get('EDGEAI_COOPERATIVE_RESCUE')=='true':
+if os.environ.get('EDGEAI_COOPERATIVE_RESCUE')=='true' or joint_mapping:
     robots=[[],[]]
     colors={'/plan':'255; 170; 0','/local_plan':'190; 100; 255','/lookahead_arc':'190; 100; 255',
             '/scan':'80; 170; 255',
@@ -38,8 +40,7 @@ if os.environ.get('EDGEAI_COOPERATIVE_RESCUE')=='true':
             shared.append(display)
             continue
         robots[0].append(display)
-        # Fleet simulation only renders RGB-D on the primary robot.
-        if topic.startswith('/camera/'):
+        if topic.startswith('/camera/') and not (depth_enabled or joint_mapping):
             continue
         second=deepcopy(display)
         second[field]['Value']='/robot2'+topic
@@ -68,7 +69,7 @@ if os.environ.get('EDGEAI_COOPERATIVE_RESCUE')=='true':
     manager['Displays']=shared+[
         {'Class':'rviz_common/Group','Name':f'Robot {i}','Enabled':True,'Displays':displays}
         for i,displays in enumerate(robots,1)]
-if os.environ.get('EDGEAI_JOINT_MAPPING')=='true':
+if joint_mapping:
     def joint_displays(displays,robot=''):
         for display in displays:
             name=display.get('Name','')

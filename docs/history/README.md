@@ -9,12 +9,21 @@
 - [早期自主探索实验](autonomous-exploration-2026-10-29.md)
 - [11月7日协作实施](cooperative-rescue-2026-11-07.md)
 - [任务树迁移前的普通救援说明](normal-rescue-before-task-trees.md)
+- [11月22日 Task 2B 推理与调度实验](task2b-experiments-2026-11-22.md)
 - [11月10日状态](project-status-2026-11-10.md)
 - [任务树设计草案](mission-behavior-tree-design-2026-11-10.md)、[初期迁移记录](mission-refactor-status-2026-11-10.md)
 - [目标感知初始方案](target-perception-plan-2026-10-29.md)
 - [11月6日终点朝向回放](navigation-heading-diagnosis-2026-11-06.md)、[10月28日掉头诊断](navigation-turn-diagnosis-2026-10-28.md)
 
 docs目录中带日期的诊断报告也保留为对应日期的证据，不作为当前默认参数入口。
+
+## 早期仿真测试
+
+- [环境配置与测试记录](simulation-tests/环境配置与测试记录.md)
+- [仿真扩展与验证记录](simulation-tests/仿真扩展与验证记录.md)
+- [早期窗口截图验证](simulation-tests/仿真窗口截图方法.md)
+
+现行测试与留档方式见[测试运行与观察](../../tests/docs/test-observation.md)。
 
 ## 中期验收
 

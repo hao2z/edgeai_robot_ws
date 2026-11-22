@@ -1,5 +1,5 @@
 # 深度相机局部障碍；修改后重启。只补充激光，不加入全局地图。
-enabled: false             # 总开关；也可用启动参数覆盖
+enabled: true             # 总开关；也可用启动参数覆盖
 filter:
   input_mode: depth_image     # 深度图先采样再投影，避免订阅每帧7.4MB原始点云
   depth_topic: camera/depth_image

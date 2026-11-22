@@ -6,20 +6,29 @@
       <MissionStage step="save_map"/>
       <Fallback>
         <Inverter><RescueEnabled/></Inverter>
-        <Sequence>
-          <RescueTargetAvailable type="any"/>
-          <!-- Keep localization alive across both rescue tasks. -->
-          <RetryUntilSuccessful num_attempts="{localization_attempts}"><EnableLocalization/></RetryUntilSuccessful>
-          <Fallback>
-            <Inverter><RescueTargetAvailable type="normal"/></Inverter>
-            <ExecuteTask task="s1"/>
-          </Fallback>
-          <Fallback>
-            <Inverter><RescueTargetAvailable type="cooperative"/></Inverter>
-            <Inverter><CooperativeEnabled/></Inverter>
-            <ExecuteTask task="c1"/>
-          </Fallback>
-        </Sequence>
+        <SubTree ID="Task2AFixedRescue" localization_attempts="{localization_attempts}"/>
+      </Fallback>
+      <Fallback>
+        <Inverter><Task2BEnabled/></Inverter>
+        <Task2BPlan>
+          <ExecuteTask stage="2B" task="{b_action}" target_ids="{b_targets}" request_id="{b_request}" outcome="{b_outcome}"/>
+        </Task2BPlan>
+      </Fallback>
+    </Sequence>
+  </BehaviorTree>
+  <BehaviorTree ID="Task2AFixedRescue">
+    <Sequence>
+      <RescueTargetAvailable type="any"/>
+      <!-- Keep localization alive across both rescue tasks. -->
+      <RetryUntilSuccessful num_attempts="{localization_attempts}"><EnableLocalization/></RetryUntilSuccessful>
+      <Fallback>
+        <Inverter><RescueTargetAvailable type="normal" target_ids="{normal_targets}"/></Inverter>
+        <ExecuteTask task="s1" target_ids="{normal_targets}"/>
+      </Fallback>
+      <Fallback>
+        <Inverter><RescueTargetAvailable type="cooperative" target_ids="{cooperative_targets}"/></Inverter>
+        <Inverter><CooperativeEnabled/></Inverter>
+        <ExecuteTask task="c1" target_ids="{cooperative_targets}"/>
       </Fallback>
     </Sequence>
   </BehaviorTree>

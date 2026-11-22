@@ -7,6 +7,7 @@
 #include <csignal>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <spawn.h>
 #include <stdexcept>
@@ -50,6 +51,8 @@ public:
   Clock::time_point frontier_received{};
   std::string reason, phase = "STARTING";
   std::optional<Json> missing_targets;
+  Json rescue_results=Json::array();
+  Json task2b_results=Json::array();
   Child localization;
   bool localization_ready = false;
   Child exploration_task_server, search_task_server, single_task_server, joint_task_server;
@@ -359,20 +362,33 @@ class ExecuteTask : public BT::StatefulActionNode
   Handle::SharedPtr handle;
   Clock::time_point started;
   std::string task;
+  std::string stage, request_id;
+  std::vector<int32_t> target_ids;
 public:
   ExecuteTask(const std::string & name,const BT::NodeConfig & config,Coordinator & node):StatefulActionNode(name,config),n(node) {}
-  static BT::PortsList providedPorts() {return {BT::InputPort<std::string>("task")};}
+  static BT::PortsList providedPorts() {
+    return {BT::InputPort<std::string>("task"),BT::InputPort<std::vector<int32_t>>("target_ids"),
+      BT::InputPort<std::string>("stage", "2A", "Rescue stage"), BT::InputPort<std::string>("request_id"),
+      BT::OutputPort<Json>("outcome")};
+  }
   BT::NodeStatus onStart() override
   {
     task=getInput<std::string>("task").value();started=Clock::now();sent={};result={};handle.reset();
+    stage=getInput<std::string>("stage").value();
+    const auto request=getInput<std::string>("request_id");
+    request_id=request?request.value():"";
     if(task!="explore" && task!="find_targets" && task!="s1" && task!="c1") {throw std::runtime_error("Unregistered task");}
+    target_ids.clear();
+    if(task=="s1" || task=="c1") {target_ids=getInput<std::vector<int32_t>>("target_ids").value();}
     if(task=="explore") {
       n.exploration_done=false;
       if(!n.exploration_started) {n.exploration_started=started;}
       n.event("EXPLORING",{{"source","exploration_task"}});
     }
     client=rclcpp_action::create_client<Action>(&n,"/mission/tasks/"+task+"/execute");
-    n.event("TASK_REQUESTED",{{"task",task}});return BT::NodeStatus::RUNNING;
+    Json details{{"task",task}};
+    if(!target_ids.empty()) {details["target_ids"]=target_ids;details["stage"]=stage;}
+    n.event("TASK_REQUESTED",details);return BT::NodeStatus::RUNNING;
   }
   BT::NodeStatus onRunning() override
   {
@@ -382,6 +398,9 @@ public:
         return BT::NodeStatus::RUNNING;
       }
       Action::Goal goal;goal.task_id=n.directory.filename().string()+":"+task;
+      if(!request_id.empty()) {goal.task_id+=":"+request_id;}
+      goal.target_ids=target_ids;
+      for(const auto id:target_ids) {goal.task_id+=":"+std::to_string(id);}
       auto options=rclcpp_action::Client<Action>::SendGoalOptions();
       options.feedback_callback=[this](auto,std::shared_ptr<const Action::Feedback> feedback) {
         n.event("TASK_FEEDBACK",{{"task",task},{"unit",feedback->phase},
@@ -397,6 +416,24 @@ public:
     if(result.wait_for(std::chrono::seconds(0))!=std::future_status::ready) {return BT::NodeStatus::RUNNING;}
     const auto terminal=result.get();bool okay=terminal.code==rclcpp_action::ResultCode::SUCCEEDED && terminal.result->success;
     Json details{{"task",task},{"success",okay},{"reason",terminal.result->reason}};
+    if(!target_ids.empty()) {
+      const auto data=terminal.result->result_json.empty()?Json::object():Json::parse(terminal.result->result_json);
+      details["task_id"]=terminal.result->task_id;
+      details["stage"]=stage;
+      details["target_ids"]=target_ids;
+      details["completed_target_ids"]=terminal.result->completed_target_ids;
+      details["status"]=static_cast<int>(terminal.code);
+      details["stage_completed"]=data.value("stage_completed",false);
+      n.rescue_results.push_back(details);
+      if(data.contains("task_result")) {n.rescue_results.back()["task_result"]=data.at("task_result");}
+      if(stage=="2B") {setOutput("outcome",details);}
+      // Task 2A may proceed to cooperative rescue after a clean partial
+      // single-robot stage. The Action and mission report retain the failure.
+      if(!okay && stage=="2A" && task=="s1" && terminal.code==rclcpp_action::ResultCode::ABORTED &&
+         n.c.value("post_mapping_localization",false) && n.c.value("cooperative",false)) {
+        okay=data.value("stage_completed",false);
+      }
+    }
     if(task=="find_targets" && okay) {
       const auto result=Json::parse(terminal.result->result_json);
       n.missing_targets=result.at("task_result").at("missing");
@@ -420,6 +457,108 @@ public:
       while(result.wait_for(std::chrono::seconds(0))!=std::future_status::ready && Clock::now()<end) {rclcpp::spin_some(n.shared_from_this());std::this_thread::sleep_for(std::chrono::milliseconds(20));}
       if(result.wait_for(std::chrono::seconds(0))!=std::future_status::ready) {n.event("TASK_STOP_UNCONFIRMED",{{"task",task}});}
     }
+  }
+};
+
+class Task2BPlan : public BT::DecoratorNode
+{
+  Coordinator & n;
+  std::map<std::string, std::string> states;
+  std::vector<const Json *> batch;
+  unsigned sequence=0;
+
+  void record(const Json & task, const std::string & state, const std::string & reason)
+  {
+    states[task.at("id").get<std::string>()]=state;
+    Json details{{"id",task.at("id")},{"target_id",task.at("target_id")},{"state",state},{"reason",reason}};
+    if(state!="running") {n.task2b_results.push_back(details);}
+    n.event("TASK2B_TASK",details);
+  }
+public:
+  Task2BPlan(const std::string & name,const BT::NodeConfig & config,Coordinator & node)
+  : DecoratorNode(name,config), n(node) {}
+  static BT::PortsList providedPorts() {return {};}
+
+  BT::NodeStatus tick() override
+  {
+    const auto & plan=n.c.at("task2b_plan");
+    const auto & bb=config().blackboard;
+    if(states.empty()) {
+      for(const auto & task:plan) {states.emplace(task.at("id").get<std::string>(),"pending");}
+      n.event("TASK2B_STARTED",{{"tasks",plan}});
+    }
+    if(batch.empty()) {
+      bool changed;
+      do {
+        changed=false;
+        for(const auto & task:plan) {
+          if(states.at(task.at("id").get<std::string>())!="pending") {continue;}
+          for(const auto & dep:task.at("requires_success")) {
+            const auto id=dep.get<std::string>();
+            if(states.at(id)=="failed" || states.at(id)=="blocked") {
+              record(task,"blocked","Prerequisite did not succeed: "+id);changed=true;break;
+            }
+          }
+        }
+      } while(changed);
+
+      std::vector<int32_t> ids;
+      std::string kind;
+      for(const auto & task:plan) {
+        if(states.at(task.at("id").get<std::string>())!="pending") {continue;}
+        const auto & deps=task.at("requires_success");
+        if(!std::all_of(deps.begin(),deps.end(),[&](const Json & dep) {
+          return states.at(dep.get<std::string>())=="succeeded";
+        })) {continue;}
+        if(kind.empty()) {kind=task.at("kind").get<std::string>();}
+        const auto id=task.at("target_id").get<int32_t>();
+        if(task.at("kind")!=kind || std::find(ids.begin(),ids.end(),id)!=ids.end()) {continue;}
+        ids.push_back(id);batch.push_back(&task);
+        if(kind=="cooperative") {break;}
+      }
+      if(batch.empty()) {
+        const bool complete=std::all_of(states.begin(),states.end(),[](const auto & item) {return item.second=="succeeded";});
+        if(!complete) {n.reason="Task 2B has failed or blocked tasks";}
+        return complete?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
+      }
+      bb->set("b_action",std::string(kind=="normal"?"s1":"c1"));
+      bb->set("b_targets",ids);
+      bb->set("b_request",std::string("2b-")+std::to_string(++sequence));
+      bb->set("b_outcome",Json::object());
+      for(const auto * task:batch) {record(*task,"running","");}
+    }
+
+    setStatus(BT::NodeStatus::RUNNING);
+    const auto status=child_node_->executeTick();
+    if(status==BT::NodeStatus::RUNNING) {return status;}
+    const auto outcome=bb->get<Json>("b_outcome");
+    const auto completed=outcome.value("completed_target_ids",std::vector<int32_t>{});
+    for(const auto * task:batch) {
+      const auto id=task->at("target_id").get<int32_t>();
+      const bool done=std::find(completed.begin(),completed.end(),id)!=completed.end();
+      record(*task,done?"succeeded":"failed",done?"":outcome.value("reason",n.reason));
+    }
+    batch.clear();resetChild();
+    if(!outcome.value("stage_completed",false) && status!=BT::NodeStatus::SUCCESS) {
+      for(const auto & task:plan) {
+        if(states.at(task.at("id").get<std::string>())=="pending") {record(task,"blocked","Prior action did not finish cleanly");}
+      }
+      return BT::NodeStatus::FAILURE;
+    }
+    return BT::NodeStatus::RUNNING;
+  }
+
+  void halt() override
+  {
+    DecoratorNode::halt();
+    if(!states.empty()) {
+      for(const auto & task:n.c.at("task2b_plan")) {
+        const auto & state=states.at(task.at("id").get<std::string>());
+        if(state=="running") {record(task,"interrupted",n.reason);}
+        else if(state=="pending") {record(task,"blocked","Mission interrupted");}
+      }
+    }
+    batch.clear();states.clear();sequence=0;
   }
 };
 
@@ -449,6 +588,10 @@ int main(int argc, char ** argv)
     f.registerBuilder<EnableLocalization>("EnableLocalization", [&n](auto & name, auto & config) {return std::make_unique<EnableLocalization>(name, config, *n);});
     f.registerBuilder<AwaitFrontier>("AwaitFrontier", [&n](auto & name, auto & config) {return std::make_unique<AwaitFrontier>(name, config, *n);});
     f.registerBuilder<ExecuteTask>("ExecuteTask",[&n](const auto & name,const auto & config){return std::make_unique<ExecuteTask>(name,config,*n);});
+    f.registerBuilder<Task2BPlan>("Task2BPlan",[&n](const auto & name,const auto & config){return std::make_unique<Task2BPlan>(name,config,*n);});
+    f.registerSimpleCondition("Task2BEnabled",[&n](BT::TreeNode &) {
+      return n->c.contains("task2b_plan")?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
+    });
     f.registerSimpleCondition("RescueEnabled", [&n](BT::TreeNode &) {return n->c.at("rescue_enabled").get<bool>() ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;});
     f.registerSimpleCondition("JointMappingEnabled", [&n](BT::TreeNode &) {return n->c.value("joint_mapping",false) ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;});
     f.registerSimpleCondition("CooperativeEnabled", [&n](BT::TreeNode &) {return n->c.at("cooperative").get<bool>() ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;});
@@ -456,16 +599,18 @@ int main(int argc, char ** argv)
       const auto type=node.getInput<std::string>("type").value();
       const auto & missing=n->missing_targets.value();
       const auto & required=n->c.at("required_targets");
-      const auto available=std::any_of(required.begin(),required.end(),[&](const Json & target) {
+      std::vector<int32_t> ids;
+      for(const auto & target:required) {
         const auto kind=target.at("type").get<std::string>();
-        return (type=="any" || type==kind) && (kind!="cooperative" || n->c.at("cooperative").get<bool>()) &&
+        if((type=="any" || type==kind) && (kind!="cooperative" || n->c.at("cooperative").get<bool>()) &&
           std::none_of(missing.begin(),missing.end(),[&](const Json & absent) {
             return absent.at("id")==target.at("id") && absent.at("type")==target.at("type");
-          });
-      });
-      if(!available && type=="any") {n->reason="No rescue targets localized";}
-      return available?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
-    },{BT::InputPort<std::string>("type")});
+          })) {ids.push_back(target.at("id").get<int32_t>());}
+      }
+      if(type=="any" && ids.empty()) {n->reason="No rescue targets localized";}
+      if(type!="any") {node.setOutput("target_ids",ids);}
+      return ids.empty()?BT::NodeStatus::FAILURE:BT::NodeStatus::SUCCESS;
+    },{BT::InputPort<std::string>("type"),BT::OutputPort<std::vector<int32_t>>("target_ids")});
     f.registerSimpleCondition("MapAreaSufficient", [&n](BT::TreeNode &) {
       const double required = n->c.value("mapping", Json::object()).value("min_known_area_m2", 18.0);
       const bool fresh = n->valid_map && Clock::now()-n->map_received < std::chrono::seconds(5);
@@ -527,7 +672,11 @@ int main(int argc, char ** argv)
         }
       }
     }
-    Json result{{"success", success}, {"reason", success ? "Completed" : n->reason}, {"scheduler", "fixed_rules"}, {"sim_time", n->now().seconds()}};
+    if(success && std::any_of(n->rescue_results.begin(),n->rescue_results.end(),[](const Json & outcome) {
+      return !outcome.at("success").get<bool>();
+    })) {success=false;n->reason="One or more requested rescue targets were not completed";}
+    Json result{{"success", success}, {"reason", success ? "Completed" : n->reason}, {"scheduler", "fixed_rules"}, {"sim_time", n->now().seconds()}, {"rescue_results",n->rescue_results}};
+    if(n->c.contains("task2b_plan")) {result["task2b_results"]=n->task2b_results;}
     if(n->missing_targets) {
       result["missing_targets"]=*n->missing_targets;
       if(success && !n->missing_targets->empty()) {result["reason"]="Completed with unlocalized targets";}

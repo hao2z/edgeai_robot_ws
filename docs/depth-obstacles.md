@@ -14,7 +14,7 @@ bash scripts/simulation/start-autonomous-exploration.sh --controller rpp --depth
 bash scripts/simulation/start-autonomous-exploration.sh --controller rpp --depth-obstacles false
 ```
 
-默认`config`读取YAML；当前`enabled: false`，即单雷达局部代价。设置`true`可启用深度融合。关闭时不添加任何深度插件/处理节点；原有激光、膨胀、控制器、车身和全局地图参数保持原值。
+默认`config`读取 YAML 的 `enabled`。开启后，每台启用导航的机器人将自己的深度相机接入本车的局部代价图。关闭时不添加深度插件或处理节点，原有激光、膨胀、控制器、车身和全局地图参数保持原值。
 
 ## 融合原则
 
@@ -43,7 +43,7 @@ bash scripts/simulation/start-autonomous-exploration.sh --controller rpp --depth
 
 查看每次会话`nav2-runtime.yaml`：开启时局部`plugins`包含`depth_layer`，有`depth_obstacle_filter`参数；关闭时二者不存在。机器人2使用自己的命名空间输入/输出。节点启动信息`DEPTH_OBSTACLES enabled`进入`nav.log`，机器人2进入其导航日志。
 
-RViz局部代价图直接反映融合结果。需要观察点云时订阅`/camera/obstacle_points`，Robot2为`/robot2/camera/obstacle_points`，QoS使用Best Effort。
+RViz 局部代价图显示融合结果。两台车各自发布 `/robot1/camera/obstacle_points` 和 `/robot2/camera/obstacle_points`，可用 Best Effort 订阅。
 
 探索RViz默认显示`Depth costmap input (cyan)`：青色为降采样的深度层输入，第二台机器人为蓝色。输入仍包含用于清障的地面/高处回波，不等于最终标记的障碍；实际碰撞代价看`Local live obstacle costs`。关闭深度层时启动器自动关闭对应点云显示。`Depth image (optional)`可手动勾选查看原始深度图，独立于深度避障开关。
 

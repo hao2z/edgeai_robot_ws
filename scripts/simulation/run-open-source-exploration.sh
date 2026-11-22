@@ -106,6 +106,7 @@ export PYTHONUNBUFFERED=1 RCUTILS_LOGGING_BUFFERED_STREAM=0
 export ROS_LOG_DIR="$temp_dir/ros"
 python3 "$PROJECT_ROOT/scripts/ros/prepare_navigation_runtime.py" "$nav_config" "$temp_dir/nav2-runtime.yaml"
 nav_config="$temp_dir/nav2-runtime.yaml"
+depth_obstacles=$(python3 -c 'import sys,yaml; local=yaml.safe_load(open(sys.argv[1]))["local_costmap"]["local_costmap"]["ros__parameters"]; print(str("depth_layer" in local["plugins"] and local["depth_layer"].get("enabled", True)).lower())' "$nav_config")
 for name in sim nav explore rviz rosout watch alignment authority perception suspects; do touch "$temp_dir/$name.log"; done
 event() {
     local message
@@ -261,7 +262,7 @@ if [[ $mission_enabled == true ]]; then
     event '固定规则任务树已启动；阶段调度与结果见 mission.log / mission-result.json'
 fi
 setsid ros2 launch edgeai_simulation simulation_real.launch.py \
-    "${fleet_args[@]}" gui:="$gui" rviz:=false slam:="$simulation_slam" "${arena_args[@]}" >"$temp_dir/sim.log" 2>&1 9>&- &
+    "${fleet_args[@]}" gui:="$gui" rviz:=false slam:="$simulation_slam" depth_obstacles:="$depth_obstacles" "${arena_args[@]}" >"$temp_dir/sim.log" 2>&1 9>&- &
 sim_pid=$!
 setsid ros2 launch edgeai_navigation managed_navigation.launch.py use_sim_time:=true \
     params_file:="$nav_config" mppi_invert_linear:="${EDGEAI_MPPI_INVERT_LINEAR:-false}" >"$temp_dir/nav.log" 2>&1 9>&- &

@@ -54,10 +54,8 @@ class Units:
             if not settings_path.is_file():
                 settings_path = root/'src/edgeai_navigation/config/cooperative_rescue.yaml'
             settings=yaml.safe_load(settings_path.read_text())
-            for target in c.get('required_targets', []):
-                if target['type'] == 'cooperative':
-                    settings['target_id'] = target['id']
-                    break
+            if c.get('requested_target_ids'):
+                settings['target_id'], = c['requested_target_ids']
             self.node=CooperativeRescue(self.directory,settings)
             self.node.static_test=bool(c.get('cooperative_static_test',False))
             self.node.external_navigation=bool(c.get('external_navigation',False) or c.get('post_mapping_localization',False))
@@ -461,7 +459,9 @@ def drain_data_callbacks(executor, limit):
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('--task',choices=('explore','find_targets','s1','c1'),required=True);p.add_argument('--config',type=Path,required=True)
+    p.add_argument('--target-ids',type=int,nargs='+')
     a=p.parse_args();c=json.loads(a.config.read_text())
+    if a.target_ids:c['requested_target_ids']=a.target_ids
     root=Path(c['project_root'])
     # Spawned backends must import the canonical source modules even when the
     # installed package overlay predates a newly added task implementation.
@@ -535,7 +535,11 @@ def main():
         try:units.close();result['success']=units.success
         except Exception as error:result.update(success=False,reason='Cleanup failed: '+str(error))
         saved=units.directory/('exploration-result.json' if a.task=='explore' else 'target-search-result.json' if a.task=='find_targets' else 'rescue-result.json' if a.task=='s1' else 'cooperative-result.json')
-        if result['success'] and saved.exists():result['task_result']=json.loads(saved.read_text())
+        if saved.exists() and (result['success'] or a.task in ('s1','c1')):
+            result['task_result']=json.loads(saved.read_text())
+        if a.task=='s1':result['completed_target_ids']=list(units.completed)
+        if a.task=='c1' and result.get('task_result',{}).get('success'):
+            result['completed_target_ids']=[result['task_result']['target_id']]
         path=units.directory/('task-'+a.task+'-worker-result.json');path.write_text(json.dumps(result))
         service_executor.shutdown();server.destroy_node()
         if rclpy.ok():rclpy.shutdown()

@@ -1,6 +1,12 @@
 # A task is long-running and cancelable; its behavior tree owns unit ordering.
 string task_id
+# Marker IDs. Empty for exploration/search, one or more for single-robot
+# rescue, exactly one for cooperative rescue.
+int32[] target_ids
 ---
+string task_id
+int32[] target_ids
+int32[] completed_target_ids
 bool success
 string reason
 string result_json

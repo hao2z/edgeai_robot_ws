@@ -17,6 +17,18 @@ MIDTERM_TARGETS = ROOT/'src/edgeai_simulation/config/targets_midterm.yaml'
 
 
 class MissionConfig(unittest.TestCase):
+    def test_task2b_plan_rejects_cycles_and_unknown_targets(self):
+        from prepare_mission import load_task2b_plan
+        targets = [dict(id=1, type='normal')]
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = Path(temporary)/'plan.yaml'
+            plan.write_text('tasks: [{id: first, target_id: 1, requires_success: [first]}]')
+            with self.assertRaisesRegex(ValueError, 'dependency cycle'):
+                load_task2b_plan(plan, targets)
+            plan.write_text('tasks: [{id: first, target_id: 9}]')
+            with self.assertRaisesRegex(ValueError, 'not in selected arena'):
+                load_task2b_plan(plan, targets)
+
     def test_arena_rules_override_both_rescue_profiles(self):
         with tempfile.TemporaryDirectory() as temporary:
             d = Path(temporary)
@@ -26,8 +38,9 @@ class MissionConfig(unittest.TestCase):
             arena['rescue_rules']['cooperative'].update(radius_m=.8, dwell_s=7.)
             targets = d/'targets-config.yaml'
             targets.write_text(yaml.safe_dump(arena))
+            plan = ROOT/'src/edgeai_mission/config/task2b/competition_dependencies.yaml'
             config = prepare(ROOT, d, nav_dir/'midterm_single_rescue.yaml', d/'map', 600, True, 'frontier',
-                             targets_file=targets)
+                             targets_file=targets, task2b_plan=plan)
             normal = yaml.safe_load((d/'rescue-config.yaml').read_text())
             joint = yaml.safe_load((d/'cooperative-rescue-config.yaml').read_text())
             self.assertEqual(config['target_count'], 4)
@@ -35,6 +48,8 @@ class MissionConfig(unittest.TestCase):
             self.assertEqual(normal['target_radius_m'], .8)
             self.assertTrue(normal['alignment_enabled'])
             self.assertEqual((joint['target_id'], joint['radius_m'], joint['dwell_s']), (10, .8, 7.))
+            self.assertEqual([task['target_id'] for task in config['task2b_plan']], [2,1,3,10])
+            self.assertEqual((d/'task2b-plan.yaml').read_bytes(),plan.read_bytes())
 
     def test_competition_target_list_and_overrides(self):
         arena = ROOT/'src/edgeai_simulation/config/targets_competition.yaml'

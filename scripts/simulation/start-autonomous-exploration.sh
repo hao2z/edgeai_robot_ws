@@ -22,6 +22,7 @@ Usage: bash scripts/simulation/start-autonomous-exploration.sh [options]
   --language zh|en         Operator display/log language (default: zh)
   --runtime-profile debug|performance       Diagnostics/display preset (default: debug)
   --joint-mapping          Integrated two-robot joint SLAM and concurrent exploration
+  --task2b-plan FILE       Run an editable YAML mission plan after Task 2A
   --help                   Show this help
 Legacy positional form remains: [duration] [map basename] [arena] [domain]
 HELP
@@ -46,12 +47,13 @@ else
             --joint-mapping) export EDGEAI_JOINT_MAPPING=true; shift ;;
             --navigation-test) export EDGEAI_NAVIGATION_TEST=true EDGEAI_COOPERATIVE_RESCUE=false; shift ;;
             --check) check_only=true; shift ;;
-            --duration|--targets|--target-count|--map|--arena|--domain|--controller|--backend|--planner|--depth-obstacles|--language|--runtime-profile)
+            --duration|--targets|--target-count|--task2b-plan|--map|--arena|--domain|--controller|--backend|--planner|--depth-obstacles|--language|--runtime-profile)
                 [[ $# -ge 2 && $2 != --* ]] || { echo "Missing value: $1" >&2; exit 2; }
                 case "$1" in
                     --duration) duration=$2 ;;
                     --targets) export EDGEAI_TARGETS=$2 ;;
                     --target-count) export EDGEAI_TARGET_COUNT=$2 ;;
+                    --task2b-plan) export EDGEAI_TASK2B_PLAN=$2 ;;
                     --map) map_basename=$2 ;;
                     --arena) arena=$2 ;;
                     --domain) domain=$2 ;;
@@ -108,7 +110,14 @@ export EDGEAI_GLOBAL_PLANNER=${EDGEAI_GLOBAL_PLANNER:-lattice}
 }
 [[ $domain =~ ^[0-9]+$ && $domain -le 232 ]] || { echo 'ROS domain must be 0-232.' >&2; exit 2; }
 [[ $arena == competition || $arena == simple || $arena == midterm ]] || { echo 'Arena must be competition, simple or midterm.' >&2; exit 2; }
-if [[ -n ${EDGEAI_TARGETS:-} || ${EDGEAI_TARGET_COUNT:-0} != 0 ]]; then
+if [[ -n ${EDGEAI_TASK2B_PLAN:-} ]]; then
+    if [[ ${EDGEAI_RESCUE:-true} == false || ${EDGEAI_NAVIGATION_TEST:-false} == true || ${EDGEAI_SCAN360:-false} == true || ${EDGEAI_TURN_TEST:-false} == true || ${EDGEAI_RECOVERY_TEST:-false} == true ]]; then
+        echo 'Task 2B plan requires an integrated rescue mission.' >&2; exit 2
+    fi
+    EDGEAI_TASK2B_PLAN=$(realpath -e -- "$EDGEAI_TASK2B_PLAN")
+    export EDGEAI_TASK2B_PLAN
+fi
+if [[ -n ${EDGEAI_TASK2B_PLAN:-} || -n ${EDGEAI_TARGETS:-} || ${EDGEAI_TARGET_COUNT:-0} != 0 ]]; then
     arena_suffix=''
     [[ $arena == simple ]] || arena_suffix="_$arena"
     cooperative_default=false
@@ -120,13 +129,19 @@ import sys
 
 root = Path(sys.argv[1])
 sys.path.insert(0, str(root/'src/edgeai_mission/scripts'))
-from prepare_mission import mission_targets
+from prepare_mission import load_task2b_plan, mission_targets
 
 try:
+    cooperative = sys.argv[3] == 'true'
     targets = mission_targets(root/f'src/edgeai_simulation/config/targets{sys.argv[2]}.yaml',
-                              sys.argv[3] == 'true', os.environ.get('EDGEAI_TARGETS', ''),
+                              cooperative, os.environ.get('EDGEAI_TARGETS', ''),
                               int(os.environ.get('EDGEAI_TARGET_COUNT', '0')))
-except ValueError as error:
+    if plan := os.environ.get('EDGEAI_TASK2B_PLAN'):
+        tasks = load_task2b_plan(plan, targets)
+        if not cooperative and any(t['kind']=='cooperative' for t in tasks):
+            raise ValueError('Task 2B cooperative targets require cooperative rescue to be enabled')
+        print(f'Task 2B plan validated ({len(tasks)} tasks): {plan}')
+except (OSError, ValueError) as error:
     raise SystemExit(str(error))
 print('Required targets: ' + ','.join(f"{t['id']}:{t['type']}" for t in targets))
 TARGET_CHECK

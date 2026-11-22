@@ -22,6 +22,24 @@
 
 协调器通过 `/mission/tasks/s1/execute`、`/mission/tasks/c1/execute` 调用任务，接收Feedback和Result。任务树通过内部服务调用单位算法，再调用各机器人的Nav2 Action执行运动。候选计算和试规划都不移动机器人。
 
+`ExecuteTask` 的 `task_id` 标识调度请求，`target_ids` 指定要救援的标记 ID。单目标救援可传一个 ID，也可一次传入多个单目标，由现有派发器分配给空闲机器人。协作救援每次接收一个协作目标 ID。结果包含请求 ID、请求目标、已完成目标，以及 Action 的成功、失败或取消状态。未完成目标的原因可从结果 JSON 查看。两个救援 Action 共用执行锁，上一任务完成清理后才能接收下一任务。
+
+Task 2A 的固定规则由 `integrated.xml` 调度。定位接管后，协调器从任务清单中选择已定位的单目标，调用单目标救援，再调用已定位的协作目标。单目标任务部分失败且已安全清理时，仍可继续协作救援，最终任务记录保留失败。Task 2B 可通过同一 Action 接口指定目标和调用顺序。
+
+## Task 2B 可编辑测试
+
+Windows 在仓库根目录运行：
+
+```powershell
+.\Start-Autonomous-Mission.ps1 -Arena competition -Task2BPlan src/edgeai_mission/config/task2b/competition_dependencies.yaml
+```
+
+Linux 或 WSL 使用 `bash edgeai.sh mission --arena competition --task2b-plan src/edgeai_mission/config/task2b/competition_dependencies.yaml`。加 `-CheckOnly` 或使用 `bash edgeai.sh check` 可以先验证计划和运行环境。
+
+可以直接编辑 YAML 或传入自己的文件。`id` 标识这一次任务，`target_id` 对应场地标记 ID，`requires_success` 列出必须成功的任务。未写依赖的目标可以立即调度。同批就绪的单目标由现有派发器并行分配，协作任务独占两个机器人。依赖失败后，该任务记为 `blocked`，已经成功的目标仍保留结果。`competition_parallel_then_t2.yaml` 验证并行单目标及单条依赖，`competition_cooperative_first.yaml` 验证协作先于单目标。推理和核验见 [R1 说明](r1-task2b.md)。
+
+这个测试在 2A 结束后从当时的位置继续，复用最终地图和定位。未传计划文件时只运行原有任务。原始计划保存在会话目录的 `task2b-plan.yaml`，`mission-result.json` 的 `task2b_results` 记录各任务状态。
+
 任务树负责救援判定，协调器负责调度和汇总。导航成功只表示到达导航要求，必须另行通过救援距离、有效数据、停车与连续停留检查。
 
 S1/C1通过任务判定后，`rescue_success_log.py`读取当前会话的Gazebo真值历史，输出每台机器人的真值距离、朝向误差、距离/朝向估计误差和目标定位误差，并核验停留时段的采样距离、朝向与位姿差分速度。C1要求两车覆盖共同停留时段。终端和`events.log`用OK/ERROR/WARN分别显示真值核验通过、未通过、无法确认；结构化明细写入对应救援结果的`success_evidence.truth_verification`及`robots[].truth`。真值记录不再依赖导航TF成功，启动时保存`truth-targets.json`以保留目标真值。核验只用于仿真评估，不向导航提供真值，也不改变任务树的估计位姿判定。

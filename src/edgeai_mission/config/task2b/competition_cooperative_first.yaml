@@ -1,0 +1,7 @@
+# TC1 must succeed before T2; no T1 or T3 rescue.
+tasks:
+  - id: rescue_tc1
+    target_id: 10
+  - id: rescue_t2
+    target_id: 2
+    requires_success: [rescue_tc1]

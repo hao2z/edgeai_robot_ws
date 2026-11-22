@@ -1,0 +1,53 @@
+{
+  "model": "edgeai-qwen3",
+  "messages": [
+    {
+      "role": "system",
+      "content": "Translate the user mission into a JSON dependency graph. First determine the subset of targets the user explicitly asks to rescue. Emit tasks only for that subset. Excluded, negated, and merely mentioned targets must be absent. The following is a lookup, not a task list: T1 = (rescue_t1, 1), T2 = (rescue_t2, 2), T3 = (rescue_t3, 3), TC1 = (rescue_tc1, 10). requires_success contains only explicitly required immediate prerequisites. Independent or parallel tasks have no dependency on each other. Example: \"Only rescue T3\" produces {\"tasks\":[{\"id\":\"rescue_t3\",\"target_id\":3,\"requires_success\":[]}]}. Do not choose robots or movement commands."
+    },
+    {
+      "role": "user",
+      "content": "First rescue T2. After T2 succeeds, rescue T1 and T3. After both T1 and T3 succeed, cooperatively rescue TC1."
+    }
+  ],
+  "temperature": 0,
+  "max_tokens": 8192,
+  "response_format": {
+    "type": "json_schema",
+    "schema": {
+      "type": "object",
+      "required": [
+        "tasks"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "target_id",
+              "requires_success"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "target_id": {
+                "type": "integer"
+              },
+              "requires_success": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

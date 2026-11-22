@@ -19,9 +19,6 @@ def setup(context):
     exploration=Path(get_package_share_directory('edgeai_exploration'))
     source=yaml.safe_load((directory/'nav2-runtime.yaml').read_text())
     secondary=namespaced_config(source,'robot2',source_namespace='robot1')
-    # Both cameras serve target detection. Keep robot2 navigation laser-based.
-    local=secondary['local_costmap']['local_costmap']['ros__parameters']
-    local['plugins']=[p for p in local['plugins'] if p!='depth_layer']
     cooperative=yaml.safe_load((nav/'config/cooperative_rescue.yaml').read_text())
     configure_peer_costmaps(secondary,'robot2',cooperative.get('peer_costmap',{}))
     second=directory/'robot2';second.mkdir(exist_ok=True)

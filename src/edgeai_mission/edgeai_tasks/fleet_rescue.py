@@ -71,7 +71,7 @@ class FleetRescueUnits(ExplorationUnits):
     def _save(self):
         path = self.directory/'s1-assignment-result.json'
         tmp = path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(dict(success=self.success, reason=self.fatal_reason,
+        tmp.write_text(json.dumps(dict(success=self.success and not self.skipped, reason=self.fatal_reason,
             assignments=self.assignments, failures=self.failures, failure_history=self.policy.history,
             completed_targets=list(self.completed.values()), skipped_targets=list(self.skipped.values())), indent=2))
         tmp.replace(path)
@@ -103,24 +103,21 @@ class FleetRescueUnits(ExplorationUnits):
     def select_targets(self):
         self.check_owner()
         node = self.children[self.robots[0]].node
-        required = [t['id'] for t in self.c.get('required_targets', []) if t['type'] == 'normal']
-        if not required or node.c['goal_source'] == 'map_pose':
+        required = self.c['requested_target_ids']
+        if node.c['goal_source'] == 'map_pose':
             goal = node.select_current_goal()
-            self.remaining[goal['target_id']] = goal
+            for target_id in required:
+                if target_id==goal['target_id']:
+                    self.remaining[target_id] = goal
+                else:
+                    self.skip(target_id, 'No configured map pose for this target')
         else:
             registry = node.read_target_registry(allow_handover=True) or {}
-            search_path = self.directory/'target-search-result.json'
-            search = json.loads(search_path.read_text()) if search_path.exists() else {}
-            missing = {target['id'] for target in search.get('missing', [])
-                       if search.get('success') and target['type'] == 'normal'}
             for target_id in required:
-                if target_id in missing:
-                    self.skip(target_id, 'Target not localized during search', category='not_localized')
-                    continue
                 try:
                     self.remaining[target_id] = select_goal(dict(node.c, target_id=target_id), registry)
                 except ValueError as error:
-                    self.skip(target_id, str(error))
+                    self.skip(target_id, str(error), category='not_localized')
         return dict(target_ids=list(self.remaining))
 
     def skip(self, target_id, reason, *, category='rescue_incomplete'):
@@ -356,12 +353,6 @@ class FleetRescueUnits(ExplorationUnits):
         if self.remaining or self.held_assignments:
             self.fail('Normal rescue targets or actions still outstanding')
         all_rescued = not self.skipped
-        # In an integrated mission, finish the normal stage and let the C1 tree
-        # handle any available cooperative target. The per-target ledger retains failures.
-        can_continue = self.c.get('post_mapping_localization') and self.c.get('cooperative')
-        rescue_failed = any(target.get('category') != 'not_localized' for target in self.skipped.values())
-        if rescue_failed and not can_continue:
-            self.fail('Normal rescue targets exhausted or skipped')
         results = list(self.completed.values())
         summary = dict(results[0]) if len(results) == 1 else {}
         summary.update(success=all_rescued, stage_completed=True, target_results=results,

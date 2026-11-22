@@ -70,7 +70,7 @@ class TaskUnitsROS(unittest.TestCase):
                     process=subprocess.Popen([str(binary),'--ros-args','-p','config:='+str(config),'-p','task_name:='+task],stdout=log,stderr=log)
                     client=ActionClient(fake,ExecuteTask,'/mission/tasks/'+task+'/execute')
                     self.assertTrue(client.wait_for_server(timeout_sec=8.))
-                    sent=client.send_goal_async(ExecuteTask.Goal(task_id='test-s1'))
+                    sent=client.send_goal_async(ExecuteTask.Goal(task_id='test-s1',target_ids=[] if find_targets else [1]))
                     def wait(future):
                         end=time.monotonic()+30.
                         while not future.done() and time.monotonic()<end:time.sleep(.02)

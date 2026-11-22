@@ -387,7 +387,7 @@ collision_monitor:
       topic: scan
       min_height: -0.1
       max_height: 0.5
-      enabled: true
+      enabled: false  # 关闭速度链末端的雷达碰撞检测；局部和全局代价图仍使用雷达。
     enable_stamped_cmd_vel: false
 # 充电靠桩参数；当前没有配置充电桩任务，不控制救援目标接近。
 docking_server:

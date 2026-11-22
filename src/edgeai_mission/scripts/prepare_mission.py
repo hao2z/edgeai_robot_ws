@@ -35,8 +35,38 @@ def mission_targets(targets_file, cooperative, selection='', count=0):
     return targets
 
 
+def load_task2b_plan(path, required_targets):
+    plan = yaml.safe_load(Path(path).read_text(encoding='utf-8-sig'))
+    if not isinstance(plan, dict) or set(plan) != {'tasks'} or not isinstance(plan['tasks'], list) or not plan['tasks']:
+        raise ValueError('Task 2B plan must contain a non-empty tasks list')
+    manifest = {row['id']: row['type'] for row in required_targets}
+    tasks = {}
+    for row in plan['tasks']:
+        if not isinstance(row, dict) or set(row) - {'id', 'target_id', 'requires_success'}:
+            raise ValueError(f'Invalid Task 2B task: {row!r}')
+        name, target = row.get('id'), row.get('target_id')
+        deps = row.get('requires_success', [])
+        if not isinstance(name, str) or not name.strip() or name in tasks:
+            raise ValueError(f'Invalid or duplicate Task 2B task ID: {name!r}')
+        if type(target) is not int or target not in manifest:
+            raise ValueError(f'Task 2B task {name}: target {target!r} not in selected arena targets')
+        if not isinstance(deps, list) or any(not isinstance(dep, str) for dep in deps) or len(set(deps)) != len(deps):
+            raise ValueError(f'Task 2B task {name}: invalid requires_success list')
+        tasks[name] = dict(id=name, target_id=target, kind=manifest[target], requires_success=deps)
+    pending = {name: set(row['requires_success']) for name, row in tasks.items()}
+    for name, deps in pending.items():
+        if deps - tasks.keys():
+            raise ValueError(f'Task 2B task {name}: unknown prerequisites {sorted(deps - tasks.keys())}')
+    while pending:
+        ready = {name for name, deps in pending.items() if not deps}
+        if not ready:
+            raise ValueError(f'Task 2B plan contains a dependency cycle: {sorted(pending)}')
+        pending = {name: deps - ready for name, deps in pending.items() if name not in ready}
+    return list(tasks.values())
+
+
 def prepare(root, directory, rescue, map_basename, duration, cooperative, backend, rescue_enabled=True,
-            *, robots_file=None, targets_file, target_selection='', target_count=0):
+            *, robots_file=None, targets_file, target_selection='', target_count=0, task2b_plan=None):
     root, directory = Path(root).resolve(), Path(directory).resolve()
     nav = yaml.safe_load((directory/'nav2-runtime.yaml').read_text())
     radii = []
@@ -130,6 +160,15 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
                     target_observation_require_confirmation=c.get('require_confirmation',False),
                     task_trees={task:str(trees/f'{task}.xml') for task in ('explore','find_targets','s1','c1')},
                     tree=str(trees/'integrated.xml'))
+    if task2b_plan:
+        if not settings['rescue_enabled']:
+            raise ValueError('Task 2B test requires rescue to be enabled')
+        tasks = load_task2b_plan(task2b_plan, required_targets)
+        if not cooperative and any(t['kind']=='cooperative' for t in tasks):
+            raise ValueError('Task 2B cooperative targets require cooperative rescue to be enabled')
+        settings['task2b_plan']=tasks
+        settings['wall_timeout_s']+=sum(settings['task_wall_timeout_s']['s1' if t['kind']=='normal' else 'c1'] for t in tasks)
+        shutil.copyfile(task2b_plan, directory/'task2b-plan.yaml')
     (directory/'mission-runtime.json').write_text(json.dumps(settings, indent=2))
     return settings
 
@@ -144,6 +183,8 @@ if __name__ == '__main__':
     p.add_argument('--targets-file', type=Path, required=True)
     p.add_argument('--targets', default=os.environ.get('EDGEAI_TARGETS', ''))
     p.add_argument('--target-count', type=int, default=os.environ.get('EDGEAI_TARGET_COUNT', '0'))
+    p.add_argument('--task2b-plan', type=Path, default=os.environ.get('EDGEAI_TASK2B_PLAN') or None)
     a=p.parse_args()
     prepare(a.root,a.directory,a.rescue,a.map,a.duration,a.cooperative=='true',a.backend,a.rescue_enabled=='true',
-            robots_file=a.robots_file,targets_file=a.targets_file,target_selection=a.targets,target_count=a.target_count)
+            robots_file=a.robots_file,targets_file=a.targets_file,target_selection=a.targets,target_count=a.target_count,
+            task2b_plan=a.task2b_plan)

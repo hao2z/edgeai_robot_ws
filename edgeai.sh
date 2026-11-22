@@ -24,6 +24,7 @@ Mission/navigation: --duration SEC --controller rpp|dwb|mppi --planner lattice|n
                     --domain ID --single-robot --depth-obstacles config|true|false --language zh|en
                     --joint-mapping (integrated two-robot mapping/exploration)
                     --targets ID:type,... --target-count N (default: selected arena)
+                    --task2b-plan FILE (optional editable mission after Task 2A)
                     --runtime-profile debug|performance (default: debug)
 See docs/linux-quickstart.md. GUI capture/window automation remains Windows-only.
 HELP

@@ -27,7 +27,7 @@ RPP启动时从公共速度/加速度边界自动派生三个实例的预测前�
 修改后重启生效，检查对应会话的 `nav2-runtime.yaml`。公共配置是组合输入，不能单独作为完整Nav2参数文件启动。
 已移除重复整套配置和旧生成脚本；依赖安装不再覆盖手调导航参数。
 
-深度障碍当前默认关闭（`depth_obstacles.yaml: enabled: false`）。PowerShell `-DepthObstacles false`、Linux `--depth-obstacles false`
-可恢复单雷达局部代价图；`true`强制开启，`config`遵守YAML的`enabled`。
+深度障碍默认读取 `depth_obstacles.yaml` 的 `enabled`。PowerShell `-DepthObstacles false`、Linux `--depth-obstacles false`
+可关闭深度层；`true` 为每台启用导航的机器人开启各自的深度层。
 关闭时既不加载深度层，也不启动点云降采样进程；相机仍可用于目标识别。
 协作方式、限制和验证见 `docs/depth-obstacles.md`。
