@@ -84,7 +84,7 @@ class FleetRescueROS(unittest.TestCase):
                     # This tests assignment/recovery, not subsecond sensor deadlines.
                     # Leave scheduling headroom while Gazebo may be running elsewhere.
                     max_data_age_s=2.,retry_tf_max_age_s=.8,
-                    wall_timeout_s=35.,alignment_enabled=correction,
+                    wall_timeout_s=35.,alignment_enabled=correction,update_target_during_rescue=target_update,
                     approach_selection=dict(enabled=True,angles_deg=[0],max_candidates=4,planning_timeout_s=3.))
                 (d/'rescue-config.yaml').write_text(yaml.safe_dump(settings))
                 targets = [dict(id=1,type='normal',x=3.,y=2.,yaw=math.pi,spread_m=.01)]

@@ -32,6 +32,7 @@ class Units:
         self.pending={};self.arrived=set();self.selected=None;self.success=False;self.last=None
         self.failure_kind='initial';self.navigation_after=0.;self.last_sample=None;self.last_event=-100.
         self.alignment_started=None;self.last_target_poll=0.;self.last_nav_goal=None
+        self.joint_check_started=None;self.joint_check_reason=None
         self.navigation_deadlines={};self.condition_complete=False;self.fatal_reason=None
         self.failed_parking={}
         self.has_control=False
@@ -54,6 +55,9 @@ class Units:
             if not settings_path.is_file():
                 settings_path = root/'src/edgeai_navigation/config/cooperative_rescue.yaml'
             settings=yaml.safe_load(settings_path.read_text())
+            check_limit=settings.get('dwell_check_timeout_s',30.)
+            if not math.isfinite(check_limit) or check_limit<=0:
+                raise ValueError('dwell_check_timeout_s must be positive and finite')
             if c.get('requested_target_ids'):
                 settings['target_id'], = c['requested_target_ids']
             self.node=CooperativeRescue(self.directory,settings)
@@ -178,6 +182,10 @@ class Units:
         done=len(self.arrived)==(1 if self.task!='c1' else 2)
         if done:
             self.navigation_after=n.get_clock().now().nanoseconds/1e9;self.reset_dwell()
+            if self.task=='c1':
+                self.last=None
+                self.joint_check_started=None
+                self.joint_check_reason=None
         return dict(complete=done)
 
     def check_single(self):
@@ -206,6 +214,7 @@ class Units:
                         dwell_s=self.dwell.previous-self.dwell.since if retained else 0.)
 
     def wait_joint_data(self,now,reason,**details):
+        self.joint_check_reason=reason
         retained=self.dwell.awaiting_data(now)
         self.condition_complete=False
         if not retained:self.last_sample=None
@@ -216,6 +225,19 @@ class Units:
     def check_joint(self):
         from edgeai_tasks.cooperative_policy import rescue_yaw_error
         n=self.node;self.check_owner();now=n.now()
+        wall=time.monotonic()
+        if self.joint_check_started is None:self.joint_check_started=wall
+        limit=n.c.get('dwell_check_timeout_s',30.)
+        if wall-self.joint_check_started>=limit:
+            reason=self.joint_check_reason or 'No stable continuous dwell'
+            n.event('JOINT_CHECK_TIMEOUT',limit_wall_s=limit,reason=reason)
+            if self.selected and self.last:
+                for ns, pose, distance, yaw in zip(('robot1','robot2'),self.selected,
+                        self.last['distances_m'],self.last['yaw_errors_rad']):
+                    if distance>n.c['radius_m'] or abs(yaw)>n.c['yaw_tolerance_rad']:
+                        self.arrived.discard(ns)
+                        self.failed_parking.setdefault(ns,[]).append(pose)
+            raise UnitFailure(f'Cooperative rescue dwell check timed out ({limit:g} wall s): {reason}','dwell_timeout')
         # Re-evaluate both robots against the newest estimate. An estimate
         # update alone is not a violation of the continuous rescue conditions.
         n.refresh_target()
@@ -242,6 +264,11 @@ class Units:
                     if not n.localized(ns,require_data=True):reasons.append(ns+' localization quality invalid')
                 except ValueError as error:waiting.append(str(error))
             heading_ok=[abs(e)<=n.c['yaw_tolerance_rad'] for e in yaw_errors]
+            in_range=[d<=n.c['radius_m'] for d in distances]
+            blockers=reasons+waiting
+            blockers.extend(ns+' outside rescue region' for ns,inside in zip(('robot1','robot2'),in_range) if not inside)
+            blockers.extend(ns+' heading outside tolerance' for ns,ok in zip(('robot1','robot2'),heading_ok) if not ok)
+            self.joint_check_reason='; '.join(blockers) or None
             # Missing callbacks are not evidence of motion or failed localization.
             # Physical violations still reset immediately, even during data skew.
             if waiting and not reasons and all(heading_ok) and all(d<=n.c['radius_m'] for d in distances):
@@ -293,7 +320,7 @@ class Units:
 
     def _invoke(self,op):
         n=self.node
-        if time.monotonic()>=n.deadline:raise UnitFailure('Task wall budget exhausted','fatal')
+        if time.monotonic()>=n.deadline:raise UnitFailure('Task wall budget exhausted','budget_exhausted')
         if op=='acquire':
             n.acquire_control();self.has_control=True;n.navigation_started=n.get_clock().now().nanoseconds/1e9
         elif op=='select_target':
@@ -532,7 +559,10 @@ def main():
             service_executor.spin_once(timeout_sec=.01)
     except (KeyboardInterrupt,rclpy.executors.ExternalShutdownException,rclpy.executors.ShutdownException):pass
     finally:
-        try:units.close();result['success']=units.success
+        try:
+            units.close()
+            result.update(success=units.success,cleanup_ok=True,
+                          fatal=bool(getattr(units,'fatal_reason',None)))
         except Exception as error:result.update(success=False,reason='Cleanup failed: '+str(error))
         saved=units.directory/('exploration-result.json' if a.task=='explore' else 'target-search-result.json' if a.task=='find_targets' else 'rescue-result.json' if a.task=='s1' else 'cooperative-result.json')
         if saved.exists() and (result['success'] or a.task in ('s1','c1')):

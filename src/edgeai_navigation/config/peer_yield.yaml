@@ -3,7 +3,7 @@ input_timeout_s: 2.0
 max_data_age_s: 0.5
 yielding:  # 导航树和C1预规划共用；仅移动已停止且空闲的另一台车。
   enabled: true
-  yield_body_radius_m: 0.22  # 仅用于阻塞诊断近似；实际移动须通过原生规划和矩形车身检查。
+  yield_body_radius_m: 0.20  # 仅用于阻塞诊断近似；实际移动须通过原生规划和矩形车身检查。
   yield_min_distance_m: 0.5
   yield_max_distance_m: 2.0
   yield_requester_clearance_m: 0.6

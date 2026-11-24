@@ -1,0 +1,6 @@
+# Only static-map AMCL output is guarded. SLAM, raw laser and odometry are unchanged.
+enabled: true
+window_s: 3.0      # Simulation seconds; catches accumulated corrections as well as single jumps.
+max_shift_m: 0.25  # Compare at the current robot position, not at the odom origin.
+max_yaw_rad: 0.25
+startup_grace_s: 5.0  # Allow convergence after the first pose or an explicit initialpose.

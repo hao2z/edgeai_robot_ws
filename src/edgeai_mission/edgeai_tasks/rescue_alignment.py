@@ -201,30 +201,28 @@ def adjust(node, goal, measurement):
 
 def adjust_joint(units):
     """One bounded S1-style correction, then recheck BOTH robots in the tree."""
-    from edgeai_tasks.cooperative_policy import rescue_yaw_error
     n=units.node;units.check_owner()
     now=n.now()
     if units.alignment_started is None:units.alignment_started=now
     attempts=getattr(units,'joint_corrections',[])
     if now-units.alignment_started>n.c.get('alignment_timeout_s',60.) or len(attempts)>=n.c.get('alignment_max_actions',40):
         raise RescueAttemptFailed('Joint correction budget exhausted','correction')
+    sample=units.last
+    if not sample or not 0<=now-sample['sample_time_s']<=n.c['max_data_age_s']:
+        return units.wait_joint_data(now,'Correction waiting for a fresh common pose sample')
     for i,ns in enumerate(('robot1','robot2')):
-        stamp=Time.from_msg(n.odom[ns].header.stamp)
-        if not 0<=now-stamp.nanoseconds/1e9<=n.c['max_data_age_s']:
-            return units.wait_joint_data(now,'Correction waiting for fresh odometry')
-        try:pose=n.tf_pose(ns+'/base_footprint',stamp)
-        except TransformException as error:return units.wait_joint_data(now,str(error))
-        parking=units.selected[i]
-        yaw=math.atan2(n.target['y']-parking[1],n.target['x']-parking[0])
-        offset=math.dist(parking[:2],[n.target['x'],n.target['y']])
-        goal=dict(x=parking[0],y=parking[1],yaw=yaw,approach_distance_m=offset)
-        measurement=dict(x=pose[0],y=pose[1],yaw=pose[2],distance_m=math.dist(pose[:2],parking[:2]),
-                         yaw_error_rad=rescue_yaw_error(pose,n.target))
-        config=dict(n.c,goal_source='detected_target',target_radius_m=n.c['radius_m'],
-                    normal_offset_m=offset,position_tolerance_m=n.c.get('alignment_position_tolerance_m',.10))
-        step=correction(config,goal,measurement)
-        if step is None:continue
-        kind,amount=step
+        distance=sample['distances_m'][i]
+        yaw_error=sample['yaw_errors_rad'][i]
+        # The dwell judge requires facing the target center. Use that same
+        # bearing to enter the circle, even after drifting past the parking point.
+        outside=distance>n.c['radius_m']
+        tolerance=.10 if outside else n.c['yaw_tolerance_rad']
+        if abs(yaw_error)>tolerance:
+            kind,amount='spin',max(-.6,min(.6,-yaw_error))
+        elif outside:
+            kind,amount='forward',min(n.c.get('alignment_step_m',.03),distance-n.c['radius_m']+.01)
+        else:
+            continue
         units.reset_dwell()
         n.wait(lambda:n.states.get(ns,{}).get('phase')=='IDLE',5.,True)
         if kind=='spin':client=n.spin[ns];request=Spin.Goal(target_yaw=amount)
@@ -241,7 +239,7 @@ def adjust_joint(units):
         if terminal.status!=GoalStatus.STATUS_SUCCEEDED or code:
             if code==(Spin if kind=='spin' else DriveOnHeading).Result.COLLISION_AHEAD:
                 save_collision(n,ns,kind,amount,code)
-            if kind!='spin' or terminal.status==GoalStatus.STATUS_SUCCEEDED and code==0:
+            if kind!='spin':
                 raise RescueAttemptFailed('Joint correction action failed: '+str(record),'correction',code)
             n.event('ALIGN_RECOVERY',**record)
             if not recover_spin(n,ns,record,attempts,lambda c,r:n.action(c,r,12.),

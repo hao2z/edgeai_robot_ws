@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'src/edgeai_perception/scripts'))
-from suspect_geometry import panels, prefer_surface_normal, laser_support
+from suspect_geometry import panels, prefer_surface_normal, laser_support, inside_peer_body
 
 
 def scene(width=80,black=True):
@@ -20,6 +20,16 @@ def scene(width=80,black=True):
 
 
 class Panels(unittest.TestCase):
+    def test_peer_body_filter_uses_rotated_asymmetric_rectangle_and_height(self):
+        bounds=[-.3125,.1125,-.165,.165]
+        rotation=np.array([[0.,1.,0.],[-1.,0.,0.],[0.,0.,1.]])
+        peers=[(rotation,np.array([-2.,1.,0.]))]
+        self.assertTrue(inside_peer_body([1.,1.8,.25],peers,bounds,.01,.5))
+        self.assertFalse(inside_peer_body([1.,2.3,.25],peers,bounds,.01,.5))
+        self.assertFalse(inside_peer_body([1.3,1.8,.25],peers,bounds,.01,.5))
+        self.assertFalse(inside_peer_body([1.,1.8,.8],peers,bounds,.01,.5))
+        self.assertFalse(inside_peer_body([1.,1.8,.25],[],bounds,.01,.5))
+
     def test_surface_normal_survives_later_edge_observation(self):
         surface=dict(normal_kind='surface',normal=[1.,0.],normal_ambiguous=False,width_m=.18,confidence=.85)
         edge=dict(normal_kind='thin_edge',normal=[0.,1.],normal_ambiguous=True,width_m=.006,confidence=.6,position=[2.,3.,.25])

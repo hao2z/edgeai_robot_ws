@@ -17,7 +17,7 @@ from sensor_msgs.msg import Image, CameraInfo, LaserScan
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener, TransformException
 from aruco_geometry import rotation_matrix
-from suspect_geometry import panels, prefer_surface_normal, laser_support
+from suspect_geometry import panels, prefer_surface_normal, laser_support, inside_peer_body
 
 
 class Suspects(Node):
@@ -28,7 +28,10 @@ class Suspects(Node):
                       sync_slop_s=.05,confirmation_frames=2,candidate_ttl_s=8.,known_target_radius_m=.30,
                       enabled=True,depth_geometry_enabled=True,laser_enabled=True,
                       laser_topic='scan',laser_sync_slop_s=.15,laser_support_radius_m=.10,odom_frame='robot1/odom',
-                      max_candidates=24,fusion_window=20,output_directory='')
+                      max_candidates=24,fusion_window=20,output_directory='',
+                      peer_filter_enabled=True,peer_base_frames=['robot2/base_footprint'],
+                      peer_body_bounds=[-.3125,.1125,-.165,.165],peer_body_padding_m=.01,
+                      peer_body_height_m=.50)
         for key,value in defaults.items():
             self.declare_parameter(key,value)
         self.p={k:self.get_parameter(k).value for k in defaults}
@@ -38,6 +41,12 @@ class Suspects(Node):
             raise ValueError('Invalid suspect memory limits')
         if self.p['laser_sync_slop_s']<=0 or self.p['laser_support_radius_m']<=0:
             raise ValueError('Invalid laser support limits')
+        bounds=self.p['peer_body_bounds']
+        if (len(bounds)!=4 or not np.isfinite(bounds).all() or bounds[0]>=bounds[1]
+                or bounds[2]>=bounds[3] or not math.isfinite(self.p['peer_body_padding_m'])
+                or self.p['peer_body_padding_m']<0 or not math.isfinite(self.p['peer_body_height_m'])
+                or self.p['peer_body_height_m']<=0):
+            raise ValueError('Invalid peer body filter geometry')
         self.bridge=CvBridge();self.buffer=Buffer();self.listener=TransformListener(self.buffer,self)
         self.rgb=deque(maxlen=3);self.depth=deque(maxlen=3);self.info=None
         self.scans=deque(maxlen=8);self.last_stamp=None
@@ -187,9 +196,28 @@ class Suspects(Node):
                          [tf.translation.x,tf.translation.y,tf.translation.z],self.p['panel_size_m'],
                          depth_geometry=self.p['depth_geometry_enabled'],diagnostics=self.stats)
         scan_points=self.scan_points(image_time) if proposals and self.p['laser_enabled'] else []
+        peers=[]
+        if proposals and self.p['peer_filter_enabled']:
+            for frame in self.p['peer_base_frames']:
+                if not frame or frame.rsplit('/',1)[0]==self.p['odom_frame'].rsplit('/',1)[0]:continue
+                try:
+                    peer=self.buffer.lookup_transform(frame,self.p['odom_frame'],
+                        Time.from_msg(image.header.stamp)).transform
+                    peers.append((rotation_matrix(peer.rotation),
+                                  np.array([peer.translation.x,peer.translation.y,peer.translation.z])))
+                except TransformException:
+                    self.stats['peer_tf_missing']+=1
         self.last_stamp=image_time;self.stats['frames']+=1
         used=set()
         for proposal in proposals:
+            if inside_peer_body(proposal['position'],peers,self.p['peer_body_bounds'],
+                                self.p['peer_body_padding_m'],self.p['peer_body_height_m']):
+                self.stats['peer_body_excluded']+=1
+                # Remove the same recent track if earlier frames lacked peer TF.
+                self.records=[r for r in self.records if not (
+                    abs(image_time-r['last_seen'])<=self.p['max_image_age_s'] and
+                    np.linalg.norm(np.asarray(r['position'])-proposal['position'])<.15)]
+                continue
             proposal['laser_supported']=laser_support(proposal,scan_points,self.p['laser_support_radius_m'])
             if proposal['laser_supported']:
                 proposal['confidence']=min(.95,proposal['confidence']+.10)

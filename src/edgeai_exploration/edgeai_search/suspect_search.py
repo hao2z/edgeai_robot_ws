@@ -115,20 +115,25 @@ class ParallelCandidates:
     def __init__(self, baseline, node, camera_provider=None):
         self.baseline=baseline;self.node=node;self.positions=baseline.positions
         self.used=[];self.used_positions=[];self.active_id=None;self.visits=0
+        self.visits_by_suspect={}
         self.camera_provider=camera_provider
 
     def next_view(self,robot):
         node=self.node;c=node.c.get('search_suspects',{})
+        limit=c.get('max_positions_per_suspect',4)
+        if isinstance(limit,bool) or not isinstance(limit,int) or limit<1:
+            raise ValueError('max_positions_per_suspect must be a positive integer')
         hints=node.search_suspects or {}
         now=node.get_clock().now().nanoseconds/1e9
         grid=node.search_map
         views=[]
-        if (self.visits<c.get('max_positions',4) and hints.get('frame_id')=='map'
+        if (hints.get('frame_id')=='map'
             and 0<=now-hints.get('stamp',-100)<2.):
             fresh=[h for h in hints.get('candidates',[]) if
                    now>=h['last_seen'] and (now-h['last_seen']<c.get('max_age_s',8.) or
                    (h.get('retained',False) and h.get('observations',0)>=2))
-                   and h['confidence']>=c.get('min_confidence',.5)]
+                   and h['confidence']>=c.get('min_confidence',.5)
+                   and self.visits_by_suspect.get(h['id'],0)<limit]
             fresh=without_known(fresh,node.read_target_registry(allow_handover=True),c.get('known_target_radius_m',.30))
             try:
                 if self.camera_provider is None:
@@ -155,6 +160,8 @@ class ParallelCandidates:
             view=views[0]
             self.used.append((view['suspect_id'],view['normal_axis'],view['normal_sign'],view['view_angle_offset_deg']))
             self.used_positions.append((view['x'],view['y']));self.visits+=1
+            sid=view['suspect_id']
+            self.visits_by_suspect[sid]=self.visits_by_suspect.get(sid,0)+1
             self.active_id=view['suspect_id']
             return view
         self.active_id=None

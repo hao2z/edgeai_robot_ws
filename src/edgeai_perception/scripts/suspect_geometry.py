@@ -3,6 +3,17 @@ import cv2
 import numpy as np
 
 
+def inside_peer_body(position, transforms, bounds, margin, height):
+    """Test a proposal against time-aligned peer rectangles, in peer base frames."""
+    xmin,xmax,ymin,ymax=bounds
+    for rotation,translation in transforms:
+        x,y,z=rotation@np.asarray(position)+translation
+        if (xmin-margin<=x<=xmax+margin and ymin-margin<=y<=ymax+margin
+                and -margin<=z<=height+margin):
+            return True
+    return False
+
+
 def prefer_surface_normal(record, proposal):
     """Keep a measured face orientation when a later frame only sees its edge."""
     merged=dict(proposal)

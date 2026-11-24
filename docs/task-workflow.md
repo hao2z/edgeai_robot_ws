@@ -4,6 +4,8 @@
 
 默认流程为建图、搜寻、保存地图、定位接管，再对已定位目标执行单目标救援和协作目标救援。搜寻预算用尽后交接已定位目标，并记录未定位的 ID。任务树按固定规则调度，Shell 负责进程启动和清理。
 
+疑似观察预算在 `src/edgeai_navigation/config/normal_rescue.yaml` 的 `search_suspects.max_positions_per_suspect`：每个候选独立计数，双车共享额度，只有实际派发的新观察点计数，失败重试沿用原点；总搜寻仍受 `search_max_positions` 和 `search_timeout_s` 限制。`src/edgeai_perception/config/suspect_targets.yaml` 的 `peer_filter_enabled` 开启对方车身过滤，采用图像时刻的估计 TF、导航运行配置的矩形车身和 padding，排除计数记录为 `peer_body_excluded`；缺少对方 TF 时保留检测并记录 `peer_tf_missing`。
+
 使用 `-JointMapping` / `--joint-mapping` 时，两机同时探索同一张公共 SLAM 地图。初始激光配准和双方入图通过后开始建图，面积达标后结束探索并进入搜寻。公共 SLAM 故障或状态断流会终止本轮。救援前，顶层读取最终位姿、启用 AMCL 并复用已有导航进程。两个救援任务共用这次定位接管。详见[联合建图](joint-mapping.md)。
 
 联合探索现由独立任务层节点 `fleet_exploration_coordinator` 分配前沿；两个探索器只计算候选。任务树管理单车终态、超时、有限重试及空闲车让路，顶层仅调用任务和检查阶段门槛。详细边界、诊断局限及尚未接入让路的其他任务见[任务层协调](fleet-task-coordination.md)。
@@ -36,11 +38,13 @@ Windows 在仓库根目录运行：
 
 Linux 或 WSL 使用 `bash edgeai.sh mission --arena competition --task2b-plan src/edgeai_mission/config/task2b/competition_dependencies.yaml`。加 `-CheckOnly` 或使用 `bash edgeai.sh check` 可以先验证计划和运行环境。
 
-可以直接编辑 YAML 或传入自己的文件。`id` 标识这一次任务，`target_id` 对应场地标记 ID，`requires_success` 列出必须成功的任务。未写依赖的目标可以立即调度。同批就绪的单目标由现有派发器并行分配，协作任务独占两个机器人。依赖失败后，该任务记为 `blocked`，已经成功的目标仍保留结果。`competition_parallel_then_t2.yaml` 验证并行单目标及单条依赖，`competition_cooperative_first.yaml` 验证协作先于单目标。推理和核验见 [R1 说明](r1-task2b.md)。
+可以直接编辑 YAML 或传入自己的文件。`target_id` 对应场地标记 ID，每轮每个目标最多出现一次。`requires_success` 填前置目标的数字 ID 列表，无依赖时填 `[]`。同批就绪的单目标由现有派发器并行分配，协作任务独占两个机器人。依赖失败后，该任务记为 `blocked`，已经成功的目标仍保留结果。`competition_parallel_then_t2.yaml` 验证并行单目标及单条依赖，`competition_cooperative_first.yaml` 验证协作先于单目标。推理和核验见 [R1 说明](r1-task2b.md)。
 
-这个测试在 2A 结束后从当时的位置继续，复用最终地图和定位。未传计划文件时只运行原有任务。原始计划保存在会话目录的 `task2b-plan.yaml`，`mission-result.json` 的 `task2b_results` 记录各任务状态。
+这个测试在 2A 结束后从当时的位置继续，复用最终地图和定位。Windows 集成脚本未传计划文件时默认在 Task 2B 弹出指令窗口；每轮执行结束后可以继续输入，输入 `:quit` 结束 Task 2B。加 `-DisableTask2B` 只运行原有任务。交互计划和结果按轮次保存在 `task2b-round-N/`，固定计划仍保存在会话目录的 `task2b-plan.yaml`；`mission-result.json` 的 `task2b_results` 记录各任务状态。
 
 任务树负责救援判定，协调器负责调度和汇总。导航成功只表示到达导航要求，必须另行通过救援距离、有效数据、停车与连续停留检查。
+
+Task 2B 的失败目标在动作已安全收尾时可单独补试一次；优先执行尚未尝试且已就绪的任务。已成功的目标不会重派，仍失败的目标只阻塞依赖其成功的后继任务。
 
 S1/C1通过任务判定后，`rescue_success_log.py`读取当前会话的Gazebo真值历史，输出每台机器人的真值距离、朝向误差、距离/朝向估计误差和目标定位误差，并核验停留时段的采样距离、朝向与位姿差分速度。C1要求两车覆盖共同停留时段。终端和`events.log`用OK/ERROR/WARN分别显示真值核验通过、未通过、无法确认；结构化明细写入对应救援结果的`success_evidence.truth_verification`及`robots[].truth`。真值记录不再依赖导航TF成功，启动时保存`truth-targets.json`以保留目标真值。核验只用于仿真评估，不向导航提供真值，也不改变任务树的估计位姿判定。
 

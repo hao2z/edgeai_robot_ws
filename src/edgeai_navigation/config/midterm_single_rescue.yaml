@@ -11,7 +11,7 @@ alignment_max_actions: 20  # 旋转和前进合计上限。
 alignment_timeout_s: 60.0  # 共用任务总预算，修正阶段另限60仿真秒。
 search_suspects:
   enabled: true
-  max_positions: 6  # 所有疑似点合计最多6个观察位；表面法线优先，同一假设优先换相反侧。
+  max_positions_per_suspect: 6  # 每个疑似候选独立预算，双车共享；优先法线与相反侧。
   standoff_m: 0.80
   min_standoff_m: 0.55
   max_standoff_m: 1.40

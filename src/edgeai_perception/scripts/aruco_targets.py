@@ -9,6 +9,7 @@ import time
 
 import cv2
 import numpy as np
+import yaml
 import rclpy
 from rclpy.node import Node
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
@@ -447,6 +448,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--suspect-config', type=Path)
     parser.add_argument('--suspect-panel-size', type=float, default=.20)
+    parser.add_argument('--suspect-navigation-config', type=Path)
     options, ros_args = parser.parse_known_args()
     rclpy.init(args=[sys.argv[0], *ros_args])
     executor = SingleThreadedExecutor()
@@ -457,10 +459,19 @@ def main():
         if options.suspect_config:
             from suspect_targets import Suspects
 
+            geometry_args=[]
+            if options.suspect_navigation_config:
+                nav=yaml.safe_load(options.suspect_navigation_config.read_text())
+                grid=nav['global_costmap']['global_costmap']['ros__parameters']
+                xs,ys=zip(*json.loads(grid['footprint']))
+                geometry_args=['-p',f'peer_body_bounds:={[min(xs),max(xs),min(ys),max(ys)]}',
+                               '-p',f'peer_body_padding_m:={float(grid.get("footprint_padding",0.))}']
             for robot, source in targets.camera_inputs.items():
+                frames=[r+'/base_footprint' for r in targets.camera_inputs if r!=robot] or ['']
                 suspect_args = ['--ros-args', '--params-file', str(options.suspect_config),
                                 '-p', f'panel_size_m:={options.suspect_panel_size}',
-                                '-p', f'odom_frame:={robot}/odom', '-p', f'laser_topic:=/{robot}/scan']
+                                '-p', f'odom_frame:={robot}/odom', '-p', f'laser_topic:=/{robot}/scan',
+                                '-p',f'peer_base_frames:={json.dumps(frames)}',*geometry_args]
                 if targets.output is not None:
                     output = targets.output if robot == 'robot1' else targets.output / robot
                     suspect_args.extend(['-p', f'output_directory:={output}'])

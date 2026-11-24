@@ -48,6 +48,11 @@ import rclpy
 from std_srvs.srv import Trigger
 p=argparse.ArgumentParser();p.add_argument('--task');p.add_argument('--config');p.add_argument('--target-ids',type=int,nargs='+',default=[]);a=p.parse_args()
 c=json.loads(Path(a.config).read_text());d=Path(c['directory']);okay=False;first=True;counts={}
+attempt=0
+if c.get('scenario') in ('task2a_dwell_timeout','task2b_dwell_timeout') and a.task=='c1':
+ attempts=d/'c1-attempts'
+ attempt=int(attempts.read_text())+1 if attempts.exists() else 1
+ attempts.write_text(str(attempt))
 rclpy.init();node=rclpy.create_node(a.task+'_fake_units')
 signal.signal(signal.SIGTERM,lambda *_:(_ for _ in ()).throw(KeyboardInterrupt()))
 def handle(op,response):
@@ -92,6 +97,10 @@ def handle(op,response):
   if op=='yield_peer':
    success=scenario=='preplan_peer'
    if scenario=='preplan_peer_fatal':data['category']='fatal'
+ if a.task=='c1' and op=='check_rescue' and ((scenario=='task2a_dwell_timeout' and attempt==1) or
+                                          (scenario=='task2b_dwell_timeout' and 2<=attempt<=3)):
+  success=False
+  data.update(category='dwell_timeout',reason='robot2 outside rescue region')
  if op in ('record_success','record_search_result') and success:okay=True
  response.success=success
  if a.task==c.get('fail_step'):data['category']='fatal'
@@ -104,10 +113,11 @@ try:
  while rclpy.ok():rclpy.spin_once(node,timeout_sec=.02)
 except (KeyboardInterrupt,rclpy.executors.ExternalShutdownException):pass
 finally:
- result=dict(success=okay)
+ result=dict(success=okay,cleanup_ok=True)
  if a.task in ('s1','c1') and okay:
   result['completed_target_ids']=[] if a.task=='s1' and c.get('scenario')=='rescue_incomplete' else a.target_ids
-  if c.get('scenario')=='task2b_partial' and a.target_ids==[1,3]:result['completed_target_ids']=[1]
+  if c.get('scenario') in ('task2b_partial','task2b_recovers') and a.target_ids==[1,3]:result['completed_target_ids']=[1]
+  if c.get('scenario')=='task2b_partial' and a.target_ids==[3]:result['completed_target_ids']=[]
  if a.task=='find_targets' and okay:
   missing_type={'search_normal_only':'cooperative','search_single_robot_partial':'normal',
                 'search_cooperative_only':'normal'}.get(c.get('scenario'))
@@ -179,7 +189,7 @@ class MissionROS(unittest.TestCase):
                     omit_result=omit_result,false_zero_exit=false_zero_exit,owned_navigation=owned_navigation,scenario=scenario)
                 if scenario=='search_single_robot_partial':
                     c['required_targets'].append(dict(id=3,type='normal'))
-                if scenario in ('task2b_full','task2b_partial'):
+                if scenario in ('task2b_full','task2b_partial','task2b_recovers'):
                     c['wall_timeout_s']=45.
                     c['required_targets'] += [dict(id=i,type='normal') for i in (3,4)]
                     c['task2b_plan']=[dict(id=name,target_id=target,
@@ -190,6 +200,12 @@ class MissionROS(unittest.TestCase):
                     c['wall_timeout_s']=45.
                     c['required_targets']=COMPETITION_TARGETS
                     c['task2b_plan']=load_task2b_plan(task2b_plan,COMPETITION_TARGETS)
+                if scenario in ('task2b_interactive','task2b_dwell_timeout'):
+                    c.update(wall_timeout_s=45.,required_targets=COMPETITION_TARGETS,task2b_interactive=True)
+                    c['task_wall_timeout_s'].update(s1=15.,c1=15.)
+                if scenario in ('task2a_dwell_timeout','task2b_dwell_timeout'):
+                    c.update(continue_on_task_failure=True,task_retry_delay_s=.1,task_attempts=dict(c1=1))
+                    c['task_wall_timeout_s'].update(s1=30.,c1=30.)
                 if scenario=='missing_mapping_reference':c['initial_pose_seed']=False
                 config=d/'config.json';config.write_text(json.dumps(c))
                 if localization:
@@ -211,6 +227,21 @@ class MissionROS(unittest.TestCase):
                     pub1.publish(odom);pub2.publish(odom)
                     events=(d/'mission-events.jsonl').read_text() if (d/'mission-events.jsonl').exists() else ''
                     called=(d/'calls.jsonl').read_text() if (d/'calls.jsonl').exists() else ''
+                    if scenario in ('task2b_interactive','task2b_dwell_timeout'):
+                        first_target=10 if scenario=='task2b_dwell_timeout' else 2
+                        for round_number,target_id in ((1,first_target),(2,3)):
+                            round_dir=d/f'task2b-round-{round_number}'
+                            if round_dir.is_dir() and not (round_dir/'task2b-submitted.json').exists():
+                                if round_number==1:self.assertNotIn('"stage":"2B"',events)
+                                else:self.assertTrue((d/'task2b-round-1/result.json').is_file())
+                                pending=round_dir/'submit.tmp'
+                                pending.write_text(json.dumps([dict(id='rescue',target_id=target_id,
+                                    kind='cooperative' if target_id==10 else 'normal',requires_success=[])]))
+                                pending.replace(round_dir/'task2b-submitted.json')
+                        last=d/'task2b-round-3'
+                        if last.is_dir() and not (last/'finish').exists():
+                            self.assertTrue((d/'task2b-round-2/result.json').is_file())
+                            (last/'finish').touch()
                     if ready_delay and not (d/'ready').exists():
                         self.assertNotIn('explore',called,'Task dispatched before startup readiness')
                         if 'WAITING_MAPPING_READY' in events and time.monotonic()-began>=ready_delay:
@@ -288,16 +319,43 @@ class MissionROS(unittest.TestCase):
                          [(False,[]),(True,[2])])
 
     def test_task2b_batches_parallel_targets_and_respects_success_dependencies(self):
-        for scenario in ('task2b_full','task2b_partial'):
+        for scenario,expected in (
+            ('task2b_full',[[4],[1,3],[2]]),
+            ('task2b_partial',[[4],[1,3],[3]]),
+            ('task2b_recovers',[[4],[1,3],[3],[2]]),
+        ):
             with self.subTest(scenario=scenario):
                 result,_,events=self.exercise(cooperative=True,localization=True,scenario=scenario)
-                complete=scenario=='task2b_full'
+                complete=scenario!='task2b_partial'
                 self.assertEqual(result['success'],complete,result)
                 dispatched=[e['target_ids'] for e in events if e['phase']=='TASK_REQUESTED' and e.get('stage')=='2B']
-                self.assertEqual(dispatched,[[4],[1,3],[2]] if complete else [[4],[1,3]])
+                self.assertEqual(dispatched,expected)
                 states={r['id']:r['state'] for r in result['task2b_results']}
                 self.assertEqual(states['left'],'succeeded')
                 self.assertEqual(states['joint'],'succeeded' if complete else 'blocked')
+
+    def test_task2b_waits_for_interactive_submission(self):
+        result,_,events=self.exercise(cooperative=True,localization=True,scenario='task2b_interactive')
+        self.assertTrue(result['success'],result)
+        self.assertIn('TASK2B_WAITING_FOR_INSTRUCTION',{e['phase'] for e in events})
+        self.assertEqual([e['target_ids'] for e in events if e['phase']=='TASK_REQUESTED' and e.get('stage')=='2B'],[[2],[3]])
+        self.assertEqual([r['round'] for r in result['task2b_results']],[1,2])
+
+    def test_task2a_dwell_timeout_retries_only_cooperative_stage(self):
+        result,calls,events=self.exercise(cooperative=True,localization=True,scenario='task2a_dwell_timeout')
+        self.assertTrue(result['success'],result['reason'])
+        self.assertEqual(calls,['explore','quiesce','find_targets','save_map','localization','s1','c1','c1'])
+        self.assertEqual([e['step'] for e in events if e['phase']=='STAGE_RETRY'],['c1'])
+
+    def test_c1_dwell_timeout_retries_then_accepts_another_instruction(self):
+        result,_,events=self.exercise(cooperative=True,localization=True,scenario='task2b_dwell_timeout')
+        self.assertFalse(result['success'])  # The failed round remains in the record.
+        dispatched=[e['target_ids'] for e in events if e['phase']=='TASK_REQUESTED' and e.get('stage')=='2B']
+        self.assertEqual(dispatched,[[10],[10],[3]],
+                         [{k:e[k] for k in ('task','success','reason')}
+                          for e in events if e['phase']=='TASK_FINISHED' and e.get('stage')=='2B'])
+        self.assertEqual([e['success'] for e in events if e['phase']=='TASK2B_ROUND_FINISHED'],[False,True])
+        self.assertNotIn('MISSION_PAUSED',{e['phase'] for e in events})
 
     def test_task2b_competition_plans(self):
         plans=Path(os.environ.get('EDGEAI_TASK2B_TEST_PLANS',

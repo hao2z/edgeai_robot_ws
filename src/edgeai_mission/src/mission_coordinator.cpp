@@ -50,6 +50,13 @@ public:
   int available_frontiers = -1;
   Clock::time_point frontier_received{};
   std::string reason, phase = "STARTING";
+  bool task_retry_blocked = false;
+
+  bool persistent() const {return c.value("continue_on_task_failure",false);}
+  auto retryDelay() const {
+    return std::chrono::duration_cast<Clock::duration>(
+      std::chrono::duration<double>(c.value("task_retry_delay_s",5.)));
+  }
   std::optional<Json> missing_targets;
   Json rescue_results=Json::array();
   Json task2b_results=Json::array();
@@ -150,6 +157,23 @@ public:
     t.header.stamp = now(); t.transform.translation.x = p[0]; t.transform.translation.y = p[1];
     t.transform.rotation.z = std::sin(p[2]/2); t.transform.rotation.w = std::cos(p[2]/2);
     broadcaster->sendTransform(t);
+  }
+  void stopNavigation()
+  {
+    for (const std::string ns : {"robot1/", "robot2/"}) {
+      if (ns == "robot2/" && !c.at("cooperative").get<bool>() && !c.value("joint_mapping",false)) {continue;}
+      auto client = create_client<std_srvs::srv::Trigger>("/"+ns+"navigation_authority/stop");
+      auto until = Clock::now()+std::chrono::seconds(2);
+      while (rclcpp::ok() && !client->service_is_ready() && Clock::now() < until) {
+        rclcpp::spin_some(shared_from_this()); std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      if (client->service_is_ready()) {
+        auto future = client->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+        while (rclcpp::ok() && future.wait_for(std::chrono::seconds(0)) != std::future_status::ready && Clock::now() < until) {
+          rclcpp::spin_some(shared_from_this()); std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+      }
+    }
   }
   bool healthy()
   {
@@ -369,6 +393,7 @@ public:
   static BT::PortsList providedPorts() {
     return {BT::InputPort<std::string>("task"),BT::InputPort<std::vector<int32_t>>("target_ids"),
       BT::InputPort<std::string>("stage", "2A", "Rescue stage"), BT::InputPort<std::string>("request_id"),
+      BT::InputPort<bool>("allow_partial",false,"Proceed after a clean partial rescue"),
       BT::OutputPort<Json>("outcome")};
   }
   BT::NodeStatus onStart() override
@@ -379,7 +404,19 @@ public:
     request_id=request?request.value():"";
     if(task!="explore" && task!="find_targets" && task!="s1" && task!="c1") {throw std::runtime_error("Unregistered task");}
     target_ids.clear();
-    if(task=="s1" || task=="c1") {target_ids=getInput<std::vector<int32_t>>("target_ids").value();}
+    if(task=="s1" || task=="c1") {
+      target_ids=getInput<std::vector<int32_t>>("target_ids").value();
+      if(n.persistent() && stage=="2A") {
+        for (const auto & attempt:n.rescue_results) {
+          if(attempt.at("task")==task && attempt.at("stage")=="2A") {
+            for(const auto & id:attempt.at("completed_target_ids")) {
+              target_ids.erase(std::remove(target_ids.begin(),target_ids.end(),id.get<int32_t>()),target_ids.end());
+            }
+          }
+        }
+        if(target_ids.empty()) {return BT::NodeStatus::SUCCESS;}
+      }
+    }
     if(task=="explore") {
       n.exploration_done=false;
       if(!n.exploration_started) {n.exploration_started=started;}
@@ -416,21 +453,27 @@ public:
     if(result.wait_for(std::chrono::seconds(0))!=std::future_status::ready) {return BT::NodeStatus::RUNNING;}
     const auto terminal=result.get();bool okay=terminal.code==rclcpp_action::ResultCode::SUCCEEDED && terminal.result->success;
     Json details{{"task",task},{"success",okay},{"reason",terminal.result->reason}};
+    const auto data=terminal.result->result_json.empty()?Json::object():Json::parse(terminal.result->result_json);
+    const bool clean_failure=terminal.code==rclcpp_action::ResultCode::ABORTED &&
+      data.value("safe_to_continue",false);
+    if(n.persistent() && !okay && !clean_failure) {n.task_retry_blocked=true;}
     if(!target_ids.empty()) {
-      const auto data=terminal.result->result_json.empty()?Json::object():Json::parse(terminal.result->result_json);
       details["task_id"]=terminal.result->task_id;
       details["stage"]=stage;
       details["target_ids"]=target_ids;
       details["completed_target_ids"]=terminal.result->completed_target_ids;
       details["status"]=static_cast<int>(terminal.code);
       details["stage_completed"]=data.value("stage_completed",false);
+      details["safe_to_continue"]=terminal.code==rclcpp_action::ResultCode::ABORTED &&
+        (clean_failure || (!n.persistent() && details.at("stage_completed").get<bool>()));
       n.rescue_results.push_back(details);
       if(data.contains("task_result")) {n.rescue_results.back()["task_result"]=data.at("task_result");}
       if(stage=="2B") {setOutput("outcome",details);}
       // Task 2A may proceed to cooperative rescue after a clean partial
       // single-robot stage. The Action and mission report retain the failure.
-      if(!okay && stage=="2A" && task=="s1" && terminal.code==rclcpp_action::ResultCode::ABORTED &&
-         n.c.value("post_mapping_localization",false) && n.c.value("cooperative",false)) {
+      if(!okay && getInput<bool>("allow_partial").value() && terminal.code==rclcpp_action::ResultCode::ABORTED &&
+         (!n.persistent() || clean_failure) && n.c.value("post_mapping_localization",false) &&
+         n.c.value("cooperative",false)) {
         okay=data.value("stage_completed",false);
       }
     }
@@ -460,17 +503,57 @@ public:
   }
 };
 
+class RetryMissionStage : public BT::DecoratorNode
+{
+  Coordinator & n;
+  Clock::time_point retry_at{};
+public:
+  RetryMissionStage(const std::string & name,const BT::NodeConfig & config,Coordinator & node)
+  : DecoratorNode(name,config),n(node) {}
+  static BT::PortsList providedPorts() {return {BT::InputPort<std::string>("stage")};}
+
+  BT::NodeStatus tick() override
+  {
+    if(Clock::now()<retry_at) {return BT::NodeStatus::RUNNING;}
+    setStatus(BT::NodeStatus::RUNNING);
+    const auto status=child_node_->executeTick();
+    if(status!=BT::NodeStatus::FAILURE || !n.persistent() || n.task_retry_blocked) {return status;}
+    resetChild();
+    const auto stage=getInput<std::string>("stage").value();
+    if(stage=="mapping") {n.mapping_supplements=0;}
+    retry_at=Clock::now()+n.retryDelay();
+    n.event("STAGE_RETRY",{{"step",stage},{"reason",n.reason},
+      {"delay_s",std::chrono::duration<double>(n.retryDelay()).count()}});
+    return BT::NodeStatus::RUNNING;
+  }
+
+  void halt() override {retry_at={};DecoratorNode::halt();}
+};
+
 class Task2BPlan : public BT::DecoratorNode
 {
   Coordinator & n;
   std::map<std::string, std::string> states;
+  std::map<std::string, Clock::time_point> retries;
   std::vector<const Json *> batch;
   unsigned sequence=0;
+  unsigned round=0;
+  Clock::time_point input_deadline{};
+  std::filesystem::path round_directory;
 
+  void reportRound(bool complete, bool paused=false)
+  {
+    Json result{{"round",round},{"success",complete},{"states",states}};
+    if(paused) {result["paused"]=true;result["reason"]=n.reason;}
+    std::ofstream(round_directory/"result.tmp") << result.dump() << '\n';
+    std::filesystem::rename(round_directory/"result.tmp",round_directory/"result.json");
+    n.event("TASK2B_ROUND_FINISHED",result);
+  }
   void record(const Json & task, const std::string & state, const std::string & reason)
   {
     states[task.at("id").get<std::string>()]=state;
     Json details{{"id",task.at("id")},{"target_id",task.at("target_id")},{"state",state},{"reason",reason}};
+    if(round) {details["round"]=round;}
     if(state!="running") {n.task2b_results.push_back(details);}
     n.event("TASK2B_TASK",details);
   }
@@ -481,6 +564,32 @@ public:
 
   BT::NodeStatus tick() override
   {
+    if (!n.c.contains("task2b_plan") && n.c.value("task2b_interactive",false)) {
+      if (input_deadline == Clock::time_point{}) {
+        input_deadline = Clock::now() + std::chrono::seconds(900);
+        round_directory=n.directory/("task2b-round-"+std::to_string(++round));
+        std::filesystem::create_directory(round_directory);
+        std::ofstream(n.directory/"task2b-ready").close();
+        n.event("TASK2B_WAITING_FOR_INSTRUCTION",{{"timeout_s",n.persistent()?0:900},{"round",round}});
+      }
+      if (std::filesystem::exists(round_directory/"finish")) {return BT::NodeStatus::SUCCESS;}
+      if (!n.persistent() && Clock::now() >= input_deadline) {
+        if(round>1) {return BT::NodeStatus::SUCCESS;}
+        n.reason="Task 2B instruction timed out";
+        return BT::NodeStatus::FAILURE;
+      }
+      std::ifstream input(round_directory/"task2b-submitted.json");
+      if (!input) {
+        return BT::NodeStatus::RUNNING;
+      }
+      n.c["task2b_plan"]=Json::parse(input);
+      // Each submitted command has its own action budget and another idle window.
+      double extra=900.;
+      for(const auto & task:n.c.at("task2b_plan")) {
+        extra+=2*n.c.at("task_wall_timeout_s").at(task.at("kind")=="normal"?"s1":"c1").get<double>();
+      }
+      n.c["wall_timeout_s"]=n.c.at("wall_timeout_s").get<double>()+extra;
+    }
     const auto & plan=n.c.at("task2b_plan");
     const auto & bb=config().blackboard;
     if(states.empty()) {
@@ -504,8 +613,12 @@ public:
 
       std::vector<int32_t> ids;
       std::string kind;
+      // Give other ready work a chance to change the scene before a retry.
+      for(bool retry_pass:{false,true}) {
       for(const auto & task:plan) {
-        if(states.at(task.at("id").get<std::string>())!="pending") {continue;}
+        const auto name=task.at("id").get<std::string>();
+        if(states.at(name)!="pending" || (retries.count(name)!=0)!=retry_pass) {continue;}
+        if(retry_pass && Clock::now()<retries.at(name)) {continue;}
         const auto & deps=task.at("requires_success");
         if(!std::all_of(deps.begin(),deps.end(),[&](const Json & dep) {
           return states.at(dep.get<std::string>())=="succeeded";
@@ -516,8 +629,21 @@ public:
         ids.push_back(id);batch.push_back(&task);
         if(kind=="cooperative") {break;}
       }
+      if(!batch.empty()) {break;}
+      }
       if(batch.empty()) {
+        if(std::any_of(retries.begin(),retries.end(),[&](const auto & retry) {
+          return states.at(retry.first)=="pending" && Clock::now()<retry.second;
+        })) {return BT::NodeStatus::RUNNING;}
         const bool complete=std::all_of(states.begin(),states.end(),[](const auto & item) {return item.second=="succeeded";});
+        if(round) {
+          reportRound(complete);
+          states.clear();
+          retries.clear();
+          n.c.erase("task2b_plan");
+          input_deadline={};
+          return BT::NodeStatus::RUNNING;
+        }
         if(!complete) {n.reason="Task 2B has failed or blocked tasks";}
         return complete?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
       }
@@ -533,16 +659,25 @@ public:
     if(status==BT::NodeStatus::RUNNING) {return status;}
     const auto outcome=bb->get<Json>("b_outcome");
     const auto completed=outcome.value("completed_target_ids",std::vector<int32_t>{});
+    const bool safe=outcome.value("safe_to_continue",false);
     for(const auto * task:batch) {
       const auto id=task->at("target_id").get<int32_t>();
       const bool done=std::find(completed.begin(),completed.end(),id)!=completed.end();
+      const auto name=task->at("id").get<std::string>();
+      if(!done && safe && (!retries.count(name) || (n.persistent() && round==0))) {
+        retries[name]=Clock::now()+(n.persistent()?n.retryDelay():Clock::duration::zero());
+        states[name]="pending";
+        n.event("TASK2B_RETRY",{{"round",round},{"id",name},{"target_id",id},{"reason",outcome.value("reason",n.reason)}});
+        continue;
+      }
       record(*task,done?"succeeded":"failed",done?"":outcome.value("reason",n.reason));
     }
     batch.clear();resetChild();
-    if(!outcome.value("stage_completed",false) && status!=BT::NodeStatus::SUCCESS) {
+    if(!safe && status!=BT::NodeStatus::SUCCESS) {
       for(const auto & task:plan) {
         if(states.at(task.at("id").get<std::string>())=="pending") {record(task,"blocked","Prior action did not finish cleanly");}
       }
+      if(round && n.persistent()) {reportRound(false,true);}
       return BT::NodeStatus::FAILURE;
     }
     return BT::NodeStatus::RUNNING;
@@ -588,9 +723,15 @@ int main(int argc, char ** argv)
     f.registerBuilder<EnableLocalization>("EnableLocalization", [&n](auto & name, auto & config) {return std::make_unique<EnableLocalization>(name, config, *n);});
     f.registerBuilder<AwaitFrontier>("AwaitFrontier", [&n](auto & name, auto & config) {return std::make_unique<AwaitFrontier>(name, config, *n);});
     f.registerBuilder<ExecuteTask>("ExecuteTask",[&n](const auto & name,const auto & config){return std::make_unique<ExecuteTask>(name,config,*n);});
+    f.registerBuilder<RetryMissionStage>("RetryMissionStage",[&n](const auto & name,const auto & config) {
+      return std::make_unique<RetryMissionStage>(name,config,*n);
+    });
     f.registerBuilder<Task2BPlan>("Task2BPlan",[&n](const auto & name,const auto & config){return std::make_unique<Task2BPlan>(name,config,*n);});
+    f.registerSimpleCondition("PersistentMission",[&n](BT::TreeNode &) {
+      return n->persistent()?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
+    });
     f.registerSimpleCondition("Task2BEnabled",[&n](BT::TreeNode &) {
-      return n->c.contains("task2b_plan")?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
+      return (n->c.contains("task2b_plan") || n->c.value("task2b_interactive",false))?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
     });
     f.registerSimpleCondition("RescueEnabled", [&n](BT::TreeNode &) {return n->c.at("rescue_enabled").get<bool>() ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;});
     f.registerSimpleCondition("JointMappingEnabled", [&n](BT::TreeNode &) {return n->c.value("joint_mapping",false) ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;});
@@ -635,16 +776,25 @@ int main(int argc, char ** argv)
     blackboard->set("localization_attempts", n->c.value("localization",Json::object()).value("startup_attempts",2));
     tree.emplace(f.createTreeFromFile(n->c.at("tree").get<std::string>(), blackboard));
     auto begin = Clock::now();
+    bool waiting_for_operator=false;
     while (rclcpp::ok()) {
       rclcpp::spin_some(n);
       if (interrupted || n->cancel) {n->reason = "Mission canceled"; break;}
       if (!n->healthy()) {break;}
-      if (std::chrono::duration<double>(Clock::now()-begin).count() > n->c.at("wall_timeout_s").get<double>()) {
+      if (!n->persistent() && std::chrono::duration<double>(Clock::now()-begin).count() > n->c.at("wall_timeout_s").get<double>()) {
         n->reason = "Mission wall budget exhausted"; break;
       }
-      auto status = tree->tickExactlyOnce();
-      if (status == BT::NodeStatus::SUCCESS) {success = true; break;}
-      if (status == BT::NodeStatus::FAILURE) {break;}
+      if (!waiting_for_operator) {
+        const auto status=tree->tickExactlyOnce();
+        if (status==BT::NodeStatus::SUCCESS) {success=true;break;}
+        if (status==BT::NodeStatus::FAILURE) {
+          if(!n->persistent()) {break;}
+          tree->haltTree();
+          waiting_for_operator=true;
+          n->event("MISSION_PAUSED",{{"reason",n->reason}});
+          if(n->task_retry_blocked) {n->stopNavigation();}
+        }
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
   } catch (const std::exception & error) {
@@ -657,26 +807,23 @@ int main(int argc, char ** argv)
     n->localization.stop();
     for(const std::string task:{"explore","find_targets","s1","c1"}) {n->stopOwnedProcess(n->directory/("task-"+task+"-worker-process.json"),"CLEANUP_ORPHAN_TASK_BACKEND");}
     n->stopOwnedProcess(n->directory/"mission-owned-navigation.json","CLEANUP_OWNED_NAVIGATION");
-    // Cancellation of the mission stops each robot through its navigation authority.
-    for (const std::string ns : {"robot1/", "robot2/"}) {
-      if (ns == "robot2/" && !n->c.at("cooperative").get<bool>() && !n->c.value("joint_mapping",false)) {continue;}
-      auto client = n->create_client<std_srvs::srv::Trigger>("/"+ns+"navigation_authority/stop");
-      auto until = Clock::now()+std::chrono::seconds(2);
-      while (rclcpp::ok() && !client->service_is_ready() && Clock::now() < until) {
-        rclcpp::spin_some(n); std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    n->stopNavigation();
+    if(success && (std::any_of(n->rescue_results.begin(),n->rescue_results.end(),[&](const Json & outcome) {
+      if(outcome.at("stage")=="2B" || outcome.at("success")==true) {return false;}
+      if(!n->persistent()) {return true;}
+      for(const auto & id:outcome.at("target_ids")) {
+        if(std::none_of(n->rescue_results.begin(),n->rescue_results.end(),[&](const Json & later) {
+          const auto & ids=later.at("completed_target_ids");
+          return later.at("stage")==outcome.at("stage") && later.at("task")==outcome.at("task") &&
+            std::find(ids.begin(),ids.end(),id)!=ids.end();
+        })) {return true;}
       }
-      if (client->service_is_ready()) {
-        auto future = client->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
-        while (rclcpp::ok() && future.wait_for(std::chrono::seconds(0)) != std::future_status::ready && Clock::now() < until) {
-          rclcpp::spin_some(n); std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-      }
-    }
-    if(success && std::any_of(n->rescue_results.begin(),n->rescue_results.end(),[](const Json & outcome) {
-      return !outcome.at("success").get<bool>();
-    })) {success=false;n->reason="One or more requested rescue targets were not completed";}
+      return false;
+    }) || std::any_of(n->task2b_results.begin(),n->task2b_results.end(),[](const Json & outcome) {
+      return outcome.at("state")!="succeeded";
+    }))) {success=false;n->reason="One or more requested rescue targets were not completed";}
     Json result{{"success", success}, {"reason", success ? "Completed" : n->reason}, {"scheduler", "fixed_rules"}, {"sim_time", n->now().seconds()}, {"rescue_results",n->rescue_results}};
-    if(n->c.contains("task2b_plan")) {result["task2b_results"]=n->task2b_results;}
+    if(n->c.contains("task2b_plan") || n->c.value("task2b_interactive",false)) {result["task2b_results"]=n->task2b_results;}
     if(n->missing_targets) {
       result["missing_targets"]=*n->missing_targets;
       if(success && !n->missing_targets->empty()) {result["reason"]="Completed with unlocalized targets";}

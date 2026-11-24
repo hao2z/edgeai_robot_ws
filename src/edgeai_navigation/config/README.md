@@ -14,6 +14,7 @@
 | 联合建图初值、激光配准、公共图更新 | `edgeai_mapping/config/joint_mapping.yaml`（`-JointMapping` / `--joint-mapping`） |
 | 多机器人前沿分配、超时、重试与让路 | `edgeai_mission/config/exploration.yaml` |
 | 建图时过滤停放的第二台机器人回波 | `fleet_scan_filter.yaml` |
+| 静态地图定位的 AMCL 异常修正过滤 | `amcl_correction_guard.yaml` |
 | 历史baseline/safe配置与MPPI圆形对照差异 | `navigation_profiles.yaml` |
 
 加载顺序：公共配置 → 场景差异 → 独立控制器 → 全局规划器 → 普通/朝向/救援到点策略。

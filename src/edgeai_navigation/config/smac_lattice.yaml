@@ -5,7 +5,7 @@ GridBased:
 
   # ── 优先调整：墙边净空、转向和倒车偏好 ──
   # ① 增大更避开高代价区域；也要配合全局inflation_layer，不改变车身硬碰撞边界。
-  cost_penalty: 2.0
+  cost_penalty: 1.6
   # ② 原地旋转惩罚：减小更愿意原地转，过小可能频繁停转。
   rotation_penalty: 3.5
   # ③ 普通点倒车搜索；控制器必须支持。false可恢复仅前进对照。

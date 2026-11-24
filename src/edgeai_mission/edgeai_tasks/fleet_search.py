@@ -19,7 +19,7 @@ from edgeai_tasks.search_candidates import make_candidates
 def clone_candidates(planner):
     """Copy selection state, sharing immutable grids and expensive view features."""
     result = copy.copy(planner)
-    for name in ('attempted', 'covered', 'used', 'used_positions'):
+    for name in ('attempted', 'covered', 'used', 'used_positions', 'visits_by_suspect'):
         if hasattr(planner, name):setattr(result, name, copy.copy(getattr(planner, name)))
     if hasattr(planner, 'baseline'):result.baseline = clone_candidates(planner.baseline)
     return result
@@ -33,6 +33,10 @@ def commit_candidate(base, before, after):
         result.used.extend(v for v in after.used if v not in before.used)
         result.used_positions.extend(v for v in after.used_positions if v not in before.used_positions)
         result.visits+=after.visits-before.visits
+        if hasattr(after,'visits_by_suspect'):
+            for sid,count in after.visits_by_suspect.items():
+                delta=count-before.visits_by_suspect.get(sid,0)
+                if delta:result.visits_by_suspect[sid]=result.visits_by_suspect.get(sid,0)+delta
         result.active_id=after.active_id
     elif hasattr(after,'attempted'):
         result.attempted.update(after.attempted-before.attempted)
@@ -71,6 +75,7 @@ class FleetSearchUnits(ExplorationUnits):
         self.waiting_sweeps, self.sweep_attempts = {}, []
         self.visited = []
         self.visits = {r: 0 for r in self.robots}
+        self.suspect_visits = {}
         self.retry_goals = {r: [] for r in self.robots}
         self.started_ns = None
         self.search_limit_reason = None
@@ -197,6 +202,7 @@ class FleetSearchUnits(ExplorationUnits):
         self.check_owner()
         if self.condition_complete:return {}
         if self.map is None:return {}
+        if not hasattr(self,'suspect_visits'):self.suspect_visits={}
         q = self.map.info.origin.orientation
         if self.map.header.frame_id != 'map' or abs(q.x)+abs(q.y)+abs(q.z)>1e-6:
             self.fail('Fleet target search requires an axis-aligned map')
@@ -219,6 +225,8 @@ class FleetSearchUnits(ExplorationUnits):
                     from edgeai_search.suspect_search import ParallelCandidates
                     self.planners[robot] = ParallelCandidates(self.planners[robot], adapter)
             planner = clone_candidates(self.planners[robot])
+            if hasattr(planner,'visits_by_suspect'):
+                planner.visits_by_suspect=dict(self.suspect_visits)
             if hasattr(planner,'node'):planner.node = adapter
             offers = []
             for _ in range(self.search.get('search_frustum',{}).get('candidate_pool_size',24)+8):
@@ -231,6 +239,8 @@ class FleetSearchUnits(ExplorationUnits):
                     # or observation spacing. Only dispatch commits those changes.
                     planner.visits = before.visits
                     planner.used_positions = list(before.used_positions)
+                    if hasattr(planner,'visits_by_suspect'):
+                        planner.visits_by_suspect=dict(before.visits_by_suspect)
                 if blocked(goal):continue
                 if self.policy.eligibility(robot,goal,time.monotonic())!='eligible':continue
                 offers.append(goal)
@@ -249,6 +259,10 @@ class FleetSearchUnits(ExplorationUnits):
         reserved = {r:p['goal'] for r,p in self.pending.items()}
         for robot, goal in self.policy.allocate(candidates,poses,reserved,time.monotonic()).items():
             if not self.navigation_client(robot,goal).server_is_ready():continue
+            sid=goal.get('suspect_id')
+            fresh=goal not in self.retry_goals[robot]
+            limit=self.search.get('search_suspects',{}).get('max_positions_per_suspect',4)
+            if sid is not None and fresh and self.suspect_visits.get(sid,0)>=limit:continue
             # Commit only the selected proposal. Examining alternatives never consumes real state.
             if goal in self.retry_goals[robot]:self.retry_goals[robot].remove(goal)
             else:
@@ -264,6 +278,9 @@ class FleetSearchUnits(ExplorationUnits):
                     new_base.attempted.update(old_base.attempted)
                 self.planners[robot] = selected
                 self.visits[robot] += 1
+                if sid is not None:
+                    self.suspect_visits[sid]=self.suspect_visits.get(sid,0)+1
+                    goal.update(suspect_visit_index=self.suspect_visits[sid],suspect_visit_limit=limit)
             self._send(robot,goal,poses[robot],'search')
         if (not self.pending and not self.waiting_sweeps and
             all(self.visits[r]>=self.search.get('search_max_positions',6) for r in self.robots)
@@ -295,5 +312,6 @@ class FleetSearchUnits(ExplorationUnits):
         missing = self.missing() if self.search_missing is None else self.search_missing
         data.update(required_targets=self.c['required_targets'], missing=missing,
                     all_targets_localized=not missing, search_limit_reason=self.search_limit_reason,
-                    search_attempts=self.assignments, sweeps=self.sweep_attempts, visits=self.visits)
+                    search_attempts=self.assignments, sweeps=self.sweep_attempts, visits=self.visits,
+                    suspect_visits=self.suspect_visits)
         tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(data,indent=2));tmp.replace(path)

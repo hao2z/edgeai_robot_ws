@@ -4,18 +4,18 @@ marker_size_m: 0.2
 panel_size_m: 0.24
 rescue_rules:
   normal:
-    normal_offset_m: 0.70
+    normal_offset_m: 0.4
     position_tolerance_m: 0.10  # 导航停车点容差
-    target_radius_m: 0.80  # 仿真测试规则，验收按标记中心的救援区域
+    target_radius_m: 0.50  # 仿真测试规则，验收按标记中心的救援区域
     dwell_s: 3.0
     alignment_enabled: true
-    yaw_tolerance_rad: 0.25
+    yaw_tolerance_rad: 0.20
   cooperative:
-    radius_m: 0.70  # 两台机器人各自到标记中心的距离
-    dwell_s: 10.0
-    yaw_tolerance_rad: 0.25
-    parking_radii_m: [0.50, 0.55, 0.60]
-    position_margin_m: 0.15
+    radius_m: 0.60  # 两台机器人各自到标记中心的距离
+    dwell_s: 5.0
+    yaw_tolerance_rad: 0.20
+    parking_radii_m: [0.40, 0.45, 0.50]
+    position_margin_m: 0.10
 targets:
 - id: 1
   name: T1

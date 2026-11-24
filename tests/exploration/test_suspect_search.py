@@ -86,7 +86,7 @@ class SearchHints(unittest.TestCase):
             def record_sweep(self,actual):pass
         grid=NS(data=[0]*1600,info=NS(width=40,height=40,resolution=.1,origin=NS(position=NS(x=0.,y=0.))))
         now=10.
-        node=NS(c={'search_suspects':{'max_positions':2}},search_map=grid,
+        node=NS(c={'search_suspects':{'max_positions_per_suspect':2}},search_map=grid,
             read_target_registry=lambda **kwargs:{},
             search_suspects=dict(frame_id='map',stamp=10.,candidates=[dict(id=1,position=[2.,2.,.25],
                 normal=[1.,0.],confidence=.8,last_seen=10.)]),
@@ -95,6 +95,13 @@ class SearchHints(unittest.TestCase):
         self.assertEqual(policy.next_view((1.,1.,0.))['strategy'],'suspected_panel')
         self.assertEqual(policy.next_view((1.,1.,0.))['strategy'],'suspected_panel')
         self.assertEqual(policy.next_view((1.,1.,0.))['strategy'],'frustum')
+        # Exhausting one hint must not suppress a newly discovered panel.
+        now=10.
+        node.search_suspects['candidates'].append(dict(id=2,position=[2.8,2.8,.25],
+            normal=[1.,0.],confidence=.8,last_seen=10.))
+        self.assertEqual(policy.next_view((1.,1.,0.))['suspect_id'],2)
+        self.assertEqual(policy.visits_by_suspect,{1:2,2:1})
+        node.search_suspects['candidates'].pop()
         now=20.
         policy=ParallelCandidates(Baseline(),node,lambda:CAMERA)
         self.assertEqual(policy.next_view((1.,1.,0.))['strategy'],'frustum')

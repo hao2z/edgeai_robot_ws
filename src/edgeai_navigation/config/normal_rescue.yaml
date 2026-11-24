@@ -4,23 +4,27 @@ require_confirmation: false  # 一次有效定位即可救援；多帧确认仅�
 goal_source: detected_target  # detected_target 或 map_pose
 search_enabled: true
 search_suspects:
-  enabled: false  # 中期场景默认启用；其他目标尺寸需配置检测节点。
-search_timeout_s: 120.0  # 搜寻仿真时间上限；到时交接已定位的目标。
-search_max_positions: 6
+  enabled: true  # 中期场景默认启用；其他目标尺寸需配置检测节点。
+  max_positions_per_suspect: 12  # 每个疑似候选独立预算，双车共享；新候选不消耗其他候选的额度。
+search_timeout_s: 480.0  # 搜寻仿真时间上限；到时交接已定位的目标。
+search_max_positions: 24
 search_spacing_m: 1.0
 search_clearance_m: 0.40
-search_navigation_timeout_s: 20.0
+search_navigation_timeout_s: 30.0
 search_spin_timeout_s: 30.0  # 每个位置连续转2π；发现目标立即取消旋转并转入救援。
 search_frustum:
-  enabled: false  # 中期场景默认启用；其他场景可单独选择。
-# map_pose 模式显式指定地图坐标 [x, y, yaw]，单位米、弧度。
-map_pose: [0.0, 0.0, 0.0]
-normal_offset_m: 0.70  # 沿标记朝外法线偏移，机器人最终面向标记。
+  enabled: true  # 中期场景默认启用；其他场景可单独选择。
+approach_selection:
+  enabled: true
+  angles_deg: [0, 30, -30, 60, -60]
+  max_candidates: 5
+  planning_timeout_s: 5.0
+update_target_during_rescue: false  # 救援期间沿用交接时的地图目标坐标。
 target_update_distance_m: 0.10
-target_update_yaw_rad: 0.25
+target_update_yaw_rad: 0.20
 target_update_interval_s: 1.0
 position_tolerance_m: 0.10
-yaw_tolerance_rad: 0.25
+yaw_tolerance_rad: 0.20
 dwell_s: 3.0  # 连续满足位姿及停车条件，使用仿真时间。
 stopped_linear_mps: 0.02
 stopped_angular_rps: 0.05
@@ -31,4 +35,4 @@ rescue_max_retries: 2  # 任务级失败后重检，并有界重试；总时间�
 navigation_retry_delay_s: 1.0  # 墙钟秒。
 navigation_retry_wait_s: 5.0  # 等待空闲控制槽及新鲜TF的墙钟上限。
 retry_tf_max_age_s: 0.15  # 配对位姿的最大仿真时间年龄。
-wall_timeout_s: 600.0  # 暂停/失联兜底，独立于建图 Duration。
+wall_timeout_s: 6000.0  # 暂停/失联兜底，独立于建图 Duration。

@@ -42,6 +42,8 @@ rescue_repair_rounds: 3  # 导航成功但救援距离或朝向不达标：重�
 radius_m: 0.70
 dwell_s: 10.0  # 两机同时满足距离、朝向和停车条件的连续仿真时间
 dwell_data_grace_s: 2.0  # 短暂数据中断保留停留计时；新鲜样本通过后才确认成功
+dwell_check_timeout_s: 30.0  # 到位后停留检查的墙钟预算；单次修正另有动作超时。
+update_target_during_rescue: false  # 保留建图交接时的目标坐标。
 settle_margin_s: 1.0  # 额外连续停车时间，避开真值离散采样覆盖到停稳前的窗口。
 yaw_tolerance_rad: 0.25  # 按机器人到目标坐标的连线检查朝向；无需再次视觉发现。
 alignment_enabled: true
@@ -51,7 +53,7 @@ alignment_timeout_s: 60.0
 alignment_max_actions: 40  # 两机合计；耗尽交回任务树重选停车点。
 parking_radii_m: [0.50, 0.55, 0.60]  # 两停车点距目标的候选距离；仍受radius_m-position_margin_m约束
 position_margin_m: 0.15  # 停车点距圆边界的余量；覆盖0.10m导航容差并保留净余量
-min_separation_m: 0.4  # 两停车点间的最小距离；还需通过完整车身分离检查
+min_separation_m: 0.20  # 两停车点间的最小距离；还需通过完整车身分离检查
 parked_peer_clearance_m: 0.02  # 进场路径上的车身与对方停车车身之间的净空
 peer_costmap:
   enabled: true  # C1定位就绪后，在双方全局和局部代价地图标记对方车身

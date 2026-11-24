@@ -49,6 +49,11 @@ def _mission_description(data):
         return f'{task} · {unit}'
     if phase == 'TASK_STOP_UNCONFIRMED':
         return f'{task} · 未确认任务已停止'
+    if phase == 'STAGE_RETRY':
+        subject = TASKS.get(data.get('step'), unit)
+        return f'{subject} · {data["delay_s"]:g} 秒后重试：{reason}'
+    if phase == 'MISSION_PAUSED':
+        return f'任务暂停，等待人工处理：{reason}'
     if phase == 'STAGE_STARTED':
         return f'开始阶段：{unit}'
     if phase in ('TASK_FINISHED', 'STAGE_FINISHED', 'RESULT'):

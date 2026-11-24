@@ -42,18 +42,17 @@ def load_task2b_plan(path, required_targets):
     manifest = {row['id']: row['type'] for row in required_targets}
     tasks = {}
     for row in plan['tasks']:
-        if not isinstance(row, dict) or set(row) - {'id', 'target_id', 'requires_success'}:
+        if not isinstance(row, dict) or set(row) != {'target_id', 'requires_success'}:
             raise ValueError(f'Invalid Task 2B task: {row!r}')
-        name, target = row.get('id'), row.get('target_id')
-        deps = row.get('requires_success', [])
-        if not isinstance(name, str) or not name.strip() or name in tasks:
-            raise ValueError(f'Invalid or duplicate Task 2B task ID: {name!r}')
+        target, deps = row['target_id'], row['requires_success']
         if type(target) is not int or target not in manifest:
-            raise ValueError(f'Task 2B task {name}: target {target!r} not in selected arena targets')
-        if not isinstance(deps, list) or any(not isinstance(dep, str) for dep in deps) or len(set(deps)) != len(deps):
-            raise ValueError(f'Task 2B task {name}: invalid requires_success list')
-        tasks[name] = dict(id=name, target_id=target, kind=manifest[target], requires_success=deps)
-    pending = {name: set(row['requires_success']) for name, row in tasks.items()}
+            raise ValueError(f'Task 2B target {target!r} not in selected arena targets')
+        if target in tasks:
+            raise ValueError(f'Duplicate Task 2B target ID: {target}')
+        if not isinstance(deps, list) or any(type(dep) is not int for dep in deps) or len(set(deps)) != len(deps):
+            raise ValueError(f'Task 2B target {target}: invalid requires_success list')
+        tasks[target] = deps
+    pending = {target: set(deps) for target, deps in tasks.items()}
     for name, deps in pending.items():
         if deps - tasks.keys():
             raise ValueError(f'Task 2B task {name}: unknown prerequisites {sorted(deps - tasks.keys())}')
@@ -62,11 +61,13 @@ def load_task2b_plan(path, required_targets):
         if not ready:
             raise ValueError(f'Task 2B plan contains a dependency cycle: {sorted(pending)}')
         pending = {name: deps - ready for name, deps in pending.items() if name not in ready}
-    return list(tasks.values())
+    return [dict(id=f'target_{target}', target_id=target, kind=manifest[target],
+                 requires_success=[f'target_{dep}' for dep in deps])
+            for target, deps in tasks.items()]
 
 
 def prepare(root, directory, rescue, map_basename, duration, cooperative, backend, rescue_enabled=True,
-            *, robots_file=None, targets_file, target_selection='', target_count=0, task2b_plan=None):
+            *, robots_file=None, targets_file, target_selection='', target_count=0, task2b_plan=None, task2b_interactive=False):
     root, directory = Path(root).resolve(), Path(directory).resolve()
     nav = yaml.safe_load((directory/'nav2-runtime.yaml').read_text())
     radii = []
@@ -148,7 +149,9 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
                     search_assignment=yaml.safe_load((source/'search.yaml').read_text()) or {},
                     single_rescue_assignment=yaml.safe_load((source/'single_rescue_assignment.yaml').read_text()) or {},
                     initial_relative_pose=relative_pose,
-                    # Preserve existing stage budgets in this migration. A competition-wide timer is still pending.
+                    continue_on_task_failure=True,
+                    task_retry_delay_s=5.0,
+                    # Individual task deadlines still apply in persistent missions.
                     wall_timeout_s=float(duration)+2*float(c['wall_timeout_s'])+(float(coop['wall_timeout_s']) if cooperative else 0.)
                         +localization['startup_attempts']*localization['startup_timeout_s'],
                     task_wall_timeout_s=dict(explore=float(duration),find_targets=float(c['wall_timeout_s']),s1=float(c['wall_timeout_s']),c1=float(coop['wall_timeout_s'])),
@@ -160,6 +163,14 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
                     target_observation_require_confirmation=c.get('require_confirmation',False),
                     task_trees={task:str(trees/f'{task}.xml') for task in ('explore','find_targets','s1','c1')},
                     tree=str(trees/'integrated.xml'))
+    if task2b_interactive:
+        if task2b_plan or not settings['rescue_enabled']:
+            raise ValueError('Interactive Task 2B requires rescue and cannot use a fixed plan')
+        settings['task2b_interactive'] = True
+        settings['task2b_target_names'] = {str(t['id']): t.get('name', str(t['id']))
+                                           for t in yaml.safe_load(Path(targets_file).read_text())['targets']}
+        # Allow the first instruction; the coordinator adds a budget per submitted round.
+        settings['wall_timeout_s'] += 900
     if task2b_plan:
         if not settings['rescue_enabled']:
             raise ValueError('Task 2B test requires rescue to be enabled')
@@ -167,7 +178,7 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
         if not cooperative and any(t['kind']=='cooperative' for t in tasks):
             raise ValueError('Task 2B cooperative targets require cooperative rescue to be enabled')
         settings['task2b_plan']=tasks
-        settings['wall_timeout_s']+=sum(settings['task_wall_timeout_s']['s1' if t['kind']=='normal' else 'c1'] for t in tasks)
+        settings['wall_timeout_s']+=2*sum(settings['task_wall_timeout_s']['s1' if t['kind']=='normal' else 'c1'] for t in tasks)
         shutil.copyfile(task2b_plan, directory/'task2b-plan.yaml')
     (directory/'mission-runtime.json').write_text(json.dumps(settings, indent=2))
     return settings
@@ -184,7 +195,8 @@ if __name__ == '__main__':
     p.add_argument('--targets', default=os.environ.get('EDGEAI_TARGETS', ''))
     p.add_argument('--target-count', type=int, default=os.environ.get('EDGEAI_TARGET_COUNT', '0'))
     p.add_argument('--task2b-plan', type=Path, default=os.environ.get('EDGEAI_TASK2B_PLAN') or None)
+    p.add_argument('--task2b-interactive', action='store_true', default=os.environ.get('EDGEAI_TASK2B_INTERACTIVE')=='true')
     a=p.parse_args()
     prepare(a.root,a.directory,a.rescue,a.map,a.duration,a.cooperative=='true',a.backend,a.rescue_enabled=='true',
             robots_file=a.robots_file,targets_file=a.targets_file,target_selection=a.targets,target_count=a.target_count,
-            task2b_plan=a.task2b_plan)
+            task2b_plan=a.task2b_plan,task2b_interactive=a.task2b_interactive)

@@ -22,12 +22,21 @@ class MissionConfig(unittest.TestCase):
         targets = [dict(id=1, type='normal')]
         with tempfile.TemporaryDirectory() as temporary:
             plan = Path(temporary)/'plan.yaml'
-            plan.write_text('tasks: [{id: first, target_id: 1, requires_success: [first]}]')
+            plan.write_text('tasks: [{target_id: 1, requires_success: [1]}]')
             with self.assertRaisesRegex(ValueError, 'dependency cycle'):
                 load_task2b_plan(plan, targets)
-            plan.write_text('tasks: [{id: first, target_id: 9}]')
+            plan.write_text('tasks: [{target_id: 9, requires_success: []}]')
             with self.assertRaisesRegex(ValueError, 'not in selected arena'):
                 load_task2b_plan(plan, targets)
+            plan.write_text('tasks: [{target_id: 1, requires_success: [2]}]')
+            with self.assertRaisesRegex(ValueError, 'unknown prerequisites'):
+                load_task2b_plan(plan, targets)
+            plan.write_text('tasks: [{target_id: 1, requires_success: []}, {target_id: 1, requires_success: []}]')
+            with self.assertRaisesRegex(ValueError, 'Duplicate Task 2B target ID'):
+                load_task2b_plan(plan, targets)
+            plan.write_text('tasks: [{target_id: 1, requires_success: []}, {target_id: 2, requires_success: [1]}]')
+            parsed=load_task2b_plan(plan, targets+[dict(id=2,type='normal')])
+            self.assertEqual(parsed[1]['requires_success'],[parsed[0]['id']])
 
     def test_arena_rules_override_both_rescue_profiles(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -35,6 +44,7 @@ class MissionConfig(unittest.TestCase):
             nav_dir = ROOT/'src/edgeai_navigation/config'
             (d/'nav2-runtime.yaml').write_text(yaml.safe_dump(load_navigation(nav_dir, 'rpp')))
             arena = yaml.safe_load((ROOT/'src/edgeai_simulation/config/targets_competition.yaml').read_text())
+            arena['rescue_rules']['normal'].update(normal_offset_m=.7, target_radius_m=.8)
             arena['rescue_rules']['cooperative'].update(radius_m=.8, dwell_s=7.)
             targets = d/'targets-config.yaml'
             targets.write_text(yaml.safe_dump(arena))

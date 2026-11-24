@@ -93,6 +93,19 @@ class RGBDNode(unittest.TestCase):
             self.assertTrue(hint['normal_ambiguous']);self.assertGreaterEqual(hint['observations'],2)
             self.assertTrue(node.detecting())
             self.assertTrue(hint['retained']);self.assertIn('position_spread_m',hint)
+            # A peer entering the image must not create or retain a panel track.
+            peer=TransformStamped();peer.header.frame_id='odom';peer.child_frame_id='robot2/base_footprint'
+            peer.transform.rotation.w=1.;peer.transform.translation.x=1.0
+            peer.header.stamp=feed.get_clock().now().to_msg()
+            broadcaster.sendTransform([*transforms,peer])
+            spin(.6)
+            self.assertFalse(results[-1]['candidates'])
+            self.assertGreater(node.stats['peer_body_excluded'],0)
+            peer.transform.translation.x=2.
+            peer.header.stamp=feed.get_clock().now().to_msg()
+            broadcaster.sendTransform([*transforms,peer])
+            spin(.6)
+            self.assertTrue(results[-1]['candidates'])
             spin(.3)
             self.assertGreater(node.stats['laser_supported'],0)
             # A mapping observation spin pauses exploration and sets STOPPED.

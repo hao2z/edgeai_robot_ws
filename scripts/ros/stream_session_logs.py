@@ -107,7 +107,7 @@ class EventReducer:
         data.setdefault('phase', phase)
         failure = data.get('success') is False or data.get('details', {}).get('success') is False
         search_budget = phase == 'TASK_FEEDBACK' and data.get('details', {}).get('category') == 'search_budget_exhausted'
-        warning = phase in ('MAPPING_AREA_INSUFFICIENT', 'TASK_STOP_UNCONFIRMED',
+        warning = phase in ('MAPPING_AREA_INSUFFICIENT', 'TASK_STOP_UNCONFIRMED', 'STAGE_RETRY', 'MISSION_PAUSED',
                             'PLAN_REJECTED', 'PLAN_BLOCKED_BY_PARKED_PEER', 'TARGET_UNAVAILABLE') or search_budget or data.get('missing_targets')
         level = 'ERROR' if (failure and not search_budget) or phase=='LOCALIZATION_FAILED' else ('WARN' if warning else
             ('OK' if data.get('success') is True or phase=='LOCALIZATION_READY' else 'INFO'))

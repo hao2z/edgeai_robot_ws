@@ -16,4 +16,6 @@
     confirmation_frames: 2
     candidate_ttl_s: 10.0  # 单帧候选过期时间；多帧候选保留至本次会话结束。
     known_target_radius_m: 0.30
+    peer_filter_enabled: true  # 按图像时刻的估计TF排除对方车身；XY尺寸和padding由导航配置自动传入。
+    peer_body_height_m: 0.50  # base_footprint上方车体/传感器包络；不扩大平面过滤区域。
     output_directory: ''

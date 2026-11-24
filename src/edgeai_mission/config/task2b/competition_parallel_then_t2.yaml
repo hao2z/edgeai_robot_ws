@@ -1,9 +1,8 @@
 # T1 and T3 are independent; only T1 gates T2.
 tasks:
-  - id: rescue_t1
-    target_id: 1
-  - id: rescue_t3
-    target_id: 3
-  - id: rescue_t2
-    target_id: 2
-    requires_success: [rescue_t1]
+  - target_id: 1
+    requires_success: []
+  - target_id: 3
+    requires_success: []
+  - target_id: 2
+    requires_success: [1]

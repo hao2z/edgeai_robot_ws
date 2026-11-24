@@ -4,6 +4,8 @@ param(
     [string]$Prompt,
     [string]$RequestFile,
     [ValidateRange(1,12288)][int]$MaxTokens = 8192,
+    [ValidatePattern('^https?://[A-Za-z0-9.-]+(:[0-9]+)?/?$')][string]$R1Url = 'http://130.237.11.123:18080',
+    [ValidatePattern('^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$')][string]$ListenAddress = '130.237.11.123',
     [switch]$Raw
 )
 
@@ -21,25 +23,27 @@ if ($Action -eq 'Reply') {
             max_tokens = $MaxTokens
         } | ConvertTo-Json -Depth 6 -Compress
     }
-    $utf8 = [System.Text.UTF8Encoding]::new($false)
-    $savedEncoding = [Console]::OutputEncoding
-    try {
-        $OutputEncoding = $utf8
-        [Console]::OutputEncoding = $utf8
-        $response = $body | & ssh @sshOptions r1 "$remote reply"
-        if ($LASTEXITCODE -ne 0) { throw "R1 inference API failed with code $LASTEXITCODE." }
-        if ($Raw) { $response -join "`n" }
-        else {
-            $choice = ($response | ConvertFrom-Json).choices[0]
-            if ($choice.finish_reason -ne 'stop' -or [string]::IsNullOrWhiteSpace($choice.message.content)) {
-                throw "R1 did not return a complete answer (finish_reason: $($choice.finish_reason))."
-            }
-            $choice.message.content
+    $key = $env:EDGEAI_R1_API_KEY
+    $keyFile = Join-Path $PSScriptRoot 'runtime/r1-api.key'
+    if (-not $key -and (Test-Path -LiteralPath $keyFile)) { $key = (Get-Content -LiteralPath $keyFile -Raw).Trim() }
+    $headers = @{}
+    if ($key) { $headers.Authorization = "Bearer $key" }
+    $response = (Invoke-WebRequest -UseBasicParsing -Uri ($R1Url.TrimEnd('/') + '/v1/chat/completions') -Headers $headers `
+        -Method Post -ContentType 'application/json; charset=utf-8' `
+        -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 480).Content
+    if ($Raw) { $response }
+    else {
+        $choice = ($response | ConvertFrom-Json).choices[0]
+        if ($choice.finish_reason -ne 'stop' -or [string]::IsNullOrWhiteSpace($choice.message.content)) {
+            throw "R1 did not return a complete answer (finish_reason: $($choice.finish_reason))."
         }
-    } finally { [Console]::OutputEncoding = $savedEncoding }
+        $choice.message.content
+    }
+} elseif ($Action -eq 'Status') {
+    Invoke-RestMethod -Uri ($R1Url.TrimEnd('/') + '/health') -TimeoutSec 5
 } else {
     $operation = $Action.ToLowerInvariant()
-    $command = if ($Action -eq 'Start') { "$remote $operation $($Model.ToUpperInvariant())" } else { "$remote $operation" }
+    $command = if ($Action -eq 'Start') { "EDGEAI_R1_LISTEN_ADDRESS=$ListenAddress $remote $operation $($Model.ToUpperInvariant())" } else { "$remote $operation" }
     & ssh @sshOptions r1 $command
     if ($LASTEXITCODE -ne 0) { throw "R1 $Action failed with code $LASTEXITCODE." }
 }

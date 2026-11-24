@@ -296,6 +296,7 @@ if [[ ${EDGEAI_TARGET_SEARCH:-true} == true ]]; then
     fi
     python3 -u "$PROJECT_ROOT/src/edgeai_perception/scripts/aruco_targets.py" \
         --suspect-config "$PROJECT_ROOT/src/edgeai_perception/config/suspect_targets.yaml" \
+        --suspect-navigation-config "$nav_config" \
         --suspect-panel-size "$suspect_panel_size" --ros-args \
         --params-file "$PROJECT_ROOT/src/edgeai_perception/config/aruco_targets.yaml" \
         "${perception_args[@]}" \

@@ -9,6 +9,7 @@ ALIASES = {'zh': 'zh', 'zh-cn': 'zh', 'zh-hans': 'zh', 'en': 'en', 'en-us': 'en'
 TEXT = {
     '机器人1': 'Robot 1', '机器人2': 'Robot 2',
     '开始任务：': 'Starting task: ', '开始阶段：': 'Starting stage: ',
+    ' 秒后重试：': ' s before retry: ', '任务暂停，等待人工处理：': 'Mission paused for operator: ',
     '成功': 'Succeeded', '失败': 'Failed', '成功：': 'Succeeded: ', '失败：': 'Failed: ',
     '未确认任务已停止': 'Task stop is unconfirmed', '任务执行状态未知': 'Task state unknown',
     '任务会话正在结束': 'Mission session is shutting down', '待命：导航尚未启动': 'Standby: navigation has not started',

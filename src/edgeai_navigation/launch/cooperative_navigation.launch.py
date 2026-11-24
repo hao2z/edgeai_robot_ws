@@ -18,6 +18,9 @@ def setup(context):
     filter_config=yaml.safe_load((share/'config/fleet_scan_filter.yaml').read_text())
     localization_filter=dict(filter_config.get('localization',{}))
     filter_enabled=localization_filter.pop('enabled',True)
+    correction_guard=yaml.safe_load((share/'config/amcl_correction_guard.yaml').read_text())
+    guard_enabled=correction_guard.pop('enabled',True)
+    frames=[]
     actions=[Node(package='nav2_map_server',executable='map_server',name='map_server',
                   parameters=[{'use_sim_time':True,'yaml_filename':str(directory/'cooperative-map.yaml')}])]
     for ns in (('robot1','robot2') if robot2 else ('robot1',)):
@@ -39,7 +42,20 @@ def setup(context):
             params['scan_topic']='scan_localization'
         # Persist the effective AMCL settings separately from generic Nav2/obstacle input.
         (folder/'amcl-localization.yaml').write_text(yaml.safe_dump({'/**':{'ros__parameters':params}}))
-        actions.append(Node(package='nav2_amcl',executable='amcl',namespace=ns,name='amcl',parameters=[params]))
+        remappings=[]
+        if guard_enabled and params.get('tf_broadcast',True):
+            frames.append((ns,params['odom_frame_id'],params['base_frame_id']))
+            remappings=[('/tf',f'/{ns}/amcl_tf')]
+        actions.append(Node(package='nav2_amcl',executable='amcl',namespace=ns,name='amcl',
+                            parameters=[params],remappings=remappings))
+    if frames:
+        robots,odom_frames,base_frames=map(list,zip(*frames))
+        guard_params=dict(correction_guard,use_sim_time=True,robots=robots,odom_frames=odom_frames,
+                          base_frames=base_frames)
+        guard_file=directory/'amcl-correction-guard.yaml'
+        guard_file.write_text(yaml.safe_dump({'/**':{'ros__parameters':guard_params}}))
+        actions.append(ExecuteProcess(cmd=['python3','-u',str(share/'scripts/amcl_correction_guard.py'),
+            '--ros-args','--params-file',str(guard_file)],output='screen'))
     # Nav2 bonds use relative "bond" topics and the node's basename as ID.
     # Each namespace therefore needs its own manager; a root manager cannot
     # monitor robot2/amcl as if it published ID "robot2/amcl" on /bond.

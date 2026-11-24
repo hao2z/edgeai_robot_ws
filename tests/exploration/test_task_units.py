@@ -205,6 +205,55 @@ class TaskUnits(unittest.TestCase):
         self.assertFalse(sample(1.6)['dwell_retained'])
         self.assertIsNone(u.dwell.start)
 
+    def test_c1_bad_localization_times_out_even_if_sim_time_stops(self):
+        u,n,sample,_=self.timed_joint()
+        n.c['dwell_check_timeout_s']=2.
+        n.localized=lambda ns,**kwargs:ns!='robot2'
+        with patch('task_units.time.monotonic',side_effect=[100.,101.,102.]):
+            self.assertFalse(sample(1.)['valid'])
+            self.assertFalse(sample(1.)['complete'])  # repeated simulation stamp
+            with self.assertRaisesRegex(UnitFailure,'robot2 localization quality invalid') as failure:
+                sample(1.)
+        self.assertEqual(failure.exception.category,'dwell_timeout')
+
+    def test_c1_just_outside_circle_moves_toward_target_from_common_sample(self):
+        from edgeai_tasks.rescue_alignment import adjust_joint
+        u,n,sample,_=self.timed_joint()
+        n.tf_pose=lambda frame,*_: [.705,0.,math.pi] if frame.startswith('robot2/') else [.5,0.,math.pi]
+        u.alignment_started=None
+        n.advance={'robot2':object()}
+        n.wait=lambda ready,*_:self.assertTrue(ready())
+        sent=[]
+        n.action=lambda client,request,timeout: sent.append(request) or NS(status=4,result=NS(error_code=0))
+        self.assertTrue(sample(1.)['needs_correction'])
+        self.assertEqual(adjust_joint(u)['kind'],'forward')
+        self.assertAlmostEqual(sent[0].target.x,.015)
+
+    def test_c1_keeps_confirmed_target_from_finalized_map(self):
+        from edgeai_tasks.cooperative_rescue import CooperativeRescue
+        node=NS(c={},target=dict(x=1.,y=2.,confirmed=True),target_ready=False,
+                targets=dict(map_binding=dict(finalized=True)))
+        self.assertFalse(CooperativeRescue.refresh_target(node,force=True))
+        self.assertTrue(node.target_ready)
+        self.assertEqual((node.target['x'],node.target['y']),(1.,2.))
+
+    def test_normal_rescue_prefers_frozen_handover_over_new_live_observations(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from edgeai_tasks.normal_rescue import Rescue
+        with TemporaryDirectory() as directory:
+            snapshot=dict(frame_id='map',map_binding=dict(finalized=True),targets=[dict(id=3,x=1.,y=2.)])
+            (Path(directory)/'handover-targets.json').write_text(json.dumps(snapshot))
+            newer=dict(frame_id='map',targets=[dict(id=3,x=3.,y=4.)])
+            node=NS(directory=Path(directory),c=dict(goal_source='detected_target'),
+                    read_live_target_registry=lambda **_:newer)
+            self.assertEqual(Rescue.read_target_registry(node),snapshot)
+            goal=dict(target_id=3,x=1.,y=2.)
+            self.assertEqual(Rescue.latest_goal(node,goal),goal)
+            node.c['update_target_during_rescue']=True
+            node.read_live_target_registry=lambda *_,**__:newer
+            self.assertEqual(Rescue.read_target_registry(node),newer)
+
     def test_c1_motion_still_resets_dwell_during_localization_wait(self):
         u,n,sample,_=self.timed_joint()
         sample(1.)
@@ -325,6 +374,7 @@ class TaskUnits(unittest.TestCase):
     def joint(self):
         u=Units.__new__(Units);u.task='c1';u.pending={};u.arrived=set();u.selected=[[0.,0.,0.],[1.,0.,0.]]
         u.navigation_deadlines={};u.condition_complete=False;u.failure_kind='initial';u.fatal_reason=None
+        u.joint_check_started=None;u.joint_check_reason=None
         u.failed_parking={}
         u.has_control=True
         u.node=NS(c=dict(navigation_timeout_s=180.,radius_m=.7,dwell_s=10.),nav={'robot1':Client(),'robot2':Client()},

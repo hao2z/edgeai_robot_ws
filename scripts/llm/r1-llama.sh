@@ -4,9 +4,13 @@ set -euo pipefail
 state="$HOME/edgeai-inference"
 install="$HOME/.local/opt/edgeai-llama/b12619"
 port=18080
-url="http://127.0.0.1:$port"
+listen_address=${EDGEAI_R1_LISTEN_ADDRESS:-127.0.0.1}
+health_address=$listen_address
+[[ $health_address != 0.0.0.0 ]] || health_address=127.0.0.1
+url="http://$health_address:$port"
 pid_file="$state/server.pid"
 log="$state/server.log"
+key_file="$state/api.key"
 
 active() {
     [[ -f "$pid_file" ]] || return 1
@@ -50,9 +54,16 @@ case "${1:-status}" in
         export LD_LIBRARY_PATH="$(dirname "$server"):$(dirname "$runtime")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         weights="$HOME/models/qwen3/Qwen3-$requested-Q4_K_M.gguf"
         test -r "$weights"
+        auth=()
+        if [[ -s $key_file ]]; then
+            auth=(--api-key-file "$key_file")
+        elif [[ $listen_address != 127.0.0.1 ]]; then
+            echo 'Configure ~/edgeai-inference/api.key before binding a network address.' >&2
+            exit 1
+        fi
         # One low-latency slot on the shared L4, with model and KV cache on GPU.
         nohup "$server" --model "$weights" --alias edgeai-qwen3 \
-            --host 127.0.0.1 --port "$port" --ctx-size 16384 --parallel 1 \
+            --host "$listen_address" --port "$port" --ctx-size 16384 --parallel 1 "${auth[@]}" \
             --n-gpu-layers 99 --flash-attn on --threads 4 --reasoning-budget -1 \
             </dev/null >"$log" 2>&1 9>&- &
         pid=$!

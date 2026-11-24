@@ -110,9 +110,18 @@ public:
         return BT::NodeStatus::RUNNING;
       }
       pending=client->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>()).future;
+      started=Clock::now();
       return BT::NodeStatus::RUNNING;
     }
-    if(pending->wait_for(std::chrono::seconds(0))!=std::future_status::ready) {return BT::NodeStatus::RUNNING;}
+    if(pending->wait_for(std::chrono::seconds(0))!=std::future_status::ready) {
+      if(op=="check_rescue" && Clock::now()-started>std::chrono::seconds(10)) {
+        client->prune_pending_requests();pending.reset();
+        config().blackboard->set("retry_kind",std::string("unit_timeout"));
+        n.reason="Rescue condition check did not respond within 10 wall seconds";
+        return BT::NodeStatus::FAILURE;
+      }
+      return BT::NodeStatus::RUNNING;
+    }
     auto response=pending->get();pending.reset();auto data=Json::parse(response->message);
     n.feedback(op,data);
     for(const std::string key:{"complete","needs_correction"}) {
@@ -159,7 +168,7 @@ public:
     if(result!=BT::NodeStatus::FAILURE) {return result;}
     resetChild();
     const auto kind=config().blackboard->get<std::string>("retry_kind");
-    if(kind=="fatal") {return BT::NodeStatus::FAILURE;}
+    if(kind=="fatal" || kind=="budget_exhausted" || kind=="unit_timeout") {return BT::NodeStatus::FAILURE;}
     if(kind!="target_updated") {++failures;}
     return failures>=getInput<unsigned>("attempts").value()?BT::NodeStatus::FAILURE:BT::NodeStatus::RUNNING;
   }
@@ -226,6 +235,8 @@ int main(int argc,char ** argv)
         fs::remove(n->directory/("task-"+n->task+"-worker-process.json"));
         const auto path=n->directory/("task-"+n->task+"-worker-result.json");
         auto data=fs::exists(path)?readJson(path):Json{{"success",false},{"reason","No worker cleanup result"}};
+        data["safe_to_continue"]=data.value("cleanup_ok",false) && !data.value("fatal",false) &&
+          tree && tree->rootBlackboard()->get<std::string>("retry_kind")!="fatal";
         okay=okay && n->worker.success() && data.value("success",false);
         auto result=std::make_shared<Task::Result>();
         result->task_id=n->active->get_goal()->task_id;

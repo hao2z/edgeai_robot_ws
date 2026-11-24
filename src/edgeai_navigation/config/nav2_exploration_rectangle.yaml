@@ -173,7 +173,7 @@ global_costmap:
       # 最大代价合并：激光清除只影响本层，不擦除静态墙体；保留原始/scan以感知另一台车。
       obstacle_layer:
         plugin: nav2_costmap_2d::ObstacleLayer
-        enabled: true
+        enabled: false
         combination_method: 1
         observation_sources: scan
         scan:
@@ -222,7 +222,7 @@ planner_server:
       tolerance: 0.1
       # 允许全局路径穿过未知栅格；仍受障碍代价和局部传感器碰撞检查约束。
       allow_unknown: true
-      use_astar: false
+      use_astar: true
       # true按路径末段方向设置终点yaw；逐点朝向/救援入口使用另一个设为false的规划器。
       use_final_approach_orientation: true
 # 路径平滑服务；当前探索行为树未调用 SmoothPath，不会自动平滑每次规划。
@@ -272,7 +272,7 @@ behavior_server:
     # Spin 恢复角速度上限，rad/s；仍受速度平滑器限制。
     max_rotational_vel: 0.9
     # Spin 恢复最小角速度幅值，rad/s。
-    min_rotational_vel: 0.3
+    min_rotational_vel: 0.2
     # Spin 恢复角加速度上限，rad/s²。
     rotational_acc_lim: 0.8
     enable_stamped_cmd_vel: false
@@ -319,9 +319,9 @@ velocity_smoother:
     # 速度插值/限幅频率，Hz；高于控制器频率时可插入中间速度。
     smoothing_frequency: 20.0
     # RPP启动时自动设true以协调各轴加减速；绝对速度匹配由预测前的MatchedRPP负责。
-    scale_velocities: false
+    scale_velocities: true
     # OPEN_LOOP使用上次输出速度作为状态，CLOSED_LOOP使用里程计反馈。
-    feedback: OPEN_LOOP
+    feedback: CLOSED_LOOP
     # 最终速度上界，顺序 [vx(m/s), vy(m/s), wz(rad/s)]；导航和恢复均受限。
     max_velocity:
     - 0.3

@@ -2,8 +2,22 @@
   <!-- Fixed scheduling rules; each task owns its unit-behavior tree. -->
   <BehaviorTree ID="IntegratedMission">
     <Sequence>
-      <SubTree ID="MappingAndTargetSearch" mapping_attempts="{mapping_attempts}"/>
-      <MissionStage step="save_map"/>
+      <RetryMissionStage stage="mapping">
+        <SubTree ID="Mapping" mapping_attempts="{mapping_attempts}"/>
+      </RetryMissionStage>
+      <RetryMissionStage stage="target_search">
+        <Fallback>
+          <Inverter><RescueEnabled/></Inverter>
+          <Sequence>
+            <ExecuteTask task="find_targets"/>
+            <Fallback>
+              <Inverter><PersistentMission/></Inverter>
+              <RescueTargetAvailable type="any"/>
+            </Fallback>
+          </Sequence>
+        </Fallback>
+      </RetryMissionStage>
+      <RetryMissionStage stage="save_map"><MissionStage step="save_map"/></RetryMissionStage>
       <Fallback>
         <Inverter><RescueEnabled/></Inverter>
         <SubTree ID="Task2AFixedRescue" localization_attempts="{localization_attempts}"/>
@@ -20,20 +34,27 @@
     <Sequence>
       <RescueTargetAvailable type="any"/>
       <!-- Keep localization alive across both rescue tasks. -->
-      <RetryUntilSuccessful num_attempts="{localization_attempts}"><EnableLocalization/></RetryUntilSuccessful>
+      <RetryMissionStage stage="localization">
+        <RetryUntilSuccessful num_attempts="{localization_attempts}"><EnableLocalization/></RetryUntilSuccessful>
+      </RetryMissionStage>
       <Fallback>
         <Inverter><RescueTargetAvailable type="normal" target_ids="{normal_targets}"/></Inverter>
-        <ExecuteTask task="s1" target_ids="{normal_targets}"/>
+        <RetryMissionStage stage="s1"><ExecuteTask task="s1" target_ids="{normal_targets}" allow_partial="true"/></RetryMissionStage>
       </Fallback>
       <Fallback>
         <Inverter><RescueTargetAvailable type="cooperative" target_ids="{cooperative_targets}"/></Inverter>
         <Inverter><CooperativeEnabled/></Inverter>
-        <ExecuteTask task="c1" target_ids="{cooperative_targets}"/>
+        <RetryMissionStage stage="c1"><ExecuteTask task="c1" target_ids="{cooperative_targets}"/></RetryMissionStage>
+      </Fallback>
+      <!-- A clean partial normal-rescue result lets cooperative rescue proceed first. -->
+      <Fallback>
+        <Inverter><PersistentMission/></Inverter>
+        <Inverter><RescueTargetAvailable type="normal" target_ids="{normal_targets}"/></Inverter>
+        <RetryMissionStage stage="s1"><ExecuteTask task="s1" target_ids="{normal_targets}"/></RetryMissionStage>
       </Fallback>
     </Sequence>
   </BehaviorTree>
-  <!-- First task: mapping and visual search for the configured rescue targets. -->
-  <BehaviorTree ID="MappingAndTargetSearch">
+  <BehaviorTree ID="Mapping">
     <Sequence>
       <Repeat num_cycles="{mapping_attempts}">
         <Fallback>
@@ -57,10 +78,6 @@
         </Fallback>
       </Repeat>
       <MissionStage step="quiesce"/>
-      <Fallback>
-        <Inverter><RescueEnabled/></Inverter>
-        <ExecuteTask task="find_targets"/>
-      </Fallback>
     </Sequence>
   </BehaviorTree>
 </root>

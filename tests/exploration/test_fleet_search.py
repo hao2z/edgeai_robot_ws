@@ -29,13 +29,34 @@ class FleetSearchTests(unittest.TestCase):
         self.assertEqual(selected.next_view((0,0,0))['x'],1.)
 
     def test_parallel_planner_commits_only_selected_suspect(self):
-        base=SimpleNamespace(baseline=SpatialCandidates([]),used=[],used_positions=[],visits=0,active_id=None)
-        before=clone_candidates(base);before.used=[('a',0,1,0)];before.used_positions=[(1,0)];before.visits=1
-        after=clone_candidates(before);after.used.append(('b',0,-1,0));after.used_positions.append((4,0));after.visits=2;after.active_id='b'
+        base=SimpleNamespace(baseline=SpatialCandidates([]),used=[],used_positions=[],visits=0,active_id=None,visits_by_suspect={})
+        before=clone_candidates(base);before.used=[('a',0,1,0)];before.used_positions=[(1,0)];before.visits=1;before.visits_by_suspect={'a':1}
+        after=clone_candidates(before);after.used.append(('b',0,-1,0));after.used_positions.append((4,0));after.visits=2;after.active_id='b';after.visits_by_suspect['b']=1
         selected=commit_candidate(base,before,after)
         self.assertEqual(selected.used,[('b',0,-1,0)])
         self.assertEqual(selected.used_positions,[(4,0)])
         self.assertEqual(selected.visits,1)
+        self.assertEqual(selected.visits_by_suspect,{'b':1})
+        self.assertEqual(base.visits_by_suspect,{})
+
+    def test_both_robots_share_one_suspect_budget(self):
+        unit,sent=self.make_unit()
+        unit.search['search_suspects']=dict(max_positions_per_suspect=1)
+        unit.suspect_visits={}
+        class Hints:
+            def __init__(self,x):
+                self.baseline=SpatialCandidates([])
+                self.used=[];self.used_positions=[];self.visits=0;self.active_id=None
+                self.visits_by_suspect={};self.x=x
+            def next_view(self,pose):
+                if self.used:return None
+                self.used.append(('a',0,1,0));self.used_positions.append((self.x,0.))
+                self.visits+=1;self.visits_by_suspect['a']=1;self.active_id='a'
+                return dict(x=self.x,y=0.,yaw=0.,strategy='suspected_panel',suspect_id='a')
+        unit.planners={'robot1':Hints(1.),'robot2':Hints(4.)}
+        unit.dispatch()
+        self.assertEqual(len(sent),1)
+        self.assertEqual(unit.suspect_visits,{'a':1})
 
     def test_targets_need_both_ids_positions_and_types(self):
         required=[dict(id=1,type='normal'),dict(id=2,type='cooperative')]
