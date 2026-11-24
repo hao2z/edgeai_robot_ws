@@ -84,9 +84,14 @@ class CooperativeRescue(LocalizationRuntime):
 
 
     def refresh_target(self,force=False):
-        """Use the live map-frame estimate; handover files remain audit snapshots."""
+        """Keep the handover target unless live target updates are enabled."""
         self.target_ready=getattr(self,'target_ready',True)
         if getattr(self,'static_test',False):return False
+        # Once the navigation map is frozen, AMCL errors can project a valid
+        # camera detection to the wrong spot. Keep the target from that map.
+        if not self.c.get('update_target_during_rescue',False):
+            self.target_ready=True
+            return False
         wall=time.monotonic()
         if not force and wall<getattr(self,'target_poll_after',0.):return False
         self.target_poll_after=wall+.5
@@ -170,6 +175,7 @@ class CooperativeRescue(LocalizationRuntime):
 
 
     def recover_preplan_start(self):
+        from edgeai_tasks.rescue_alignment import save_collision
         settings=self.c.get('preplan_recovery',{})
         if not settings.get('enabled',False) or not self.preplan_blocked:
             raise PreplanStartOccupied('Preplan start recovery disabled or no blocked robot')
@@ -200,6 +206,10 @@ class CooperativeRescue(LocalizationRuntime):
                        (distance>=settings['min_progress_m'] or angle>=settings['min_progress_rad']))
                 self.event('PREPLAN_RECOVERY_RESULT',robot=ns or 'robot1',status=terminal.status,
                            error=terminal.result.error_code,distance_m=distance,angle_rad=angle,progress=moved)
+                action=Spin if kind=='spin' else BackUp if kind=='backup' else DriveOnHeading
+                if terminal.result.error_code==action.Result.COLLISION_AHEAD:
+                    amount=motion['angle_rad'] if kind=='spin' else motion['distance_m']
+                    save_collision(self,ns or 'robot1','preplan_'+kind,amount,terminal.result.error_code)
                 if moved:break
             if not moved:raise PreplanStartOccupied(f'{ns or "robot1"}: no remaining safe preplan recovery with progress')
         self.preplan_blocked={}

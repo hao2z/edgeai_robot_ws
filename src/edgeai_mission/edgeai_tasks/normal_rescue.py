@@ -18,7 +18,7 @@ from std_msgs.msg import String
 from sensor_msgs.msg import CameraInfo
 from std_srvs.srv import SetBool, Trigger
 from nav_msgs.msg import Odometry, OccupancyGrid
-from nav2_msgs.action import NavigateToPose, ComputePathToPose, Spin, DriveOnHeading
+from nav2_msgs.action import NavigateToPose, ComputePathToPose, Spin, DriveOnHeading, BackUp
 from action_msgs.msg import GoalStatus
 from tf2_ros import Buffer, TransformListener, TransformException
 from edgeai_tasks.rescue_policy import select_goal, Dwell, rescue_position, RescueAttemptFailed
@@ -71,6 +71,8 @@ class Rescue(Node):
         self.plan_client = ActionClient(self, ComputePathToPose, prefix+'/navigation_backend/compute_path_to_pose')
         self.spin_client = ActionClient(self, Spin, prefix+'/navigation_backend/spin')
         self.advance_client = ActionClient(self, DriveOnHeading, prefix+'/navigation_backend/drive_on_heading')
+        self.backup_client = ActionClient(self, BackUp, prefix+'/navigation_backend/backup')
+        self.escape_client = ActionClient(self, DriveOnHeading, prefix+'/navigation_backend/escape_occupied')
         self.manual = self.create_client(SetBool, prefix+'/navigation_authority/set_manual')
         self.stop = self.create_client(Trigger, prefix+'/navigation_authority/stop')
 
@@ -99,6 +101,23 @@ class Rescue(Node):
         self.target_received = time.monotonic()
 
     def read_target_registry(self, allow_handover=False):
+        if self.c.get('update_target_during_rescue',False):
+            return self.read_live_target_registry(allow_handover)
+        frozen=getattr(self,'rescue_target_registry',None)
+        if frozen is not None:return frozen
+        try:
+            handover=json.loads((self.directory/'handover-targets.json').read_text())
+        except (OSError,ValueError):
+            handover={}
+        if handover.get('frame_id')=='map' and handover.get('map_binding',{}).get('finalized'):
+            self.rescue_target_registry=handover
+            return handover
+        live=self.read_live_target_registry(allow_handover=True)
+        if live and live.get('frame_id')=='map' and live.get('targets'):
+            self.rescue_target_registry=live
+        return live
+
+    def read_live_target_registry(self, allow_handover=False):
         # Live ROS estimates avoid polling a concurrently replaced file on
         # the Windows/WSL shared filesystem. Files remain a startup fallback.
         if self.target_registry is not None and time.monotonic()-self.target_received < 2.5:
@@ -186,7 +205,7 @@ class Rescue(Node):
 
     def latest_goal(self, goal, *, require_registry=False):
         """Refresh geometry for the selected ID; never change rescue identity."""
-        if self.c['goal_source'] != 'detected_target':
+        if self.c['goal_source'] != 'detected_target' or not self.c.get('update_target_during_rescue',False):
             return dict(goal)
         registry = self.read_target_registry()
         if registry is None:
