@@ -11,7 +11,7 @@ def fleet_layout(joint_mapping,cooperative,relative_pose):
     mappers=['robot1','robot2'] if joint_mapping else ['robot1']
     return dict(robots=robots,mapping_robots=mappers,localization_robots=localized,
                 running_navigation_robots=list(mappers),
-                task_robots=dict(s1=list(localized),c1=['robot1','robot2'] if cooperative else []))
+                task_robots=dict(single_rescue=list(localized),cooperative_rescue=['robot1','robot2'] if cooperative else []))
 
 
 def configured_fleet(mission,relative_pose):
@@ -32,8 +32,8 @@ def validate_fleet(fleet):
         raise ValueError('Running navigation robots must participate in localization')
     if any(not set(group)<=set(localized) for group in fleet['task_robots'].values()):
         raise ValueError('Task robot is not included in localization')
-    if len(fleet['task_robots'].get('c1',[])) not in (0,2):
-        raise ValueError('C1 requires two localized robots')
+    if len(fleet['task_robots'].get('cooperative_rescue',[])) not in (0,2):
+        raise ValueError('Cooperative rescue requires two localized robots')
     for robot in localized:
         pose=robots[robot]['initial_relative_pose']
         if len(pose)!=3 or not all(math.isfinite(v) for v in pose):raise ValueError('Invalid relative pose')

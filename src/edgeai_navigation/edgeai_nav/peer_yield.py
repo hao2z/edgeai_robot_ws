@@ -52,6 +52,7 @@ class PeerYieldUnit:
             if not self.stationary(robot) or not self.idle(peer):continue
             if self.attempts.get(peer, 0) >= c['yield_max_attempts']:continue
             start, parked = self.pose(robot), self.pose(peer)
+            if math.dist(start[:2], parked[:2]) > c.get('yield_nearby_radius_m', math.inf):continue
             result = routes.diagnose(start, goal, parked)
             n.event('BLOCKAGE_DIAGNOSIS', robot=robot or 'robot1', peer=peer or 'robot1',
                     classification=result['classification'], baseline=result.get('baseline'),

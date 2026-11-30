@@ -131,6 +131,38 @@ TEST(RecoveryGeometry, PaddingOnlyExitCanCrossAnotherPaddingCellButNotTouchTheBo
   EXPECT_FALSE(occupiedEscapeFree(map,actual,padded,pose,{"forward",.20},overlap));
 }
 
+TEST(RecoveryGeometry, EscapeCanSlideAlongUnchangedPaddingContact)
+{
+  nav2_costmap_2d::Costmap2D map(600, 600, .005, 0, 0, 0);
+  const RecoveryPose pose{2., 2., 0.};
+  const auto padded = body();
+  auto actual = padded;
+  for (auto & p : actual) {p.x -= std::copysign(.01, p.x); p.y -= std::copysign(.01, p.y);}
+  map.setCost(390, 434, 254);
+  const auto initial = occupiedOverlap(map, padded, pose);
+  ASSERT_GT(initial.area, 0.);
+  ASSERT_TRUE(occupiedOverlap(map, actual, pose).cells.empty());
+  EXPECT_TRUE(occupiedEscapeFree(map, actual, padded, pose, {"forward", .05}, initial));
+  map.setCost(430, 432, 254);
+  EXPECT_FALSE(occupiedEscapeFree(map, actual, padded, pose, {"forward", .05}, initial));
+}
+
+TEST(RecoveryGeometry, EscapeAllowsIncreasedContactWithNewCellsAlongTheSweep)
+{
+  nav2_costmap_2d::Costmap2D map(600, 600, .005, 0, 0, 0);
+  const RecoveryPose pose{2., 2., 0.};
+  auto actual = body();
+  for (auto & p : actual) {p.x = std::copysign(.01, p.x); p.y = std::copysign(.01, p.y);}
+  map.setCost(400, 400, 254);
+  map.setCost(406, 399, 254);
+  map.setCost(406, 400, 254);
+  const auto initial = occupiedOverlap(map, actual, pose);
+  ASSERT_EQ(initial.cells.size(), 1u);
+  EXPECT_TRUE(occupiedEscapeFree(map, actual, actual, pose, {"forward", .06}, initial));
+  map.setCost(406, 401, 255);
+  EXPECT_FALSE(occupiedEscapeFree(map, actual, actual, pose, {"forward", .06}, initial));
+}
+
 TEST(RecoveryGeometry, BodyOverlapAllowsPartialProgressAndRejectsUnknown)
 {
   nav2_costmap_2d::Costmap2D map(600,600,.005,0,0,0);

@@ -1,8 +1,9 @@
 lightweight: true  # Subscribe to TF and odometry only during a yield request.
 input_timeout_s: 2.0
 max_data_age_s: 0.5
-yielding:  # 导航树和C1预规划共用；仅移动已停止且空闲的另一台车。
+yielding:  # 导航恢复与协作救援共用；仅请求已停止且空闲的另一台车让路。
   enabled: true
+  yield_nearby_radius_m: 1.4
   yield_body_radius_m: 0.20  # 仅用于阻塞诊断近似；实际移动须通过原生规划和矩形车身检查。
   yield_min_distance_m: 0.5
   yield_max_distance_m: 2.0

@@ -1,7 +1,8 @@
 """Shared names for mission events in the terminal and RViz."""
 from language import localize
 
-TASKS = dict(explore='双机协同探索', find_targets='搜寻全部救援目标', s1='单目标救援', c1='协作目标救援')
+TASK_ALIASES = {'s1': 'single_rescue', 'c1': 'cooperative_rescue'}
+TASKS = dict(explore='双机协同探索', find_targets='搜寻全部救援目标', single_rescue='单目标救援', cooperative_rescue='协作目标救援', fleet_rescue='联合救援调度')
 UNITS = dict(
     poll='汇总双方导航结果', refresh_frontier_goals='检查前沿更新',
     poll_yield='检查让路进展', diagnose_blockage='诊断空闲车阻挡',
@@ -37,7 +38,8 @@ def _mission_description(data):
                 'diagnose_blockage', 'select_yield', 'dispatch_yield', 'dispatch',
                 'check_complete', 'select_target')):
         return ''
-    task = TASKS.get(data.get('task'), data.get('task', ''))
+    task_id = data.get('task', '')
+    task = TASKS.get(TASK_ALIASES.get(task_id, task_id), task_id)
     unit = data.get('unit', data.get('step', ''))
     unit = UNITS.get(unit, unit)
     reason = ' '.join(str(data.get('reason') or '').split())[:140]
@@ -50,7 +52,8 @@ def _mission_description(data):
     if phase == 'TASK_STOP_UNCONFIRMED':
         return f'{task} · 未确认任务已停止'
     if phase == 'STAGE_RETRY':
-        subject = TASKS.get(data.get('step'), unit)
+        step = data.get('step')
+        subject = TASKS.get(TASK_ALIASES.get(step, step), unit)
         return f'{subject} · {data["delay_s"]:g} 秒后重试：{reason}'
     if phase == 'MISSION_PAUSED':
         return f'任务暂停，等待人工处理：{reason}'

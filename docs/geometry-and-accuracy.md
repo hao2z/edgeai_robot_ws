@@ -82,7 +82,7 @@ computeCircumscribedCost / optimized non-circular collision checking 提示。
 | 救援成功 | 必须按官方机器人参考点进入救援区并满足连续停留时间，不能只依赖Nav2成功 |
 
 历史开发救援区半径为18 cm，原25 cm导航容差可在区外报告成功。
-早期独立救援候选配置已移除；现在由 `normal_rescue.yaml` 或 `midterm_single_rescue.yaml`
+早期独立救援候选配置已移除；现在由 `single_rescue.yaml` 或 `single_rescue_midterm.yaml`
 设置任务阈值，启动器生成专用 `rescue_goal_checker`。当前流程与判定见 `normal-rescue.md`。
 
 如果救援区按同一参考点计算，保守预算应满足：

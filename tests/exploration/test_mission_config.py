@@ -49,7 +49,7 @@ class MissionConfig(unittest.TestCase):
             targets = d/'targets-config.yaml'
             targets.write_text(yaml.safe_dump(arena))
             plan = ROOT/'src/edgeai_mission/config/task2b/competition_dependencies.yaml'
-            config = prepare(ROOT, d, nav_dir/'midterm_single_rescue.yaml', d/'map', 600, True, 'frontier',
+            config = prepare(ROOT, d, ROOT/'src/edgeai_mission/config/single_rescue_midterm.yaml', d/'map', 600, True, 'frontier',
                              targets_file=targets, task2b_plan=plan)
             normal = yaml.safe_load((d/'rescue-config.yaml').read_text())
             joint = yaml.safe_load((d/'cooperative-rescue-config.yaml').read_text())
@@ -77,9 +77,9 @@ class MissionConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch.dict('os.environ',EDGEAI_JOINT_MAPPING='true'):
             d=Path(temporary)
             (d/'nav2-runtime.yaml').write_text(yaml.safe_dump(load_navigation(ROOT/'src/edgeai_navigation/config','rpp')))
-            config=prepare(ROOT,d,ROOT/'src/edgeai_navigation/config/midterm_single_rescue.yaml',d/'map',600,True,'frontier',targets_file=MIDTERM_TARGETS)
-            self.assertEqual(Path(config['task_trees']['s1']).read_text(),
-                             (ROOT/'src/edgeai_mission/config/tasks/s1.xml').read_text())
+            config=prepare(ROOT,d,ROOT/'src/edgeai_mission/config/single_rescue_midterm.yaml',d/'map',600,True,'frontier',targets_file=MIDTERM_TARGETS)
+            self.assertEqual(Path(config['task_trees']['single_rescue']).read_text(),
+                             (ROOT/'src/edgeai_mission/config/tasks/fleet_rescue.xml').read_text())
             self.assertEqual(config['single_rescue_assignment']['max_navigation_attempts'],1)
             self.assertEqual(config['exploration_assignment']['max_navigation_attempts'],
                              yaml.safe_load((ROOT/'src/edgeai_mission/config/exploration.yaml').read_text())
@@ -90,13 +90,21 @@ class MissionConfig(unittest.TestCase):
             d=Path(temporary)
             nav=load_navigation(ROOT/'src/edgeai_navigation/config','rpp')
             (d/'nav2-runtime.yaml').write_text(yaml.safe_dump(nav))
-            c=prepare(ROOT,d,ROOT/'src/edgeai_navigation/config/midterm_single_rescue.yaml',d/'map',600,True,'frontier',targets_file=MIDTERM_TARGETS)
-            rescue=yaml.safe_load((d/'rescue-config.yaml').read_text())
-            self.assertEqual(rescue['allowed_target_ids'], [1])
-            self.assertNotIn('target_id', rescue)
+            c=prepare(ROOT,d,ROOT/'src/edgeai_mission/config/single_rescue_midterm.yaml',d/'map',600,True,'frontier',targets_file=MIDTERM_TARGETS)
+            search=yaml.safe_load((d/'target-search-config.yaml').read_text())
+            single=yaml.safe_load((d/'rescue-config.yaml').read_text())
+            cooperative=yaml.safe_load((d/'cooperative-rescue-config.yaml').read_text())
+            localization=yaml.safe_load((d/'fleet-localization-config.yaml').read_text())
+            self.assertNotIn('search_timeout_s',single)
+            self.assertNotIn('dwell_s',search)
+            self.assertNotIn('min_scan_match_ratio',cooperative)
+            self.assertNotIn('parking_radii_m',localization)
+            self.assertEqual(c['task_wall_timeout_s']['find_targets'],search['wall_timeout_s'])
+            self.assertEqual(single['allowed_target_ids'], [1])
+            self.assertNotIn('target_id', single)
             geometry=nav['local_costmap']['local_costmap']['ros__parameters']
             radius=max(math.hypot(x,y) for x,y in json.loads(geometry['footprint']))
-            self.assertGreaterEqual(rescue['search_clearance_m'],radius+.05-1e-8)
+            self.assertGreaterEqual(search['search_clearance_m'],radius+.05-1e-8)
             self.assertEqual(c['initial_relative_pose'],[0.,-.6,0.])
             self.assertEqual(c['required_targets'],[dict(id=1,type='normal'),dict(id=2,type='cooperative')])
             self.assertEqual(c['mapping'],yaml.safe_load((ROOT/'src/edgeai_mission/config/mapping.yaml').read_text()))
@@ -105,16 +113,16 @@ class MissionConfig(unittest.TestCase):
             self.assertTrue(c['cooperative']);self.assertTrue(c['rescue_enabled'])
             self.assertEqual(c['fleet']['mapping_robots'],['robot1'])
             self.assertEqual(c['fleet']['localization_robots'],['robot1','robot2'])
-            self.assertEqual(c['fleet']['task_robots']['c1'],['robot1','robot2'])
-            self.assertEqual(c['task_attempts'],dict(explore=1,s1=3,c1=4))
-            self.assertEqual(c['task_navigation_attempts'],dict(explore=1,s1=3,c1=3))
+            self.assertEqual(c['fleet']['task_robots']['cooperative_rescue'],['robot1','robot2'])
+            self.assertEqual(c['task_attempts'],dict(explore=1,single_rescue=3,cooperative_rescue=4))
+            self.assertEqual(c['task_navigation_attempts'],dict(explore=1,single_rescue=3,cooperative_rescue=3))
             self.assertEqual(c['task_wall_timeout_s']['explore'],600.)
             self.assertIn('explore',c['task_trees'])
             self.assertEqual(c['exploration_assignment'],yaml.safe_load((ROOT/'src/edgeai_mission/config/exploration.yaml').read_text()) or {})
             for path in [c['tree'],*c['task_trees'].values()]:
                 self.assertTrue(Path(path).is_relative_to(d))
                 self.assertTrue(Path(path).is_file())
-            disabled=prepare(ROOT,d,ROOT/'src/edgeai_navigation/config/midterm_single_rescue.yaml',d/'map',600,True,'frontier',rescue_enabled=False,targets_file=MIDTERM_TARGETS)
+            disabled=prepare(ROOT,d,ROOT/'src/edgeai_mission/config/single_rescue_midterm.yaml',d/'map',600,True,'frontier',rescue_enabled=False,targets_file=MIDTERM_TARGETS)
             self.assertFalse(disabled['rescue_enabled'])
 
 

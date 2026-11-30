@@ -1,0 +1,16 @@
+<root BTCPP_format="4" main_tree_to_execute="FleetRescue">
+  <BehaviorTree ID="FleetRescue">
+    <Sequence>
+      <TaskUnit operation="acquire"/>
+      <TaskUnit operation="select_target"/>
+      <UntilDone>
+        <Sequence>
+          <TaskUnit operation="advance_rescues"/>
+          <TaskUnit operation="dispatch_rescues"/>
+          <TaskUnit operation="check_complete"/>
+        </Sequence>
+      </UntilDone>
+      <TaskUnit operation="record_success"/>
+    </Sequence>
+  </BehaviorTree>
+</root>

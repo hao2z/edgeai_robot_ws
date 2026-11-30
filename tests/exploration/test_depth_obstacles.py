@@ -54,7 +54,7 @@ class DepthObstacles(unittest.TestCase):
                 self.assertEqual(on, off)
 
     def test_no_stale_unused_voxel_config(self):
-        common = yaml.safe_load((ROOT/'src/edgeai_navigation/config/nav2_exploration_rectangle.yaml').read_text())
+        common = yaml.safe_load((ROOT/'src/edgeai_navigation/config/nav2_common.yaml').read_text())
         self.assertNotIn('voxel_layer', common['local_costmap']['local_costmap']['ros__parameters'])
 
     def test_robot2_depth_and_laser_topics_are_isolated(self):

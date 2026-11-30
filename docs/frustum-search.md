@@ -26,7 +26,7 @@
 
 ## 配置
 
-默认中期配置 `src/edgeai_navigation/config/midterm_single_rescue.yaml`：
+默认中期配置 `src/edgeai_mission/config/target_search_midterm.yaml`：
 
 ```yaml
 search_frustum:
@@ -43,7 +43,7 @@ search_frustum:
   turn_weight: 0.15
 ```
 
-设置 `enabled: false` 即恢复原来的选点方式。一般开发场景 `normal_rescue.yaml` 默认关闭；中期场景默认开启。总访问数量、导航/转圈超时、重试和搜寻预算继续使用原来的 `search_*`、`navigation_*` 参数。评分池大小不是完成访问数量。
+设置 `enabled: false` 即关闭视锥评分。通用配置 `target_search.yaml` 和中期场地配置均默认开启。总访问数量、导航和转圈超时、重试及搜寻预算由 `search_*`、`navigation_*` 参数控制。评分池大小不是完成访问数量。
 
 相机模型由 `/camera/camera_info` 的 K、分辨率和静态安装 TF 得到，不硬编码相机视场角。零畸变/校正后的 CameraInfo 才参与评分。高度列表是可配置的潜在目标高度先验，不包含 S1/C1 真值坐标。
 

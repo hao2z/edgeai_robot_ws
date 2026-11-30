@@ -4,9 +4,9 @@ set -euo pipefail
 check_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 usage() {
     cat <<'HELP'
-Usage: bash scripts/simulation/start-autonomous-exploration.sh [options]
+Usage: bash scripts/simulation/start-autonomous-mission.sh [options]
   --duration SECONDS       Wall-clock test budget, 30..3600 (default: 3600)
-  --arena simple|competition|midterm         (default: midterm)
+  --arena simple|competition|midterm|rooms_easy|rooms_medium|rooms_hard  (default: midterm)
   --controller dwb|mppi|rpp                  (default: rpp)
   --planner lattice|navfn                     (default: lattice)
   --backend native|pixi                      (default: native)
@@ -109,7 +109,10 @@ export EDGEAI_GLOBAL_PLANNER=${EDGEAI_GLOBAL_PLANNER:-lattice}
     echo 'Duration must be 30-3600 wall-clock seconds.' >&2; exit 2;
 }
 [[ $domain =~ ^[0-9]+$ && $domain -le 232 ]] || { echo 'ROS domain must be 0-232.' >&2; exit 2; }
-[[ $arena == competition || $arena == simple || $arena == midterm ]] || { echo 'Arena must be competition, simple or midterm.' >&2; exit 2; }
+case "$arena" in
+    simple|competition|midterm|rooms_easy|rooms_medium|rooms_hard) ;;
+    *) echo "Unknown arena: $arena" >&2; exit 2 ;;
+esac
 if [[ -n ${EDGEAI_TASK2B_PLAN:-} ]]; then
     if [[ ${EDGEAI_RESCUE:-true} == false || ${EDGEAI_NAVIGATION_TEST:-false} == true || ${EDGEAI_SCAN360:-false} == true || ${EDGEAI_TURN_TEST:-false} == true || ${EDGEAI_RECOVERY_TEST:-false} == true ]]; then
         echo 'Task 2B plan requires an integrated rescue mission.' >&2; exit 2
@@ -117,9 +120,10 @@ if [[ -n ${EDGEAI_TASK2B_PLAN:-} ]]; then
     EDGEAI_TASK2B_PLAN=$(realpath -e -- "$EDGEAI_TASK2B_PLAN")
     export EDGEAI_TASK2B_PLAN
 fi
-if [[ -n ${EDGEAI_TASK2B_PLAN:-} || -n ${EDGEAI_TARGETS:-} || ${EDGEAI_TARGET_COUNT:-0} != 0 ]]; then
+if [[ $arena == rooms_* || -n ${EDGEAI_TASK2B_PLAN:-} || -n ${EDGEAI_TARGETS:-} || ${EDGEAI_TARGET_COUNT:-0} != 0 ]]; then
     arena_suffix=''
     [[ $arena == simple ]] || arena_suffix="_$arena"
+    [[ $arena != rooms_* ]] || arena_suffix="_rooms"
     cooperative_default=false
     [[ $arena == simple ]] || cooperative_default=true
     python3 - "$PROJECT_ROOT" "$arena_suffix" "${EDGEAI_COOPERATIVE_RESCUE:-$cooperative_default}" <<'TARGET_CHECK'
@@ -197,9 +201,9 @@ if [[ -z ${EDGEAI_SESSION_DIR:-} || ${EDGEAI_MANAGED_SESSION:-false} == true ]];
     trap 'exit 130' INT
     trap 'exit 143' TERM
     bash "$PROJECT_ROOT/scripts/ros/with-ros-env.sh" \
-        bash "$check_dir/run-open-source-exploration.sh" "$duration" \
+        bash "$check_dir/run-autonomous-mission.sh" "$duration" \
         "${map_basename:-$EDGEAI_SESSION_DIR/map}" "$controller" "$arena" rectangle
     exit 0
 fi
 exec bash "$PROJECT_ROOT/scripts/ros/with-ros-env.sh" \
-    bash "$check_dir/run-open-source-exploration.sh" "$duration" "$map_basename" "$controller" "$arena" rectangle
+    bash "$check_dir/run-autonomous-mission.sh" "$duration" "$map_basename" "$controller" "$arena" rectangle

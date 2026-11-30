@@ -1,6 +1,6 @@
 # 局部控制器固定点测试
 
-测试入口：设置 `EDGEAI_TURN_TEST=true EDGEAI_MOTION_TEST=points`，通过 `scripts/simulation/run-open-source-exploration.sh` 启动中期 rectangle/DWB 场景。保持 Gazebo、RViz、车身碰撞检查和碰撞监视器开启，测试脚本为 `tests/exploration/navigation_point_check.py`。本轮不启动前沿探索，所有点通过统一仲裁器导航。
+测试入口：设置 `EDGEAI_TURN_TEST=true EDGEAI_MOTION_TEST=points`，通过 `scripts/simulation/run-autonomous-mission.sh` 启动中期 rectangle/DWB 场景。保持 Gazebo、RViz、车身碰撞检查和碰撞监视器开启，测试脚本为 `tests/exploration/navigation_point_check.py`。本轮不启动前沿探索，所有点通过统一仲裁器导航。
 
 默认测试六个点：普通接近、20 cm短步、大角度转向、返回、指定朝向、救援停车。普通点故意发送明显不同的目标yaw，验证不会要求末端对准。位置容差保持6 cm，救援为10 cm；结果中的误差独立读取TF计算，另留2 cm测量余量作为测试断言边界。输出 `turn-result.json`（沿用运动测试入口命名）、`point-trace.json`，后者记录位姿、速度链和里程计速度。
 

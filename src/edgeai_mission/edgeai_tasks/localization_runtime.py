@@ -63,7 +63,6 @@ class LocalizationRuntime(Node):
             self.joint_mapping=self.joint_mapping or bool(json.loads(mission_config.read_text()).get('joint_mapping',False))
         margin=float(config.get('settle_margin_s',0.))
         if not math.isfinite(margin) or margin<0:raise ValueError('Invalid settle_margin_s')
-        validate_preplan_recovery(config.get('preplan_recovery',{}))
         self.buffer=Buffer();self.listener=TransformListener(self.buffer,self)
         self.odom={};self.scan={};self.localization={};self.states={}
         self.scan_history={ns:deque(maxlen=10) for ns in self.localization_namespaces};self.scan_matches={}
@@ -75,7 +74,7 @@ class LocalizationRuntime(Node):
         self.state_pub=self.create_publisher(String,'/cooperative_rescue/state',
             QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.initial_pubs={};self.nav={};self.plan={};self.spin={};self.manual={};self.stop={}
-        self.escape={};self.backup={};self.preplan_blocked={};self.preplan_recovery_history={}
+        self.escape={};self.unchecked_escape={};self.backup={};self.preplan_blocked={};self.preplan_recovery_history={}
         self.peer_poses_enabled=False;self.peer_pubs={}
         for ns in self.localization_namespaces:
             topic=lambda name:'/'+(ns+'/' if ns else '')+name
@@ -95,6 +94,7 @@ class LocalizationRuntime(Node):
             self.plan[ns]=ActionClient(self,ComputePathToPose,topic('navigation_backend/compute_path_to_pose'))
             self.spin[ns]=ActionClient(self,Spin,topic('navigation_backend/spin'))
             self.escape[ns]=ActionClient(self,DriveOnHeading,topic('navigation_backend/escape_occupied'))
+            self.unchecked_escape[ns]=ActionClient(self,DriveOnHeading,topic('navigation_backend/escape_occupied_unchecked'))
             self.backup[ns]=ActionClient(self,BackUp,topic('navigation_backend/backup'))
             if not hasattr(self,'advance'):self.advance={}
             self.advance[ns]=ActionClient(self,DriveOnHeading,topic('navigation_backend/drive_on_heading'))
@@ -149,7 +149,7 @@ class LocalizationRuntime(Node):
         self.localizing=False;self.nomotion_timer.cancel()
         for subscription in self.initialization_subscriptions:self.destroy_subscription(subscription)
         self.initialization_subscriptions.clear()
-        for group in (self.nav,self.plan,self.spin,self.escape,self.backup,self.advance):
+        for group in (self.nav,self.plan,self.spin,self.escape,self.unchecked_escape,self.backup,self.advance):
             for client in group.values():client.destroy()
             group.clear()
         for group in (self.manual,self.stop,self.nomotion):
@@ -327,7 +327,11 @@ class LocalizationRuntime(Node):
 
     def action(self,client,request,timeout):
         self.wait(client.server_is_ready,15.,True)
-        sent=client.send_goal_async(request);self.wait(sent.done,10.,True)
+        sent=client.send_goal_async(request)
+        try:self.wait(sent.done,10.,True)
+        except RuntimeError as cause:
+            error=RuntimeError('Cooperative action acceptance unconfirmed');error.category='fatal'
+            raise error from cause
         handle=sent.result()
         if not handle.accepted:raise RuntimeError('Cooperative action rejected')
         self.handles.append(handle)
@@ -336,7 +340,9 @@ class LocalizationRuntime(Node):
         except BaseException:
             canceled=handle.cancel_goal_async()
             old_deadline=self.deadline;self.deadline=max(self.deadline,time.monotonic()+8.)
-            try:self.wait(lambda:canceled.done() and result.done(),8.)
+            try:
+                self.wait(lambda:canceled.done() and result.done(),8.)
+                self.handles.remove(handle)
             finally:self.deadline=old_deadline
             raise
         self.handles.remove(handle)
@@ -379,7 +385,7 @@ class LocalizationRuntime(Node):
             launch_args.append('reuse_robot2_navigation:=true')
         if single:launch_args.append('enable_robot2:=false')
         if getattr(self,'defer_localization_initialization',False):launch_args.append('localization_autostart:=false')
-        self.process=subprocess.Popen(['ros2','launch','edgeai_navigation','cooperative_navigation.launch.py',
+        self.process=subprocess.Popen(['ros2','launch','edgeai_navigation','fleet_localization.launch.py',
             *launch_args],stdout=self.log,stderr=subprocess.STDOUT,start_new_session=True)
         if getattr(self,'mission_localization',False):
             # Let the parent coordinator clean up this owned launch group even

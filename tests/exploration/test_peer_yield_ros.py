@@ -143,7 +143,7 @@ class PeerYieldROS(unittest.TestCase):
                         (Path(tmp)/'nav2-runtime.yaml').write_text(yaml.safe_dump({
                             'local_costmap':{'local_costmap':{'ros__parameters':{}}},
                             'bt_navigator':{'ros__parameters':{'robot_base_frame':frame}}}))
-                        paths=managed_trees(ROOT/'src/edgeai_navigation/config/behavior_trees/explore_recovery.xml',tmp,namespace)
+                        paths=managed_trees(ROOT/'src/edgeai_navigation/config/behavior_trees/navigate_with_recovery.xml',tmp,namespace)
                         for path in paths.values():
                             endpoint=ET.parse(path).find('.//NavigateToPose').get('server_name')
                             client=ActionClient(node,NavigateToPose,endpoint)

@@ -65,7 +65,10 @@ class FleetSearchUnits(ExplorationUnits):
         from sensor_msgs.msg import CameraInfo
         from std_msgs.msg import String
         from nav2_msgs.action import NavigateToPose, Spin
-        settings = yaml.safe_load((Path(c['directory'])/'rescue-config.yaml').read_text())
+        directory = Path(c['directory'])
+        settings_path = directory/'target-search-config.yaml'
+        if not settings_path.is_file():settings_path = directory/'rescue-config.yaml'
+        settings = yaml.safe_load(settings_path.read_text())
         merged = dict(c, exploration_timeout_s=settings['wall_timeout_s'],
                       exploration_assignment=dict(c.get('exploration_assignment', {}), **c.get('search_assignment', {})))
         super().__init__(merged)

@@ -4,6 +4,7 @@
 #include <optional>
 #include <set>
 #include "behaviortree_cpp/bt_factory.h"
+#include "behaviortree_cpp/decorator_node.h"
 #include "geometry_msgs/msg/polygon_stamped.hpp"
 #include "nav2_msgs/msg/costmap.hpp"
 #include "nav2_behavior_tree/bt_utils.hpp"
@@ -21,6 +22,65 @@
 
 namespace edgeai_navigation
 {
+class PublishActivePath : public BT::DecoratorNode
+{
+  using Path = nav_msgs::msg::Path;
+public:
+  PublishActivePath(const std::string & name, const BT::NodeConfig & config)
+  : BT::DecoratorNode(name, config), node_(config.blackboard->get<rclcpp::Node::SharedPtr>("node"))
+  {
+    const std::string ns = node_->get_namespace();
+    if (ns != "/") {
+      publisher_ = node_->create_publisher<Path>("/cooperative_rescue/active_path" + ns, 1);
+    }
+  }
+  static BT::PortsList providedPorts() {return {BT::InputPort<Path>("path")};}
+
+  BT::NodeStatus tick() override
+  {
+    setStatus(BT::NodeStatus::RUNNING);
+    const auto result = child_node_->executeTick();
+    if (result != BT::NodeStatus::RUNNING) {
+      clearPath();
+      resetChild();
+      return result;
+    }
+    if (publisher_ && publisher_->get_subscription_count() > 0) {
+      const auto now = node_->now();
+      if (!published_ || now < *published_ || (now - *published_).seconds() >= 1.0) {
+        Path path;
+        if (getInput("path", path) && !path.poses.empty()) {
+          path.header.stamp = now;
+          publisher_->publish(path);
+          published_ = now;
+        }
+      }
+    }
+    return result;
+  }
+
+  void halt() override
+  {
+    clearPath();
+    BT::DecoratorNode::halt();
+  }
+
+private:
+  void clearPath()
+  {
+    if (published_) {
+      Path empty;
+      empty.header.stamp = node_->now();
+      publisher_->publish(empty);
+      published_.reset();
+    }
+  }
+
+  rclcpp::Node::SharedPtr node_;
+  rclcpp::Publisher<Path>::SharedPtr publisher_;
+  std::optional<rclcpp::Time> published_;
+};
+
 class InvalidatePath : public BT::SyncActionNode
 {
 public:
@@ -168,12 +228,10 @@ public:
       }
       const bool reference = rpp_current && rpp_.value("frame", "") == map_->header.frame_id &&
         rpp_.contains("carrot_x") && rpp_.contains("carrot_y");
-      const bool occupied = !poseFree(grid, body, pose);
-      const auto overlap = occupied ? occupiedOverlap(grid, body, pose) : OccupancyOverlap{};
-      if (occupied && (actual_.size() < 3 || !overlap.valid)) {
-        RCLCPP_WARN(node_->get_logger(), "RECOVERY_NO_SAFE_MOTION: %s",
-          actual_.size() < 3 ? "actual footprint unavailable" :
-          "footprint intersects unknown cells or map boundary");
+      const auto overlap = occupiedOverlap(grid, body, pose);
+      const bool occupied = recoveryStartOccupied(grid, body, pose, overlap);
+      if (occupied && actual_.size() < 3) {
+        RCLCPP_WARN(node_->get_logger(), "RECOVERY_NO_SAFE_MOTION: actual footprint unavailable");
         return BT::NodeStatus::FAILURE;
       }
       const auto planner_error = getInput<uint16_t>("planner_error");
@@ -205,6 +263,21 @@ public:
           (motion.kind == "backup" ? .01 : 0.0) + std::abs(motion.amount) * .01;
         if (!best || (connection && !best_connection) || (connection == best_connection && score > best_score)) {
           best = motion; best_score = score; best_connection = connection;
+        }
+      }
+      bool simulated = false;
+      node_->get_parameter("use_sim_time", simulated);
+      if (!best && occupied_start && simulated) {
+        for (const auto & motion : candidates) {
+          if (motion.kind == "spin") {continue;}
+          const double signed_distance = motion.kind == "backup" ? -motion.amount : motion.amount;
+          const RecoveryMotion attempt{"unchecked", signed_distance};
+          if (history_.tried(pose, attempt)) {continue;}
+          history_.add(pose, attempt);
+          setOutput("kind", std::string("unchecked"));
+          setOutput("distance", signed_distance);
+          setOutput("angle", 0.0);
+          return BT::NodeStatus::SUCCESS;
         }
       }
       if (!best) {
@@ -261,6 +334,7 @@ private:
 BT_REGISTER_NODES(factory)
 {
   factory.registerNodeType<edgeai_navigation::InvalidatePath>("InvalidatePath");
+  factory.registerNodeType<edgeai_navigation::PublishActivePath>("PublishActivePath");
   factory.registerNodeType<edgeai_navigation::PathNearRobot>("PathNearRobot");
   factory.registerNodeType<edgeai_navigation::PlannerStartOccupied>("PlannerStartOccupied");
   factory.registerNodeType<edgeai_navigation::SelectRecovery>("SelectRecovery");

@@ -33,7 +33,7 @@ HELP
         if [[ $command == navigation ]]; then export EDGEAI_NAVIGATION_TEST=true EDGEAI_COOPERATIVE_RESCUE=false; fi
         options=()
         if [[ $command == check ]]; then options+=(--check); fi
-        exec bash scripts/simulation/start-autonomous-exploration.sh "${options[@]}" "$@"
+        exec bash scripts/simulation/start-autonomous-mission.sh "${options[@]}" "$@"
         ;;
     test) exec bash scripts/testing/run-tests.sh "$@" ;;
     cooperative) exec bash scripts/simulation/start-cooperative-test.sh "$@" ;;

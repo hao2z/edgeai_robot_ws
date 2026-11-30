@@ -74,7 +74,7 @@ for registration in (root/'runtime').glob('exploration-*.json'):
         try:
             return (Path(f'/proc/{pid}/stat').read_text().split()[21] == record['start_ticks']
                     and any(name in Path(f'/proc/{pid}/cmdline').read_bytes() for name in
-                            (b'run-open-source-exploration.sh',b'cooperative_truth_test.py')))
+                            (b'run-autonomous-mission.sh',b'run-open-source-exploration.sh',b'cooperative_truth_test.py')))
         except FileNotFoundError:
             return False
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Concurrent C1 navigation and rescue checks using mission-owned localization."""
+"""Cooperative target rescue using mission-owned localization."""
 import argparse
 import json
 import math
@@ -11,10 +11,12 @@ import rclpy
 from rclpy.time import Time
 from nav2_msgs.action import NavigateToPose, ComputePathToPose, Spin, DriveOnHeading, BackUp
 from nav2_msgs.srv import GetCostmap
+from std_srvs.srv import Trigger
 from tf2_ros import TransformException
 import yaml
 
-from edgeai_tasks.cooperative_policy import relative, parking_pairs, JointDwell, rescue_yaw_error, path_clear_of_peer
+from edgeai_tasks.cooperative_policy import relative, parking_pairs, JointDwell, rescue_yaw_error, path_clear_of_peer, separated
+from edgeai_tasks.fleet_assignment import ROBOTS, distance, nearest_robots, rescue_approach_score
 from edgeai_nav.fleet_config import parking_geometry
 
 
@@ -27,8 +29,9 @@ from edgeai_tasks.localization_runtime import LocalizationRuntime,pose_value,val
 
 class CooperativeRescue(LocalizationRuntime):
     def __init__(self,directory,config,*,node_name='cooperative_rescue'):
+        validate_preplan_recovery(config.get('preplan_recovery',{}))
         super().__init__(directory,config,node_name=node_name)
-        # C1 consumes prepared localization; it never starts or stops AMCL.
+        # Use the localization prepared by the mission coordinator.
         self.peer_pubs={}
 
     def handover(self):
@@ -175,67 +178,146 @@ class CooperativeRescue(LocalizationRuntime):
 
 
     def recover_preplan_start(self):
-        from edgeai_tasks.rescue_alignment import save_collision
         settings=self.c.get('preplan_recovery',{})
         if not settings.get('enabled',False) or not self.preplan_blocked:
             raise PreplanStartOccupied('Preplan start recovery disabled or no blocked robot')
         for ns in self.preplan_blocked:
-            history=self.preplan_recovery_history.setdefault(ns,[])
-            moved=False
-            for index,motion in enumerate(settings['motions']):
-                if index in history:continue
-                history.append(index)
-                before=self.tf_pose((ns+'/' if ns else '')+'base_footprint')
-                kind=motion['kind']
-                if kind=='spin':
-                    request=Spin.Goal();request.target_yaw=float(motion['angle_rad']);client=self.spin[ns]
+            if self.local_start_occupied(ns):
+                candidates=[(i,m) for i,m in enumerate(settings['motions']) if m['kind']=='escape']
+                overlap=self.overlap_escape_candidates(ns)
+                if overlap is not None:
+                    candidates,fixed=overlap
                 else:
-                    request=BackUp.Goal() if kind=='backup' else DriveOnHeading.Goal()
-                    request.target.x=float(motion['distance_m']);request.speed=float(settings['speed_mps'])
-                    client=self.backup[ns] if kind=='backup' else self.escape[ns] if kind=='escape' else self.advance[ns]
-                request.time_allowance=rclpy.duration.Duration(seconds=float(settings['time_allowance_s'])).to_msg()
-                self.event('PREPLAN_RECOVERY_STARTED',robot=ns or 'robot1',motion=motion,attempt=len(history))
-                try:terminal=self.action(client,request,float(settings['action_timeout_s']))
-                except RuntimeError as error:
-                    raise PreplanStartOccupied('Preplan recovery did not complete: '+str(error)) from error
-                if terminal.status==5:
-                    error=RuntimeError('Preplan recovery canceled externally');error.category='fatal';raise error
-                after=self.tf_pose((ns+'/' if ns else '')+'base_footprint')
-                distance=math.dist(before[:2],after[:2]);angle=abs(math.remainder(after[2]-before[2],2*math.pi))
-                moved=(terminal.status==4 and terminal.result.error_code==0 and
-                       (distance>=settings['min_progress_m'] or angle>=settings['min_progress_rad']))
-                self.event('PREPLAN_RECOVERY_RESULT',robot=ns or 'robot1',status=terminal.status,
-                           error=terminal.result.error_code,distance_m=distance,angle_rad=angle,progress=moved)
-                action=Spin if kind=='spin' else BackUp if kind=='backup' else DriveOnHeading
-                if terminal.result.error_code==action.Result.COLLISION_AHEAD:
-                    amount=motion['angle_rad'] if kind=='spin' else motion['distance_m']
-                    save_collision(self,ns or 'robot1','preplan_'+kind,amount,terminal.result.error_code)
-                if moved:break
-            if not moved:raise PreplanStartOccupied(f'{ns or "robot1"}: no remaining safe preplan recovery with progress')
+                    fixed=None
+                self.event('PREPLAN_OCCUPIED_ESCAPE',robot=ns)
+                moved=self.try_preplan_recovery(ns,candidates,fixed_pose=fixed)
+            else:
+                # The global map can report a blocked start while the local
+                # footprint is clear. Keep the normal movement choices then.
+                fixed=None
+                candidates=[(i,m) for i,m in enumerate(settings['motions']) if m['kind']!='escape']
+                moved=self.try_preplan_recovery(ns,candidates)
+            if not moved and self.unchecked_escape[ns].server_is_ready() and self.get_parameter('use_sim_time').value:
+                unchecked=[(~i,dict(motion,kind='unchecked_escape')) for i,motion in candidates if 'distance_m' in motion]
+                moved=self.try_preplan_recovery(ns,unchecked,fixed_pose=fixed)
+            if not moved:
+                raise PreplanStartOccupied(f'{ns}: no remaining safe preplan recovery with progress')
         self.preplan_blocked={}
 
+    def local_start_occupied(self,robot):
+        client=self.create_client(Trigger,f'/{robot}/escape_occupied/start_occupancy')
+        try:
+            reply=self.service(client,Trigger.Request(),1.)
+        except RuntimeError as error:
+            raise PreplanStartOccupied(f'{robot}: recovery occupancy unavailable: {error}') from error
+        finally:
+            self.destroy_client(client)
+        if reply.message=='Footprint intersects unknown cells or map boundary':return True
+        if reply.message not in ('occupied','clear'):
+            raise PreplanStartOccupied(f'{robot}: invalid recovery occupancy status')
+        return reply.message=='occupied'
 
-    def select_parking_pair(self,locked=None,excluded=None,settled=()):
+    def recover_peer_overlap(self,requester):
+        settings=self.c.get('preplan_recovery',{})
+        if requester not in self.preplan_blocked or not settings.get('enabled',False):
+            return False
+        peer='robot2' if requester=='robot1' else 'robot1'
+        if self.states.get(peer,{}).get('phase')!='IDLE':
+            return False
+        if self.handles:
+            error=RuntimeError('Previous recovery action terminal unconfirmed');error.category='fatal';raise error
+        overlap=self.overlap_escape_candidates(peer)
+        if overlap is None:
+            return False
+        candidates,fixed=overlap
+        self.event('PEER_OVERLAP_RECOVERY',requester=requester,robot=peer)
+        return self.try_preplan_recovery(peer,candidates,fixed_pose=fixed)
+
+    def overlap_escape_candidates(self,robot):
+        other='robot2' if robot=='robot1' else 'robot1'
+        try:
+            fixed=self.tf_pose(other+'/base_footprint')
+            start=self.tf_pose(robot+'/base_footprint')
+        except TransformException:
+            return None
+        if separated(fixed,start,self.footprint,self.c.get('footprint_padding_m',.01)):
+            return None
+        # Ordinary Nav2 recovery actions require clearance at the starting pose.
+        # OccupiedEscape instead compares the swept motion with the existing overlap.
+        projection=(start[0]-fixed[0])*math.cos(start[2])+(start[1]-fixed[1])*math.sin(start[2])
+        candidates=[(i,m) for i,m in enumerate(self.c['preplan_recovery']['motions']) if m['kind']=='escape']
+        candidates.sort(key=lambda entry:projection*entry[1]['distance_m']<0)
+        return candidates,fixed
+
+    def try_preplan_recovery(self,ns,candidates,fixed_pose=None):
+        from edgeai_tasks.rescue_alignment import save_collision
+        settings=self.c['preplan_recovery']
+        history=self.preplan_recovery_history.setdefault(ns,[])
+        for index,motion in candidates:
+            if index in history:continue
+            history.append(index)
+            before=self.tf_pose((ns+'/' if ns else '')+'base_footprint')
+            kind=motion['kind']
+            if kind=='spin':
+                request=Spin.Goal();request.target_yaw=float(motion['angle_rad']);client=self.spin[ns]
+            else:
+                request=BackUp.Goal() if kind=='backup' else DriveOnHeading.Goal()
+                request.target.x=float(motion['distance_m']);request.speed=float(settings['speed_mps'])
+                client={'backup':self.backup,'escape':self.escape,
+                        'unchecked_escape':self.unchecked_escape,'forward':self.advance}[kind][ns]
+            request.time_allowance=rclpy.duration.Duration(seconds=float(settings['time_allowance_s'])).to_msg()
+            self.event('PREPLAN_RECOVERY_STARTED',robot=ns or 'robot1',motion=motion,attempt=len(history))
+            try:terminal=self.action(client,request,float(settings['action_timeout_s']))
+            except RuntimeError as cause:
+                if getattr(cause,'category','')=='fatal':raise
+                if self.handles:
+                    error=RuntimeError('Recovery action terminal unconfirmed');error.category='fatal'
+                    raise error from cause
+                raise PreplanStartOccupied('Preplan recovery did not complete: '+str(cause)) from cause
+            if terminal.status==5:
+                error=RuntimeError('Preplan recovery canceled externally');error.category='fatal';raise error
+            after=self.tf_pose((ns+'/' if ns else '')+'base_footprint')
+            distance=math.dist(before[:2],after[:2]);angle=abs(math.remainder(after[2]-before[2],2*math.pi))
+            moved=(terminal.status==4 and terminal.result.error_code==0 and
+                   (distance>=settings['min_progress_m'] or angle>=settings['min_progress_rad']))
+            if fixed_pose is not None and terminal.status in (4,6):
+                # A stopped escape can still have opened space. Replanning
+                # verifies the new start before dispatch.
+                moved=(distance>=settings['min_progress_m'] and
+                       math.dist(after[:2],fixed_pose[:2])>math.dist(before[:2],fixed_pose[:2])+.002)
+            self.event('PREPLAN_RECOVERY_RESULT',robot=ns or 'robot1',status=terminal.status,
+                       error=terminal.result.error_code,distance_m=distance,angle_rad=angle,progress=moved)
+            action=Spin if kind=='spin' else BackUp if kind=='backup' else DriveOnHeading
+            if terminal.result.error_code==(action.Result.UNKNOWN if kind=='escape' else action.Result.COLLISION_AHEAD):
+                amount=motion['angle_rad'] if kind=='spin' else motion['distance_m']
+                save_collision(self,ns or 'robot1','preplan_'+kind,amount,terminal.result.error_code)
+            if moved:return True
+        return False
+
+    def select_parking_pair(self,locked=None,excluded=None,settled=(),*,verify_route=True):
+        self.parking_preplan_candidate=False
         self.preplan_blocked={}
         self.parking_route_failures=[]
         pairs=parking_pairs(self.map,self.target,self.footprint,self.c)
-        robots=('robot1','robot2')
-        poses={ns:self.tf_pose((ns+'/' if ns else '')+'base_footprint') for ns in robots}
+        robots=ROBOTS
+        poses={ns:self.tf_pose(ns+'/base_footprint') for ns in robots}
+        positions={ns:dict(x=p[0],y=p[1]) for ns,p in poses.items()}
+        self.rescue_dispatch_order=nearest_robots(positions,self.target,2)
         settled=set(settled)
         # Candidate generation is unordered. Test both robot assignments.
         pairs=[p for a,b in pairs for p in ((a,b),(b,a))]
         if excluded:
             pairs=[pair for pair in pairs if not any(
                 math.dist(pair[i][:2],old[:2])<.04
-                for i,ns in enumerate(('robot1','robot2')) for old in excluded.get(ns,[]))]
+                for i,ns in enumerate(robots) for old in excluded.get(ns,[]))]
         if locked:
-            from edgeai_tasks.cooperative_policy import footprint_clear,separated
+            from edgeai_tasks.cooperative_policy import footprint_clear
             constrained=[]
             for pair in pairs:
                 pair=[list(p) for p in pair]
-                if any(math.dist(pair[i][:2],pose[:2])>.10 for i,ns in enumerate(('robot1','robot2'))
+                if any(math.dist(pair[i][:2],pose[:2])>.10 for i,ns in enumerate(robots)
                        for key,pose in locked.items() if ns==key):continue
-                for i,ns in enumerate(('robot1','robot2')):
+                for i,ns in enumerate(robots):
                     if ns in locked:pair[i]=list(locked[ns])
                 if (all(footprint_clear(self.map,p,self.footprint,self.c.get('footprint_padding_m',.01)) for p in pair) and
                     math.dist(pair[0][:2],pair[1][:2])>=self.c['min_separation_m'] and
@@ -243,7 +325,15 @@ class CooperativeRescue(LocalizationRuntime):
                     constrained.append(pair)
             pairs=constrained
         # Reachability is checked through each robot's native planner before dispatch.
-        pairs.sort(key=lambda pair:sum(math.dist(poses[ns][:2],p[:2]) for ns,p in zip(robots,pair)))
+        pairs.sort(key=lambda pair:rescue_approach_score([
+            distance(positions[ns],dict(x=p[0],y=p[1])) for ns,p in zip(robots,pair)]))
+        if not verify_route:
+            if not pairs:raise ValueError('No footprint-safe cooperative parking pair')
+            selected=pairs[0]
+            self.event('PARKING_SELECTED_WITHOUT_PREPLAN',target_id=self.target['id'],goals=selected,
+                       robots=list(robots),dispatch_order=self.rescue_dispatch_order)
+            return selected
+        self.parking_preplan_candidate=bool(pairs)
         selected=None
         margin=float(self.c.get('parking_peer_clearance_m',self.c.get('parked_peer_clearance_m',.05)))
         if not math.isfinite(margin) or margin<0:raise ValueError('Invalid cooperative parking clearance')
@@ -277,7 +367,9 @@ class CooperativeRescue(LocalizationRuntime):
                     okay=False;break
             if okay:selected=pair;break
         if selected is None:raise RuntimeError('No verified cooperative parking pair with peer occupancy')
-        self.event('PARKING_SELECTED',target_id=self.target['id'],goals=selected)
+        self.parking_preplan_candidate=False
+        self.event('PARKING_SELECTED',target_id=self.target['id'],goals=selected,
+                   robots=list(robots),dispatch_order=self.rescue_dispatch_order)
         return selected
 
 
@@ -375,7 +467,7 @@ class CooperativeRescue(LocalizationRuntime):
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--directory',required=True);parser.add_argument('--config',required=True)
-    parser.add_argument('--static-test',action='store_true',help='Use prepared static map and target coordinates; skip S1/SLAM handover')
+    parser.add_argument('--static-test',action='store_true',help='Use prepared static map and target coordinates; skip mission localization handover')
     args,ros_args=parser.parse_known_args();rclpy.init(args=ros_args)
     node=CooperativeRescue(args.directory,yaml.safe_load(Path(args.config).read_text()))
     node.static_test=args.static_test

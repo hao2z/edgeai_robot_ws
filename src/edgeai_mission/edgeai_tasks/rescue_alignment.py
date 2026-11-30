@@ -131,7 +131,7 @@ def recover_spin(node, robot, record, attempts, run, backup, advance, escape):
         record['recovery'].append(dict(kind=kind,distance_m=distance,status=terminal.status,error_code=code))
         if terminal.status not in (GoalStatus.STATUS_SUCCEEDED,GoalStatus.STATUS_ABORTED):
             raise RuntimeError('Rescue spin recovery ended unexpectedly')
-        if code==action.Result.COLLISION_AHEAD:
+        if code==(action.Result.UNKNOWN if kind=='escape' else action.Result.COLLISION_AHEAD):
             save_collision(node,robot,kind,distance,code)
         try:moved=math.dist(before,position())>=.01
         except TransformException:return False
@@ -200,7 +200,7 @@ def adjust(node, goal, measurement):
 
 
 def adjust_joint(units):
-    """One bounded S1-style correction, then recheck BOTH robots in the tree."""
+    """One bounded single-robot correction, then recheck BOTH robots in the tree."""
     n=units.node;units.check_owner()
     now=n.now()
     if units.alignment_started is None:units.alignment_started=now

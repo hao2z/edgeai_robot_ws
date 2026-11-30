@@ -61,12 +61,12 @@ class LocalizationLifecycleROS(unittest.TestCase):
                 for ns in namespaces:
                     config=namespaced_config(nav,ns)
                     ((directory/'robot2' if ns=='robot2' else directory)/'nav2-runtime.yaml').write_text(yaml.safe_dump(config))
-                config=yaml.safe_load((ROOT/'src/edgeai_navigation/config/cooperative_rescue.yaml').read_text())
+                config=yaml.safe_load((ROOT/'src/edgeai_mission/config/fleet_localization.yaml').read_text())
                 config['localization_namespaces']=list(namespaces)
                 node=LocalizationRuntime(directory,config,node_name='localization_lifecycle_probe')
                 node.deadline=time.monotonic()+70.
                 with (directory/'launch.log').open('w+') as log:
-                    node.process=subprocess.Popen(['ros2','launch','edgeai_navigation','cooperative_navigation.launch.py',
+                    node.process=subprocess.Popen(['ros2','launch','edgeai_navigation','fleet_localization.launch.py',
                         'directory:='+str(directory),'reuse_robot2_navigation:=true','localization_autostart:=false',
                         'enable_robot2:='+str(len(namespaces)>1).lower()],
                         env=dict(os.environ,ROS_DOMAIN_ID=str(domain)),stdout=log,stderr=log,start_new_session=True)

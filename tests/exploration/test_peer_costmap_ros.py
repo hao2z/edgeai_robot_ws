@@ -49,7 +49,7 @@ class PeerCostmapROS(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as directory:
                 path=Path(directory)/'nav.yaml'
-                config=yaml.safe_load((ROOT/'src/edgeai_navigation/config/nav2_exploration_rectangle.yaml').read_text())
+                config=yaml.safe_load((ROOT/'src/edgeai_navigation/config/nav2_common.yaml').read_text())
                 cost=config['global_costmap']['global_costmap']['ros__parameters']
                 cost.update(use_sim_time=False,global_frame='map',robot_base_frame='base_footprint',
                             plugins=['inflation_layer'],rolling_window=False,track_unknown_space=False,

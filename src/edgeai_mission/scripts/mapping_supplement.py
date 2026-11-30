@@ -73,7 +73,10 @@ def run(step, c):
     from tf2_ros import TransformException
 
     directory=Path(c['directory'])
-    settings=yaml.safe_load((directory/'rescue-config.yaml').read_text())
+    settings_path=directory/'target-search-config.yaml'
+    if not settings_path.is_file():settings_path=directory/'rescue-config.yaml'
+    settings=yaml.safe_load(settings_path.read_text())
+    settings['max_data_age_s']=c.get('mapping',{}).get('max_data_age_s',.5)
     settings['wall_timeout_s']=c.get('mapping',{}).get('reposition_timeout_s',60.)+20.
     settings['search_frustum']={'enabled':False}
     settings['search_suspects']={'enabled':False}

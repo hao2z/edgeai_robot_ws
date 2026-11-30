@@ -18,6 +18,14 @@ def distance(a, b):
     return math.hypot(a['x']-b['x'], a['y']-b['y'])
 
 
+def nearest_robots(poses, goal, count):
+    return sorted(poses, key=lambda robot: (distance(poses[robot], goal), robot))[:count]
+
+
+def rescue_approach_score(costs):
+    return -len(costs), max(costs, default=0.), sum(costs)
+
+
 def frontier_distance(a, b):
     if 'frontier_anchor' in a and 'frontier_anchor' in b:
         return distance(a['frontier_anchor'], b['frontier_anchor'])
@@ -140,7 +148,7 @@ class AssignmentPolicy:
         def visit(index, selected, costs):
             nonlocal best, best_score
             if index == len(robots):
-                score = (-len(selected), max(costs, default=0.), sum(costs))
+                score = rescue_approach_score(costs)
                 if score < best_score:
                     best, best_score = dict(selected), score
                 return

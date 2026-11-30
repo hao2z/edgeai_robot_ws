@@ -70,7 +70,7 @@ class StatusROS(unittest.TestCase):
                     event = TransitionEvent()
                     event.goal_state.id = State.PRIMARY_STATE_ACTIVE
                     transition.publish(event)
-                    mission.publish(String(data='{"phase":"TASK_FEEDBACK","task":"c1","unit":"poll_navigation"}'))
+                    mission.publish(String(data='{"phase":"TASK_FEEDBACK","task":"cooperative_rescue","unit":"poll_navigation"}'))
                     for publisher, stamp in [(root_path, 11), (peer_path, 12)]:
                         msg = NavPath()
                         msg.header.stamp.sec = stamp

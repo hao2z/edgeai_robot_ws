@@ -1,0 +1,7 @@
+# 双车导航中，按对方实时位姿标记车身。padding 由公共 Nav2 车身配置派生。
+enabled: true
+max_age_s: 0.5  # 位姿过期后撤下车身和路线代价
+global_body_range_m: 1.5  # 两车距离超过此值后撤下全局车身标记；0 表示不限距离
+global_path_length_m: 2.0  # 从对方当前位置沿执行路线向前，代价衰减至 0
+global_path_radius_m: 0.25  # 路线软代价带半宽，单位 m
+global_path_cost: 45  # 路线中心最大软代价；0 关闭该代价

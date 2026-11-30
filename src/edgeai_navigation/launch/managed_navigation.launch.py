@@ -16,7 +16,7 @@ def setup(context):
     backend="/"+namespace+"/navigation_backend/" if namespace else "/navigation_backend/"
     names = ('navigate_to_pose', 'navigate_through_poses', 'follow_waypoints',
              'follow_path', 'compute_path_to_pose', 'compute_path_through_poses',
-             'spin', 'backup', 'drive_on_heading', 'escape_occupied', 'wait', 'assisted_teleop',
+             'spin', 'backup', 'drive_on_heading', 'escape_occupied', 'escape_occupied_unchecked', 'wait', 'assisted_teleop',
              'dock_robot', 'undock_robot', 'goal_pose')
     navigation = Path(get_package_share_directory('nav2_bringup'))/'launch/navigation_launch.py'
     params_file = LaunchConfiguration('params_file').perform(context)

@@ -140,7 +140,7 @@ class ExplorationUnits:
         self.subscriptions.append(self.node.create_subscription(
             OccupancyGrid, '/map', self._map, qos))
         status_root = {'explore':'/exploration', 'find_targets':'/target_search',
-                       's1':'/single_rescue'}[self.task_name]
+                       'single_rescue':'/single_rescue', 'fleet_rescue':'/single_rescue'}[self.task_name]
         self.publisher = self.node.create_publisher(String, status_root+'/task_state', qos)
         self.status_publisher = self.node.create_publisher(String, status_root+'/fleet_status', qos)
         self.status_timer = self.node.create_timer(1., self.publish_fleet_status)

@@ -27,7 +27,7 @@ class NavigationConfig(unittest.TestCase):
                 self.assertTrue(scan['marking']);self.assertTrue(scan['clearing'])
 
     def test_common_config_has_no_controller_tuning(self):
-        common = yaml.safe_load((CONFIG/'nav2_exploration_rectangle.yaml').read_text())
+        common = yaml.safe_load((CONFIG/'nav2_common.yaml').read_text())
         self.assertNotIn('FollowPath', common['controller_server']['ros__parameters'])
         for controller in ('dwb', 'rpp', 'mppi'):
             config = load_navigation(CONFIG, controller)
@@ -52,8 +52,7 @@ class NavigationConfig(unittest.TestCase):
                 load_navigation(CONFIG, *args)
 
     def test_launcher_generates_all_profiles_without_starting_ros(self):
-        launcher = (ROOT/'scripts/simulation/run-open-source-exploration.sh').read_text()
-        code = launcher.split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+        generator = ROOT/'scripts/ros/prepare_navigation_runtime.py'
         cases = [(profile, controller, 'navfn')
                  for profile in ('rectangle', 'baseline', 'safe')
                  for controller in ('dwb', 'rpp', 'mppi')]
@@ -68,11 +67,12 @@ class NavigationConfig(unittest.TestCase):
             with self.subTest(profile=profile, controller=controller, planner=planner), tempfile.TemporaryDirectory() as tmp:
                 output = Path(tmp)/'nav2-runtime.yaml'
                 env = dict(os.environ, EDGEAI_CONTROLLER=controller, EDGEAI_NAV_PROFILE=profile,
-                           EDGEAI_GLOBAL_PLANNER=planner, EDGEAI_RESCUE_CONFIG=str(CONFIG/'normal_rescue.yaml'))
+                           EDGEAI_GLOBAL_PLANNER=planner,
+                           EDGEAI_RESCUE_CONFIG=str(ROOT/'src/edgeai_mission/config/single_rescue.yaml'))
                 for key in ('EDGEAI_MOTION_ABLATION', 'EDGEAI_POINT_TEST_PARAMS'):
                     env.pop(key, None)
-                subprocess.run([sys.executable, '-', str(CONFIG/'nav2_exploration_rectangle.yaml'), str(output)],
-                               input=code, text=True, env=env, check=True)
+                subprocess.run([sys.executable, str(generator), str(CONFIG/'nav2_common.yaml'), str(output)],
+                               env=env, check=True)
                 config = yaml.safe_load(output.read_text())
                 control = config['controller_server']['ros__parameters']
                 self.assertEqual(set(control['controller_plugins']),

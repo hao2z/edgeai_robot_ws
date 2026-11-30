@@ -11,7 +11,7 @@ def configure_lattice(config, resource_dir, smac_share):
     planner['lattice_filepath']=str(Path(smac_share).joinpath(*relative.parts[1:]))
     if not Path(planner['lattice_filepath']).is_file():
         raise ValueError('Official differential-drive lattice primitives are missing')
-    rectangle=yaml.safe_load((resource_dir/'nav2_exploration_rectangle.yaml').read_text())
+    rectangle=yaml.safe_load((resource_dir/'nav2_common.yaml').read_text())
     for section in ('local_costmap','global_costmap'):
         costmap=config[section][section]['ros__parameters']
         if abs(costmap['resolution']-.05)>1e-9:

@@ -61,9 +61,10 @@ bash edgeai.sh navigation
 | 18 m²门槛、补图次数 | `src/edgeai_mission/config/mapping.yaml` |
 | 前沿提取、过滤、观察 | `src/edgeai_exploration/config/frontier_exploration.yaml` |
 | 多朝向模式、数量、预算 | `src/edgeai_navigation/config/smac_lattice.yaml` |
-| RPP/Shim与公共速度边界 | `rpp_controller.yaml`、`nav2_exploration_rectangle.yaml`（navigation/config） |
-| S1与搜寻 | `src/edgeai_navigation/config/midterm_single_rescue.yaml` |
-| C1距离、朝向、对方占据 | `src/edgeai_navigation/config/cooperative_rescue.yaml` |
+| RPP/Shim与公共速度边界 | `rpp_controller.yaml`、`nav2_common.yaml`（navigation/config） |
+| S1与搜寻 | `src/edgeai_mission/config/single_rescue_midterm.yaml` |
+| 协作救援停车、朝向与停留 | `src/edgeai_mission/config/cooperative_rescue.yaml` |
+| 双车导航的车身占据和路径软代价 | `src/edgeai_navigation/config/peer_costmap.yaml` |
 | 建图/定位激光过滤 | `src/edgeai_navigation/config/fleet_scan_filter.yaml` |
 | 疑似感知频率和传感器支持 | `src/edgeai_perception/config/suspect_targets.yaml` |
 | 相机、时钟、只读性能检查 | [仿真性能](simulation-performance.md) |

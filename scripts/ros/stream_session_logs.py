@@ -9,7 +9,7 @@ import sys
 import errno
 import os
 from collections import Counter, defaultdict
-from mission_display import mission_description
+from mission_display import TASK_ALIASES, mission_description
 from language import language, localize
 
 COOPERATIVE = dict(
@@ -20,6 +20,8 @@ COOPERATIVE = dict(
     NAVIGATION_WAITING='等待导航组件激活', NAVIGATION_READY='双机导航已就绪',
     LOCALIZING='正在校准双机定位', LOCALIZED='双机定位已通过',
     PARKING_SELECTED='已选定双机停车点', PLAN_REJECTED='候选停车点不可达',
+    PARKING_SELECTED_WITHOUT_PREPLAN='预规划失败，交由导航行为树选路并恢复',
+    PEER_OVERLAP_RECOVERY='双车车身重叠，尝试让对方短距脱困',
     PLAN_BLOCKED_BY_PARKED_PEER='候选路径被对方车身阻挡',
     JOINT_DWELL='开始检查双机救援停留', RESCUE_REPAIR='重新调整双机救援位姿',
     TARGET_UNAVAILABLE='协作目标位置暂不可用', TARGET_UPDATED='已更新协作目标位置',
@@ -175,7 +177,7 @@ class EventReducer:
             description, line, data = self.mission
             joint = self.joint_status[1] if self.joint_status and self.clock()-self.joint_status[0] < 5 else {}
             # Joint measurements are ordered [robot1, robot2] and valid only during the check.
-            if data.get('unit') == 'check_rescue' and data.get('task') == 'c1' and joint:
+            if data.get('unit') == 'check_rescue' and TASK_ALIASES.get(data.get('task'), data.get('task')) == 'cooperative_rescue' and joint:
                 distances = joint.get('distances_m', [])
                 if len(distances) == 2 and joint.get('valid'):
                     description += f' · 机器人1 {distances[0]:.2f} m / 机器人2 {distances[1]:.2f} m'

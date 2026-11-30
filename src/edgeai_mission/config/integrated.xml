@@ -37,20 +37,36 @@
       <RetryMissionStage stage="localization">
         <RetryUntilSuccessful num_attempts="{localization_attempts}"><EnableLocalization/></RetryUntilSuccessful>
       </RetryMissionStage>
+      <IfThenElse>
+        <FleetRescueEnabled/>
+        <RetryMissionStage stage="fleet_rescue">
+          <Sequence>
+            <RescueTargetAvailable type="any" target_ids="{fleet_targets}"/>
+            <ExecuteTask task="fleet_rescue" target_ids="{fleet_targets}"/>
+          </Sequence>
+        </RetryMissionStage>
+        <SubTree ID="SerialRescue" _autoremap="true"/>
+      </IfThenElse>
+    </Sequence>
+  </BehaviorTree>
+  <BehaviorTree ID="SerialRescue">
+    <Sequence>
       <Fallback>
         <Inverter><RescueTargetAvailable type="normal" target_ids="{normal_targets}"/></Inverter>
-        <RetryMissionStage stage="s1"><ExecuteTask task="s1" target_ids="{normal_targets}" allow_partial="true"/></RetryMissionStage>
+        <RetryMissionStage stage="single_rescue"><ExecuteTask task="single_rescue" target_ids="{normal_targets}" allow_partial="true"/></RetryMissionStage>
       </Fallback>
       <Fallback>
         <Inverter><RescueTargetAvailable type="cooperative" target_ids="{cooperative_targets}"/></Inverter>
         <Inverter><CooperativeEnabled/></Inverter>
-        <RetryMissionStage stage="c1"><ExecuteTask task="c1" target_ids="{cooperative_targets}"/></RetryMissionStage>
+        <ForEachCooperativeTarget target_ids="{cooperative_targets}" current_target="{cooperative_target}">
+          <RetryMissionStage stage="cooperative_rescue"><ExecuteTask task="cooperative_rescue" target_ids="{cooperative_target}"/></RetryMissionStage>
+        </ForEachCooperativeTarget>
       </Fallback>
       <!-- A clean partial normal-rescue result lets cooperative rescue proceed first. -->
       <Fallback>
         <Inverter><PersistentMission/></Inverter>
         <Inverter><RescueTargetAvailable type="normal" target_ids="{normal_targets}"/></Inverter>
-        <RetryMissionStage stage="s1"><ExecuteTask task="s1" target_ids="{normal_targets}"/></RetryMissionStage>
+        <RetryMissionStage stage="single_rescue"><ExecuteTask task="single_rescue" target_ids="{normal_targets}"/></RetryMissionStage>
       </Fallback>
     </Sequence>
   </BehaviorTree>

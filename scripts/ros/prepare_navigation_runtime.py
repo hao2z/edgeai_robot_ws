@@ -38,7 +38,9 @@ planner = config['planner_server']['ros__parameters']['GridBased']
 if 'lattice_filepath' in planner:
     planner['lattice_filepath'] = str((source.parent / planner['lattice_filepath']).resolve())
 # A selectable stopped checker tightens rescue acceptance without changing exploration.
-rescue_config = yaml.safe_load((Path(os.environ.get('EDGEAI_RESCUE_CONFIG', str(source.parents[0]/'normal_rescue.yaml')))).read_text())
+mission_config = source.resolve().parents[2]/'edgeai_mission/config'
+rescue_config = yaml.safe_load(Path(os.environ.get('EDGEAI_RESCUE_CONFIG',
+    str(mission_config/'single_rescue.yaml'))).read_text())
 control = config['controller_server']['ros__parameters']
 control['general_goal_checker']['plugin'] = 'nav2_controller::PositionGoalChecker'
 control['general_goal_checker'].pop('yaw_goal_tolerance', None)
@@ -82,11 +84,11 @@ escape['actual_footprint']=local_geometry.get('footprint','[]')
 escape['footprint_padding']=float(local_geometry.get('footprint_padding',0.))
 bt['plugin_lib_names']=list(dict.fromkeys(bt.get('plugin_lib_names',[])+['edgeai_navigation_bt_nodes']))
 bt['navigators'] = ['navigate_to_pose']
-bt['default_nav_to_pose_bt_xml'] = str((source.parent/'behavior_trees/explore_recovery.xml').resolve())
+bt['default_nav_to_pose_bt_xml'] = str((source.parent/'behavior_trees/navigate_with_recovery.xml').resolve())
 if os.environ.get('EDGEAI_COOPERATIVE_RESCUE') == 'true':
     from fleet_config import configure_peer_costmaps
-    coop=yaml.safe_load((source.parent/'cooperative_rescue.yaml').read_text())
-    configure_peer_costmaps(config,'robot1',coop.get('peer_costmap',{}))
+    peer=yaml.safe_load((source.parent/'peer_costmap.yaml').read_text())
+    configure_peer_costmaps(config,'robot1',peer)
 from fleet_config import namespaced_config
 config=namespaced_config(config,'robot1')
 output.write_text(yaml.safe_dump(config, sort_keys=False))

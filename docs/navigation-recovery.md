@@ -1,6 +1,6 @@
 # 导航恢复
 
-行为树入口：`src/edgeai_navigation/config/behavior_trees/explore_recovery.xml`。
+行为树入口：`src/edgeai_navigation/config/behavior_trees/navigate_with_recovery.xml`。
 常规BackUp、DriveOnHeading、Spin仍使用原生Nav2行为服务器；当前外层最多恢复5次。
 单个恢复动作失败后保留历史并选择下一个候选；每轮最多8次选择，耗尽才结束，不再用Wait兜底。
 
@@ -93,7 +93,7 @@ Jazzy标准树采用规划/控制上下文清图重试，以及RoundRobin轮换�
 
 ## 导航层空闲车退让（2026-11-12）
 
-`explore_recovery.xml` 在短距恢复前调用 `navigation/yield_peer`。
+`navigate_with_recovery.xml` 在短距恢复前调用 `navigation/yield_peer`。
 共享服务只对比静态路线与实际同伴位置，不通过假想停车点冲突直接判定阻挡。
 确认为空闲车封路后，选取离开受阻路线的位置，用原生规划核验，再通过位置到达导航移动同伴。
 没有确定证据、同伴忙碌或退让不可行时，继续原有短距恢复；不会以等待替代。

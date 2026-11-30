@@ -39,11 +39,10 @@ if ($Action -eq 'Reply') {
         }
         $choice.message.content
     }
-} elseif ($Action -eq 'Status') {
-    Invoke-RestMethod -Uri ($R1Url.TrimEnd('/') + '/health') -TimeoutSec 5
 } else {
     $operation = $Action.ToLowerInvariant()
-    $command = if ($Action -eq 'Start') { "EDGEAI_R1_LISTEN_ADDRESS=$ListenAddress $remote $operation $($Model.ToUpperInvariant())" } else { "$remote $operation" }
+    $command = "EDGEAI_R1_LISTEN_ADDRESS=$ListenAddress $remote $operation"
+    if ($Action -eq 'Start') { $command += " $($Model.ToUpperInvariant())" }
     & ssh @sshOptions r1 $command
     if ($LASTEXITCODE -ne 0) { throw "R1 $Action failed with code $LASTEXITCODE." }
 }

@@ -8,7 +8,7 @@
     [switch]$DisableJointMapping,  # 显式关闭；兼容 Windows PowerShell 独立终端传参。
     [ValidateRange(30, 3600)][int]$Duration = 3600,
     [string]$Distro = 'Ubuntu-24.04',
-    [ValidateSet('simple', 'competition', 'midterm')][string]$Arena = 'competition',
+    [ValidateSet('simple', 'competition', 'midterm', 'rooms_easy', 'rooms_medium', 'rooms_hard')][string]$Arena = 'rooms_hard',
     # Leave empty to use the selected arena's manifest. Count 0 means infer from the list.
     [ValidatePattern('^(?:[0-9]+:(?:normal|cooperative)(?:,[0-9]+:(?:normal|cooperative))*)$')][string]$Targets = '',
     [ValidateRange(0, 50)][int]$TargetCount = 0,
@@ -43,7 +43,7 @@ $env:EDGEAI_LANGUAGE = $Language
 $env:EDGEAI_RUNTIME_PROFILE = $RuntimeProfile
 . (Join-Path $PSScriptRoot 'scripts/ros/windows-host-tools.ps1')
 if (-not $Backend) {
-    $backendFile = Join-Path $PSScriptRoot 'runtime/ros-backend'
+    $backendFile = Join-Path $PSScriptRoot 'runtime/ros-backend'4
     if ($env:EDGEAI_ROS_BACKEND) { $Backend = $env:EDGEAI_ROS_BACKEND }
     elseif (Test-Path -LiteralPath $backendFile) { $Backend = (Get-Content -LiteralPath $backendFile -Raw).Trim() }
     else { $Backend = 'native' }
@@ -52,7 +52,7 @@ if ($Backend -notin @('native', 'pixi')) { throw "Invalid ROS backend: $Backend"
 if ($MotionTest) { $TurnTest = $true }
 # Default mission selection; explicit caller choices remain available.
 if (-not $PSBoundParameters.ContainsKey('CooperativeRescue')) {
-    $CooperativeRescue = ($Arena -in @('midterm', 'competition') -and -not ($NavigationTest -or $TurnTest -or $RecoveryTest -or $Scan360))
+    $CooperativeRescue = ($Arena -ne 'simple' -and -not ($NavigationTest -or $TurnTest -or $RecoveryTest -or $Scan360))
 }
 if ($SingleRobot -or $DisableCooperativeRescue) { $CooperativeRescue = $false }
 # Specialized test entries keep their own mode when the editable default is enabled.
@@ -61,7 +61,7 @@ $env:EDGEAI_JOINT_MAPPING = ([bool]$JointMapping).ToString().ToLowerInvariant()
 $cooperativeRescueFlag = ([bool]$CooperativeRescue).ToString().ToLowerInvariant()
 if ($JointMapping -and ($SingleRobot -or ($Arena -eq 'midterm' -and -not $CooperativeRescue) -or $NavigationTest -or $TurnTest -or $RecoveryTest -or $Scan360)) { throw 'JointMapping requires an integrated two-robot mission.' }
 # End default mission selection.
-if ($CooperativeRescue -and ($Arena -notin @('midterm', 'competition') -or $NavigationTest -or $TurnTest -or $RecoveryTest -or $Scan360)) { throw 'CooperativeRescue requires a normal midterm or competition mission.' }
+if ($CooperativeRescue -and ($Arena -eq 'simple' -or $NavigationTest -or $TurnTest -or $RecoveryTest -or $Scan360)) { throw 'CooperativeRescue requires an integrated rescue arena.' }
 if ($NavigationTest -and ($Scan360 -or $RecoveryTest)) { throw 'NavigationTest cannot combine Scan360 or recovery fault injection.' }
 if ($Scan360 -and ($TurnTest -or $RecoveryTest)) { throw 'Scan360 cannot be combined with motion/recovery tests.' }
 if ($MotionGoalOnly -and (-not $MotionTest -or $Controller -ne 'mppi')) { throw 'MotionGoalOnly requires an MPPI MotionTest.' }
@@ -89,7 +89,7 @@ if ($Task2BPlan) {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the Task 2B plan path in WSL.' }
     $task2bArgs[1] = "EDGEAI_TASK2B_PLAN=$linuxPlan"
 }
-& $wslExe -d $Distro -- env @task2bArgs "EDGEAI_RUNTIME_PROFILE=$RuntimeProfile" "EDGEAI_JOINT_MAPPING=$($env:EDGEAI_JOINT_MAPPING)" "EDGEAI_LANGUAGE=$Language" "EDGEAI_ROS_BACKEND=$Backend" "EDGEAI_DEPTH_OBSTACLES=$DepthObstacles" "EDGEAI_TARGETS=$Targets" "EDGEAI_TARGET_COUNT=$TargetCount" "EDGEAI_COOPERATIVE_RESCUE=$cooperativeRescueFlag" bash "$linuxRoot/scripts/simulation/start-autonomous-exploration.sh" --check --duration $Duration --controller $Controller --planner $Planner --arena $Arena --domain $DomainId
+& $wslExe -d $Distro -- env @task2bArgs "EDGEAI_RUNTIME_PROFILE=$RuntimeProfile" "EDGEAI_JOINT_MAPPING=$($env:EDGEAI_JOINT_MAPPING)" "EDGEAI_LANGUAGE=$Language" "EDGEAI_ROS_BACKEND=$Backend" "EDGEAI_DEPTH_OBSTACLES=$DepthObstacles" "EDGEAI_TARGETS=$Targets" "EDGEAI_TARGET_COUNT=$TargetCount" "EDGEAI_COOPERATIVE_RESCUE=$cooperativeRescueFlag" bash "$linuxRoot/scripts/simulation/start-autonomous-mission.sh" --check --duration $Duration --controller $Controller --planner $Planner --arena $Arena --domain $DomainId
 if ($LASTEXITCODE -ne 0) { throw "ROS backend '$Backend' failed its runtime check. Build this backend with scripts/setup/prepare-open-source.sh before starting a test." }
 if ($CheckOnly) { return }
 if (-not $InCurrentWindow) {
@@ -170,7 +170,7 @@ if ($Task2BInteractive) {
         '-SessionDirectory', "`"$sessionDirectory`"", '-Distro', "`"$Distro`"", '-R1Url', $R1Url, '-WaitForStage')
 }
 try {
-& $wslExe -d $Distro -- env @task2bArgs "EDGEAI_RUNTIME_PROFILE=$RuntimeProfile" "EDGEAI_LANGUAGE=$Language" "EDGEAI_JOINT_MAPPING=$($env:EDGEAI_JOINT_MAPPING)" "EDGEAI_ROS_BACKEND=$Backend" "EDGEAI_DEPTH_OBSTACLES=$DepthObstacles" "EDGEAI_TARGETS=$Targets" "EDGEAI_TARGET_COUNT=$TargetCount" EDGEAI_MANAGED_SESSION=true "EDGEAI_COOPERATIVE_RESCUE=$cooperativeRescueFlag" "EDGEAI_GLOBAL_PLANNER=$Planner" "EDGEAI_NAVIGATION_TEST=$navigationTestMode" "EDGEAI_MPPI_USE_SOURCE=$mppiSourceFlag" "EDGEAI_MPPI_INVERT_LINEAR=$invertLinear" "EDGEAI_MOTION_FRAME=$MotionFrame" "EDGEAI_MOTION_ABLATION=$motionAblation" "EDGEAI_MOTION_TEST=$MotionTest" "EDGEAI_POINT_TEST_SCENARIO=$PointScenario" "EDGEAI_CONTROLLER=$Controller" "EDGEAI_SESSION_DIR=$linuxSession" "EDGEAI_SCAN360=$scanMode" "EDGEAI_TURN_TEST=$turnMode" "EDGEAI_RECOVERY_TEST=$recoveryMode" FORCE_COLOR=1 "EDGEAI_CAPTURE_ACK=$captureAck" bash $linuxRoot/scripts/simulation/start-autonomous-exploration.sh $Duration $mapPath $Arena $DomainId
+& $wslExe -d $Distro -- env @task2bArgs "EDGEAI_RUNTIME_PROFILE=$RuntimeProfile" "EDGEAI_LANGUAGE=$Language" "EDGEAI_JOINT_MAPPING=$($env:EDGEAI_JOINT_MAPPING)" "EDGEAI_ROS_BACKEND=$Backend" "EDGEAI_DEPTH_OBSTACLES=$DepthObstacles" "EDGEAI_TARGETS=$Targets" "EDGEAI_TARGET_COUNT=$TargetCount" EDGEAI_MANAGED_SESSION=true "EDGEAI_COOPERATIVE_RESCUE=$cooperativeRescueFlag" "EDGEAI_GLOBAL_PLANNER=$Planner" "EDGEAI_NAVIGATION_TEST=$navigationTestMode" "EDGEAI_MPPI_USE_SOURCE=$mppiSourceFlag" "EDGEAI_MPPI_INVERT_LINEAR=$invertLinear" "EDGEAI_MOTION_FRAME=$MotionFrame" "EDGEAI_MOTION_ABLATION=$motionAblation" "EDGEAI_MOTION_TEST=$MotionTest" "EDGEAI_POINT_TEST_SCENARIO=$PointScenario" "EDGEAI_CONTROLLER=$Controller" "EDGEAI_SESSION_DIR=$linuxSession" "EDGEAI_SCAN360=$scanMode" "EDGEAI_TURN_TEST=$turnMode" "EDGEAI_RECOVERY_TEST=$recoveryMode" FORCE_COLOR=1 "EDGEAI_CAPTURE_ACK=$captureAck" bash $linuxRoot/scripts/simulation/start-autonomous-mission.sh $Duration $mapPath $Arena $DomainId
 $result = $LASTEXITCODE
 } finally {
     if ($task2bWatcher -and -not $task2bWatcher.WaitForExit(2000)) { $task2bWatcher.Kill() }

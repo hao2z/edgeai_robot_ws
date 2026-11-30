@@ -75,10 +75,12 @@ def run(mission):
     sys.path[:0]=[str(root/'src/edgeai_mission'),str(root/'src/edgeai_navigation')]
     from edgeai_tasks.localization_runtime import LocalizationRuntime
     from edgeai_tasks.mission_fleet import configured_fleet
-    settings_path = d/'cooperative-rescue-config.yaml'
+    settings_path = d/'fleet-localization-config.yaml'
     if not settings_path.is_file():
-        settings_path = root/'src/edgeai_navigation/config/cooperative_rescue.yaml'
+        settings_path = root/'src/edgeai_mission/config/fleet_localization.yaml'
     settings=yaml.safe_load(settings_path.read_text())
+    if 'peer_costmap' not in settings:
+        settings['peer_costmap']=yaml.safe_load((root/'src/edgeai_navigation/config/peer_costmap.yaml').read_text())
     mission=dict(mission,fleet=configured_fleet(mission,settings['initial_relative_pose']))
     fleet=mission['fleet']
     namespaces=[fleet['robots'][r]['namespace'] for r in fleet['localization_robots']]

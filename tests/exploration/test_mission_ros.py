@@ -30,7 +30,7 @@ with (d/'calls.jsonl').open('a') as f:f.write(json.dumps(a.step)+'\\n')
 signal.signal(signal.SIGTERM,lambda *_:(_ for _ in ()).throw(KeyboardInterrupt()))
 okay=a.step!=c.get('fail_step')
 try:
- if a.step=='s1' and c.get('owned_navigation'):
+ if a.step=='single_rescue' and c.get('owned_navigation'):
   owned=subprocess.Popen(['python3','-c','import time;time.sleep(60)'],start_new_session=True)
   (d/'mission-owned-navigation.json').write_text(json.dumps(dict(pid=owned.pid,start_ticks=Path('/proc/'+str(owned.pid)+'/stat').read_text().split()[21])))
  if a.step==c.get('block_step'):
@@ -49,8 +49,8 @@ from std_srvs.srv import Trigger
 p=argparse.ArgumentParser();p.add_argument('--task');p.add_argument('--config');p.add_argument('--target-ids',type=int,nargs='+',default=[]);a=p.parse_args()
 c=json.loads(Path(a.config).read_text());d=Path(c['directory']);okay=False;first=True;counts={}
 attempt=0
-if c.get('scenario') in ('task2a_dwell_timeout','task2b_dwell_timeout') and a.task=='c1':
- attempts=d/'c1-attempts'
+if c.get('scenario') in ('task2a_dwell_timeout','task2b_dwell_timeout') and a.task=='cooperative_rescue':
+ attempts=d/'cooperative_rescue-attempts'
  attempt=int(attempts.read_text())+1 if attempts.exists() else 1
  attempts.write_text(str(attempt))
 rclpy.init();node=rclpy.create_node(a.task+'_fake_units')
@@ -61,7 +61,7 @@ def handle(op,response):
  if first:
   first=False
   with (d/'calls.jsonl').open('a') as f:f.write(json.dumps(a.task)+'\\n')
-  if a.task=='s1' and c.get('owned_navigation'):
+  if a.task=='single_rescue' and c.get('owned_navigation'):
    owned=subprocess.Popen(['python3','-c','import time;time.sleep(60)'],start_new_session=True)
    (d/'mission-owned-navigation.json').write_text(json.dumps(dict(pid=owned.pid,start_ticks=Path('/proc/'+str(owned.pid)+'/stat').read_text().split()[21])))
   if a.task==c.get('block_step'):
@@ -71,7 +71,7 @@ def handle(op,response):
  data=dict(complete=True,needs_correction=False,category='failure',reason='fake failure')
  scenario=c.get('scenario')
  if a.task=='explore' and op=='check_complete' and scenario=='explore_incomplete':data['complete']=False
- if a.task=='s1' and op=='check_rescue' and scenario=='localization_runtime_died':data['complete']=False
+ if a.task=='single_rescue' and op=='check_complete' and scenario=='localization_runtime_died':data['complete']=False
  if a.task=='find_targets' and op=='poll' and (scenario or '').startswith('search_'):
   success=False
   data.update(category='fatal' if scenario=='search_fault' else 'search_budget_exhausted',reason='missing target')
@@ -82,22 +82,9 @@ def handle(op,response):
   success=False
   if scenario=='updated':data['category']='target_updated'
  if scenario=='correction' and op=='check_rescue' and counts[op]==1:data.update(complete=False,needs_correction=True)
- if scenario in ('activation_retry','activation_exhausted') and a.task=='c1' and op=='wait_navigation_ready':
+ if scenario in ('activation_retry','activation_exhausted') and a.task=='cooperative_rescue' and op=='wait_navigation_ready':
   success=counts[op]>({'activation_retry':1,'activation_exhausted':100}[scenario])
- if scenario in ('preplan_occupied','preplan_occupied_exhausted') and a.task=='c1':
-  if op in ('select_parking','select_parking_locked'):
-   success=counts.get('recover_preplan_start',0)>0 and scenario=='preplan_occupied'
-   data['category']='failure' if success else 'start_occupied'
-  if op=='recover_preplan_start':
-   success=scenario=='preplan_occupied';data['category']='start_occupied'
- if scenario=='preplan_occupied_exhausted' and op=='yield_peer':success=False;data['category']='start_occupied'
- if scenario in ('preplan_peer','preplan_peer_unavailable','preplan_peer_fatal') and a.task=='c1':
-  if op=='select_parking_locked':success=False
-  if op=='select_parking':success=counts.get('yield_peer',0)>0 or scenario=='preplan_peer_unavailable'
-  if op=='yield_peer':
-   success=scenario=='preplan_peer'
-   if scenario=='preplan_peer_fatal':data['category']='fatal'
- if a.task=='c1' and op=='check_rescue' and ((scenario=='task2a_dwell_timeout' and attempt==1) or
+ if a.task=='cooperative_rescue' and op=='advance_rescues' and ((scenario=='task2a_dwell_timeout' and attempt==1) or
                                           (scenario=='task2b_dwell_timeout' and 2<=attempt<=3)):
   success=False
   data.update(category='dwell_timeout',reason='robot2 outside rescue region')
@@ -114,8 +101,8 @@ try:
 except (KeyboardInterrupt,rclpy.executors.ExternalShutdownException):pass
 finally:
  result=dict(success=okay,cleanup_ok=True)
- if a.task in ('s1','c1') and okay:
-  result['completed_target_ids']=[] if a.task=='s1' and c.get('scenario')=='rescue_incomplete' else a.target_ids
+ if a.task in ('single_rescue','cooperative_rescue','fleet_rescue') and okay:
+  result['completed_target_ids']=[] if a.task=='single_rescue' and c.get('scenario')=='rescue_incomplete' else a.target_ids
   if c.get('scenario') in ('task2b_partial','task2b_recovers') and a.target_ids==[1,3]:result['completed_target_ids']=[1]
   if c.get('scenario')=='task2b_partial' and a.target_ids==[3]:result['completed_target_ids']=[]
  if a.task=='find_targets' and okay:
@@ -151,7 +138,7 @@ if scenario=='localization_state_unreadable':state.chmod(0o600)
 publish(ready=True,phase='READY')
 signal.signal(signal.SIGTERM,lambda *_:exit(0))
 while True:
- if scenario=='localization_runtime_died' and (d/'unit-calls.jsonl').exists() and 's1' in (d/'unit-calls.jsonl').read_text():raise SystemExit(1)
+ if scenario=='localization_runtime_died' and (d/'unit-calls.jsonl').exists() and 'single_rescue' in (d/'unit-calls.jsonl').read_text():raise SystemExit(1)
  time.sleep(.02)
 '''
 
@@ -181,12 +168,20 @@ class MissionROS(unittest.TestCase):
                     backend='frontier',initial_relative_pose=[0.,-.6,0.],
                     required_targets=[dict(id=1,type='normal')]+([dict(id=2,type='cooperative')] if cooperative else []),
                     worker_script=str(worker),tree=str(ROOT/'src/edgeai_mission/config/integrated.xml'),
-                    unit_worker_script=str(units),task_trees={t:str(ROOT/'src/edgeai_mission/config/tasks'/f'{t}.xml') for t in ('explore','find_targets','s1','c1')},
+                    unit_worker_script=str(units),task_trees={t:str(ROOT/'src/edgeai_mission/config/tasks'/('fleet_rescue.xml' if t in ('single_rescue','cooperative_rescue') else f'{t}.xml')) for t in ('explore','find_targets','single_rescue','cooperative_rescue','fleet_rescue')},
                     task_wall_timeout_s=dict(explore=timeout),
                     exploration_timeout_s=timeout,wall_timeout_s=25.,fail_step=fail,
                     block_step=block or ('supplement_mapping' if scenario in ('frontier_during_supplement','monitor_missing') else None),
                     mapping=dict(min_known_area_m2=18.,supplement_attempts=3,reposition_timeout_s=60.),
                     omit_result=omit_result,false_zero_exit=false_zero_exit,owned_navigation=owned_navigation,scenario=scenario)
+                if scenario in ('mixed_rescue','mixed_task2b'):
+                    c['fleet_rescue']=True
+                if scenario=='mixed_task2b':
+                    c['task2b_plan']=[
+                        dict(id='single',target_id=1,kind='normal',requires_success=[]),
+                        dict(id='joint',target_id=2,kind='cooperative',requires_success=['single'])]
+                if scenario=='two_cooperative_targets':
+                    c['required_targets'].append(dict(id=11,type='cooperative'))
                 if scenario=='search_single_robot_partial':
                     c['required_targets'].append(dict(id=3,type='normal'))
                 if scenario in ('task2b_full','task2b_partial','task2b_recovers'):
@@ -202,10 +197,10 @@ class MissionROS(unittest.TestCase):
                     c['task2b_plan']=load_task2b_plan(task2b_plan,COMPETITION_TARGETS)
                 if scenario in ('task2b_interactive','task2b_dwell_timeout'):
                     c.update(wall_timeout_s=45.,required_targets=COMPETITION_TARGETS,task2b_interactive=True)
-                    c['task_wall_timeout_s'].update(s1=15.,c1=15.)
+                    c['task_wall_timeout_s'].update(single_rescue=15.,cooperative_rescue=15.)
                 if scenario in ('task2a_dwell_timeout','task2b_dwell_timeout'):
-                    c.update(continue_on_task_failure=True,task_retry_delay_s=.1,task_attempts=dict(c1=1))
-                    c['task_wall_timeout_s'].update(s1=30.,c1=30.)
+                    c.update(continue_on_task_failure=True,task_retry_delay_s=.1,task_attempts=dict(cooperative_rescue=1))
+                    c['task_wall_timeout_s'].update(single_rescue=30.,cooperative_rescue=30.)
                 if scenario=='missing_mapping_reference':c['initial_pose_seed']=False
                 config=d/'config.json';config.write_text(json.dumps(c))
                 if localization:
@@ -292,14 +287,14 @@ class MissionROS(unittest.TestCase):
     def test_localization_precedes_s1_and_is_reused_by_c1(self):
         result,calls,events=self.exercise(cooperative=True,localization=True)
         self.assertTrue(result['success'],result)
-        self.assertEqual(calls,['explore','quiesce','find_targets','save_map','localization','s1','c1'])
+        self.assertEqual(calls,['explore','quiesce','find_targets','save_map','localization','single_rescue','cooperative_rescue'])
         ready=next(i for i,e in enumerate(events) if e['phase']=='LOCALIZATION_READY')
-        s1=next(i for i,e in enumerate(events) if e['phase']=='TASK_REQUESTED' and e['task']=='s1')
-        self.assertLess(ready,s1)
-        self.assertEqual(events[s1]['target_ids'],[1])
+        single_rescue=next(i for i,e in enumerate(events) if e['phase']=='TASK_REQUESTED' and e['task']=='single_rescue')
+        self.assertLess(ready,single_rescue)
+        self.assertEqual(events[single_rescue]['target_ids'],[1])
         self.assertEqual([(r['target_ids'],r['completed_target_ids']) for r in result['rescue_results']],
                          [([1],[1]),([2],[2])])
-        c1_units=[e.get('unit') for e in events if e.get('task')=='c1' and e['phase']=='UNIT_CALL']
+        c1_units=[e.get('unit') for e in events if e.get('task')=='cooperative_rescue' and e['phase']=='UNIT_CALL']
         self.assertIn('wait_navigation_ready',c1_units)
         self.assertNotIn('localize',c1_units)
 
@@ -308,13 +303,13 @@ class MissionROS(unittest.TestCase):
                                         scenario='localization_state_unreadable')
         self.assertTrue(result['success'],result)
         self.assertEqual(calls.count('localization'),1)
-        self.assertIn('s1',calls);self.assertIn('c1',calls)
+        self.assertIn('single_rescue',calls);self.assertIn('cooperative_rescue',calls)
         self.assertTrue(any(e['phase']=='LOCALIZATION_STATE_RETRY' for e in events))
 
     def test_incomplete_single_rescue_keeps_failure_and_dispatches_cooperative_target(self):
         result,calls,_=self.exercise(cooperative=True,localization=True,scenario='rescue_incomplete')
         self.assertFalse(result['success'],result)
-        self.assertEqual(calls[-2:],['s1','c1'],result)
+        self.assertEqual(calls[-2:],['single_rescue','cooperative_rescue'],result)
         self.assertEqual([(r['success'],r['completed_target_ids']) for r in result['rescue_results']],
                          [(False,[]),(True,[2])])
 
@@ -341,11 +336,17 @@ class MissionROS(unittest.TestCase):
         self.assertEqual([e['target_ids'] for e in events if e['phase']=='TASK_REQUESTED' and e.get('stage')=='2B'],[[2],[3]])
         self.assertEqual([r['round'] for r in result['task2b_results']],[1,2])
 
+    def test_task2a_dispatches_two_cooperative_targets_separately(self):
+        result,_,events=self.exercise(cooperative=True,localization=True,scenario='two_cooperative_targets')
+        self.assertTrue(result['success'],result['reason'])
+        requests=[e['target_ids'] for e in events if e['phase']=='TASK_REQUESTED' and e['task']=='cooperative_rescue']
+        self.assertEqual(requests,[[2],[11]])
+
     def test_task2a_dwell_timeout_retries_only_cooperative_stage(self):
         result,calls,events=self.exercise(cooperative=True,localization=True,scenario='task2a_dwell_timeout')
         self.assertTrue(result['success'],result['reason'])
-        self.assertEqual(calls,['explore','quiesce','find_targets','save_map','localization','s1','c1','c1'])
-        self.assertEqual([e['step'] for e in events if e['phase']=='STAGE_RETRY'],['c1'])
+        self.assertEqual(calls,['explore','quiesce','find_targets','save_map','localization','single_rescue','cooperative_rescue','cooperative_rescue'])
+        self.assertEqual([e['step'] for e in events if e['phase']=='STAGE_RETRY'],['cooperative_rescue'])
 
     def test_c1_dwell_timeout_retries_then_accepts_another_instruction(self):
         result,_,events=self.exercise(cooperative=True,localization=True,scenario='task2b_dwell_timeout')
@@ -376,19 +377,19 @@ class MissionROS(unittest.TestCase):
         result,calls,_=self.exercise(localization=True,scenario='localization_start_failed')
         self.assertFalse(result['success']);self.assertIn('AMCL startup failure',result['reason'])
         self.assertEqual(calls.count('localization'),2)
-        self.assertNotIn('s1',calls)
+        self.assertNotIn('single_rescue',calls)
 
 
     def test_joint_exploration_is_task_before_search_and_rescue(self):
         result,calls,events=self.exercise(joint=True,ready_delay=.5)
         self.assertTrue(result['success'],result)
-        self.assertEqual(calls,['explore','quiesce','find_targets','save_map','s1'])
+        self.assertEqual(calls,['explore','quiesce','find_targets','save_map','single_rescue'])
         self.assertTrue(any(e['phase']=='MAPPING_READY' for e in events))
         self.assertTrue(any(e['phase']=='FRONTIERS_EXHAUSTED' and e.get('source')=='exploration_task' for e in events))
 
     def test_target_search_budget_routes_only_to_available_rescue_tasks(self):
-        for scenario, task, cooperative in [('search_normal_only','s1',True),
-                ('search_cooperative_only','c1',True),('search_single_robot_partial','s1',False)]:
+        for scenario, task, cooperative in [('search_normal_only','single_rescue',True),
+                ('search_cooperative_only','cooperative_rescue',True),('search_single_robot_partial','single_rescue',False)]:
             with self.subTest(scenario=scenario):
                 result,calls,events=self.exercise(cooperative=cooperative,scenario=scenario)
                 self.assertTrue(result['success'],result)
@@ -403,7 +404,7 @@ class MissionROS(unittest.TestCase):
                 result,calls,_=self.exercise(scenario=scenario)
                 self.assertFalse(result['success'],result)
                 self.assertIn(reason,result['reason'])
-                self.assertNotIn('s1',calls)
+                self.assertNotIn('single_rescue',calls)
 
     def test_joint_task_completion_cannot_be_replaced_by_aggregate_event(self):
         result,calls,_=self.exercise(joint=True,rescue=False,timeout=2.,scenario='explore_incomplete')
@@ -422,12 +423,22 @@ class MissionROS(unittest.TestCase):
         self.assertEqual(calls,['explore'])
 
 
-    def test_c1_unknown_yield_terminal_cannot_dispatch(self):
-        result,_,events=self.exercise(cooperative=True,scenario='preplan_peer_fatal')
-        self.assertFalse(result['success'])
-        units=[e.get('unit') for e in events if e.get('task')=='c1' and e['phase']=='UNIT_CALL']
-        self.assertIn('yield_peer',units);self.assertNotIn('dispatch_navigation',units)
+    def test_task2a_dispatches_one_mixed_action_for_both_target_types(self):
+        result,_,events=self.exercise(cooperative=True,scenario='mixed_rescue')
+        self.assertTrue(result['success'],result['reason'])
+        requested=[e for e in events if e['phase']=='TASK_REQUESTED' and e.get('stage')=='2A']
+        self.assertEqual([(e['task'],e['target_ids']) for e in requested],[('fleet_rescue',[1,2])])
 
+    def test_task2b_uses_shared_rescue_tree_for_both_types(self):
+        result,_,events=self.exercise(cooperative=True,scenario='mixed_task2b')
+        self.assertTrue(result['success'],result['reason'])
+        requested=[(e['task'],e['target_ids']) for e in events
+                   if e['phase']=='TASK_REQUESTED' and e.get('stage')=='2B']
+        self.assertEqual(requested,[('single_rescue',[1]),('cooperative_rescue',[2])])
+        for task,_ in requested:
+            units=[e['unit'] for e in events if e.get('task')==task and e['phase']=='UNIT_CALL']
+            self.assertIn('dispatch_rescues',units)
+            self.assertNotIn('select_parking',units)
 
     def test_required_process_exit_does_not_dispatch_stages(self):
         result,calls,_=self.exercise(dead_process=True)

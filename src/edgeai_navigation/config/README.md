@@ -2,15 +2,19 @@
 
 | 要调整的内容 | 文件 |
 |---|---|
-| 地图、车身、进展/到点检查、恢复、速度平滑 | `nav2_exploration_rectangle.yaml` |
+| 地图、车身、进展/到点检查、恢复、速度平滑 | `nav2_common.yaml` |
 | 深度相机局部障碍开关、限频、采样、高度与距离过滤 | `depth_obstacles.yaml` |
 | DWB速度、轨迹采样、评分权重、Rotation Shim | `dwb_controller.yaml` |
 | RPP速度、前视、转弯、Rotation Shim | `rpp_controller.yaml` |
 | MPPI速度、预测、采样、评分 | `mppi_controller.yaml` |
 | Smac Lattice全局规划 | `smac_lattice.yaml` |
-| 恢复顺序和重新规划频率 | `behavior_trees/explore_recovery.xml` |
-| 救援及补充搜寻任务 | `normal_rescue.yaml`、`midterm_single_rescue.yaml` |
-| 双机初始相对位姿、AMCL门槛、C1停车位与共同停留 | `cooperative_rescue.yaml` |
+| 恢复顺序和重新规划频率 | `behavior_trees/navigate_with_recovery.xml` |
+| 对方车身占据和路线软代价 | `peer_costmap.yaml` |
+| 目标搜寻与观察预算 | `../../edgeai_mission/config/target_search.yaml`，中期场地用同目录的 `_midterm` 版本 |
+| 单机救援接近、修正与停留 | `../../edgeai_mission/config/single_rescue.yaml`，中期场地用同目录的 `_midterm` 版本 |
+| 车队定位接管与质量门槛 | `../../edgeai_mission/config/fleet_localization.yaml` |
+| 协作救援停车、修正与停留 | `../../edgeai_mission/config/cooperative_rescue.yaml` |
+| 救援派发重试、冷却与等待 | `../../edgeai_mission/config/rescue_dispatch.yaml` |
 | 联合建图初值、激光配准、公共图更新 | `edgeai_mapping/config/joint_mapping.yaml`（`-JointMapping` / `--joint-mapping`） |
 | 多机器人前沿分配、超时、重试与让路 | `edgeai_mission/config/exploration.yaml` |
 | 建图时过滤停放的第二台机器人回波 | `fleet_scan_filter.yaml` |

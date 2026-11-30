@@ -7,12 +7,12 @@
 | `position.yaml` | `/robotN/navigate_to_pose` | 普通点、换位 |
 | `frontier.yaml` | `/robotN/navigation/assigned_frontier_to_pose` | 前沿 |
 | `heading.yaml` | `/robotN/navigation/heading_to_pose` | 指定朝向 |
-| `rescue.yaml` | `/robotN/navigation/rescue_to_pose` | S1救援导航 |
-| `cooperative.yaml` | `/robotN/navigation/cooperative_to_pose` | C1救援导航 |
+| `rescue.yaml` | `/robotN/navigation/rescue_to_pose` | 单机救援救援导航 |
+| `cooperative.yaml` | `/robotN/navigation/cooperative_to_pose` | 协作救援救援导航 |
 
-`robotN`为`robot1`或`robot2`，单机也使用`robot1`。旧`exploration/navigate_to_pose`入口已删除，探索器不直接导航。入口负责选择策略，权限节点仍负责唯一执行槽、取消和交接。S1/C1执行器分别调用各自入口；C1候选预规划也使用其独立规划器。
+`robotN`为`robot1`或`robot2`，单机也使用`robot1`。旧`exploration/navigate_to_pose`入口已删除，探索器不直接导航。入口负责选择策略，权限节点仍负责唯一执行槽、取消和交接。单机和协作救援执行器分别调用各自入口；协作救援候选预规划也使用其独立规划器。
 
-例如仅调整C1：
+例如仅调整协作救援：
 
 ```yaml
 require_heading: true
@@ -31,4 +31,4 @@ goal_checker:
 
 修改后重启。实际实例可在会话`nav2-runtime.yaml`中查找`GridBasedCooperative`、`FollowPathCooperative`、`cooperative_goal_checker`，固定导航树位于`goal-policy-trees/`。
 
-这些配置只负责导航，不替代救援条件。C1的停车间距、救援半径、共同停留、末端`alignment_*`仍在`cooperative_rescue.yaml`；S1在`midterm_single_rescue.yaml`。修改导航容差不会修改比赛任务判据。当前默认仍保留S1/C1前进，启用C1倒车只需改其`allow_reverse`。
+导航策略通过各自的 `allow_reverse` 控制倒车。救援位姿、末端修正与停留参数在任务包的 `cooperative_rescue.yaml` 和 `single_rescue.yaml`，场地清单提供场地专用判据。

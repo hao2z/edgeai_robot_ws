@@ -19,7 +19,7 @@ class SessionLoggingTest(unittest.TestCase):
     def test_routine_checks_are_quiet_for_every_task_but_failures_remain(self):
         records, now = [], [0.]
         reducer = module.EventReducer(lambda *a, **kw: records.append((a, kw)), lambda: now[0])
-        for task in ('explore', 'find_targets', 's1', 'c1'):
+        for task in ('explore', 'find_targets', 'single_rescue', 'cooperative_rescue'):
             reducer.consume('mission', 'MISSION_TASK_REQUESTED: '+json.dumps(dict(task=task)))
             for unit in ('select_target', 'diagnose_blockage', 'select_yield', 'dispatch_yield', 'poll_yield'):
                 for tick in range(3):
@@ -28,7 +28,7 @@ class SessionLoggingTest(unittest.TestCase):
                         dict(task=task, unit=unit, details=dict(success=True))))
             self.assertEqual(records[-1][1]['event'], 'MISSION_TASK_REQUESTED')
         reducer.consume('mission', 'MISSION_TASK_FEEDBACK: '+json.dumps(dict(
-            task='s1', unit='dispatch_yield', details=dict(success=False, reason='Rejected'))))
+            task='single_rescue', unit='dispatch_yield', details=dict(success=False, reason='Rejected'))))
         self.assertEqual(records[-1][0][1], 'ERROR')
         self.assertEqual(len(records), 5)
 
@@ -101,7 +101,7 @@ class SessionLoggingTest(unittest.TestCase):
         reducer.consume('nav', 'Goal succeeded')
         self.assertEqual(records[0][0][2], 'Navigation goal reached')
         self.assertEqual(records[0][0][3], 'Goal succeeded')
-        evidence = 'MISSION_TASK_FEEDBACK: {"task":"c1","unit":"check_rescue"}'
+        evidence = 'MISSION_TASK_FEEDBACK: {"task":"cooperative_rescue","unit":"check_rescue"}'
         reducer.consume('mission', evidence)
         self.assertEqual(records[-1][0][2], 'Cooperative-target rescue · Check rescue conditions and dwell time')
         self.assertEqual(records[-1][0][3], evidence)
@@ -128,10 +128,10 @@ class SessionLoggingTest(unittest.TestCase):
     def test_mission_stage_failure_is_visible_in_main_event_stream(self):
         records=[]
         reducer=module.EventReducer(lambda *args,**kw:records.append(args))
-        reducer.consume('mission','[INFO] [1] [mission_coordinator]: MISSION_STAGE_FINISHED: {"step":"s1","success":false}')
+        reducer.consume('mission','[INFO] [1] [mission_coordinator]: MISSION_STAGE_FINISHED: {"step":"single_rescue","success":false}')
         self.assertEqual(records[0][0],'mission')
         self.assertEqual(records[0][1],'ERROR')
-        self.assertEqual(records[0][2], 's1 · 失败')
+        self.assertEqual(records[0][2], 'single_rescue · 失败')
 
     def test_cooperative_navigation_events_belong_to_each_robot(self):
         records = []
@@ -151,7 +151,7 @@ class SessionLoggingTest(unittest.TestCase):
         reducer = module.EventReducer(lambda *args, **kw: records.append((args, kw)), lambda: now[0])
         feedback = '[INFO] [1] [mission_coordinator]: MISSION_TASK_FEEDBACK: '
         for _ in range(50):
-            reducer.consume('mission', feedback+'{"task":"c1","unit":"check_rescue","details":{"valid":true}}')
+            reducer.consume('mission', feedback+'{"task":"cooperative_rescue","unit":"check_rescue","details":{"valid":true}}')
         self.assertEqual(len(records), 1)
         now[0] = 20
         reducer.consume('cooperative', '[INFO] [1] [joint_rescue]: COOPERATIVE_JOINT_STATUS: '

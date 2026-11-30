@@ -17,7 +17,8 @@ class GoalTrees(unittest.TestCase):
         self.assertEqual(CONTROLLERS['frontier'],'FollowPathFrontier')
 
     def test_fixed_plugins_preserve_recovery_tree(self):
-        source=ROOT/'src/edgeai_navigation/config/behavior_trees/explore_recovery.xml'
+        source=ROOT/'src/edgeai_navigation/config/behavior_trees/navigate_with_recovery.xml'
+        source_retry=ET.parse(source).find('.//RetryUntilSuccessful').get('num_attempts')
         with tempfile.TemporaryDirectory() as tmp:
             actual='[[0.1125,0.165],[-0.3125,0.165],[-0.3125,-0.165],[0.1125,-0.165]]'
             (Path(tmp)/'nav2-runtime.yaml').write_text(yaml.safe_dump({'local_costmap':{'local_costmap':{'ros__parameters':{'footprint':actual}}}}))
@@ -27,14 +28,14 @@ class GoalTrees(unittest.TestCase):
                 self.assertFalse(tree.findall('.//GoalCheckerSelector'))
                 self.assertFalse(tree.findall('.//PlannerSelector'))
                 self.assertFalse(tree.findall('.//ControllerSelector'))
-                self.assertEqual(tree.find('.//FollowPath').get('goal_checker_id'),checker)
+                self.assertEqual(tree.find('.//PublishActivePath/FollowPath').get('goal_checker_id'),checker)
                 self.assertEqual(tree.find('.//FollowPath').get('controller_id'),CONTROLLERS[policy])
                 self.assertEqual(tree.find('.//ComputePathToPose').get('planner_id'),planner)
                 self.assertEqual(tree.find('.//SelectRecovery').get('controller_id'),CONTROLLERS[policy])
                 self.assertEqual(tree.find('.//SelectRecovery').get('actual_footprint'),actual)
                 retry=tree.find('.//RetryUntilSuccessful')
                 self.assertIsNotNone(retry)
-                self.assertEqual(retry.get('num_attempts'),'8')
+                self.assertEqual(retry.get('num_attempts'),source_retry)
                 self.assertIsNotNone(retry.find('.//SelectRecovery'))
                 self.assertFalse(tree.findall('.//Wait'))
                 planner_help=tree.findall('.//WouldAPlannerRecoveryHelp')
@@ -52,7 +53,7 @@ class GoalTrees(unittest.TestCase):
                     self.assertEqual(len(tree.findall('.//'+tag)),len(ET.parse(source).findall('.//'+tag)))
 
     def test_root_namespace_with_joint_mapping_tf_prefix(self):
-        source=ROOT/'src/edgeai_navigation/config/behavior_trees/explore_recovery.xml'
+        source=ROOT/'src/edgeai_navigation/config/behavior_trees/navigate_with_recovery.xml'
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp)/'nav2-runtime.yaml').write_text(yaml.safe_dump({
                 'local_costmap':{'local_costmap':{'ros__parameters':{}}},
@@ -66,7 +67,7 @@ class GoalTrees(unittest.TestCase):
                                      'robot1/base_footprint')
 
     def test_robot2_yielding_does_not_call_root_requester_endpoint(self):
-        source=ROOT/'src/edgeai_navigation/config/behavior_trees/explore_recovery.xml'
+        source=ROOT/'src/edgeai_navigation/config/behavior_trees/navigate_with_recovery.xml'
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp)/'nav2-runtime.yaml').write_text(yaml.safe_dump({
                 'local_costmap':{'local_costmap':{'ros__parameters':{}}},

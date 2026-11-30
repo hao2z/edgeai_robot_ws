@@ -142,16 +142,29 @@ inline OccupancyOverlap occupiedOverlap(const nav2_costmap_2d::Costmap2D & map,
   return result;
 }
 
-inline bool paddingOverlapAllowed(const OccupancyOverlap & overlap,
-  const OccupancyOverlap & allowed, const OccupancyOverlap & actual_allowed, double previous)
+inline bool recoveryStartOccupied(nav2_costmap_2d::Costmap2D & map,
+  const Polygon & body, RecoveryPose pose, const OccupancyOverlap & overlap)
 {
-  return overlap.valid && (actual_allowed.cells.empty() ||
-         (overlap.area <= previous + 1e-8 &&
-         std::includes(allowed.cells.begin(), allowed.cells.end(), overlap.cells.begin(), overlap.cells.end())));
+  return !overlap.valid || !overlap.cells.empty() || !poseFree(map, body, pose);
 }
 
-// Always check the physical footprint. With padding-only overlap, permit
-// intermediate margin contact if the endpoint reduces the initial overlap.
+inline bool escapeOverlapAllowed(const OccupancyOverlap & overlap, const OccupancyOverlap & initial)
+{
+  return overlap.valid && overlap.area <= initial.area + 1e-8 &&
+         std::includes(initial.cells.begin(), initial.cells.end(), overlap.cells.begin(), overlap.cells.end());
+}
+
+inline bool occupiedEscapeEndpoint(const OccupancyOverlap & physical, const OccupancyOverlap & padded,
+  const OccupancyOverlap & initial_physical, const OccupancyOverlap & initial_padded)
+{
+  if (!padded.valid || !physical.valid) {return false;}
+  if (!initial_physical.cells.empty()) {return physical.area < initial_physical.area - 1e-8;}
+  if (!physical.cells.empty()) {return false;}
+  // A tangential move can have the same margin contact, including when the
+  // Nav2 rasterizer reported contact on an edge with zero clipped area.
+  return padded.area < initial_padded.area - 1e-8 || escapeOverlapAllowed(padded, initial_padded);
+}
+
 inline bool occupiedEscapeFree(nav2_costmap_2d::Costmap2D & map,
   const Polygon & actual, const Polygon & padded, RecoveryPose pose,
   const RecoveryMotion & motion, const OccupancyOverlap & allowed,
@@ -160,21 +173,18 @@ inline bool occupiedEscapeFree(nav2_costmap_2d::Costmap2D & map,
   if (motion.kind == "spin" || actual.size() < 3 || !allowed.valid) {return false;}
   const auto actual_allowed = original_actual ? *original_actual : occupiedOverlap(map, actual, pose);
   if (!actual_allowed.valid) {return false;}
-  double previous = occupiedOverlap(map, padded, pose).area;
-  double previous_actual = occupiedOverlap(map, actual, pose).area;
+  // The escape is bounded by its commanded distance. Allow occupied cells
+  // along the sweep and judge the improvement at the endpoint.
   const int steps = std::max(1, static_cast<int>(std::ceil(motion.amount / .005)));
   for (int i = 0; i <= steps; ++i) {
     const auto sample = advanced(pose, motion, static_cast<double>(i) / steps);
     const auto physical = occupiedOverlap(map, actual, sample);
-    if (!physical.valid || physical.area > previous_actual + 1e-8 ||
-      !std::includes(actual_allowed.cells.begin(), actual_allowed.cells.end(), physical.cells.begin(), physical.cells.end())) {return false;}
-    previous_actual = physical.area;
+    if (!physical.valid) {return false;}
     const auto overlap = occupiedOverlap(map, padded, sample);
-    if (!paddingOverlapAllowed(overlap, allowed, actual_allowed, previous)) {return false;}
-    previous = overlap.area;
+    if (!overlap.valid) {return false;}
+    if (i == steps) {return occupiedEscapeEndpoint(physical, overlap, actual_allowed, allowed);}
   }
-  return previous < allowed.area - 1e-8 ||
-    (previous < 1e-8 && poseFree(map, padded, advanced(pose, motion, 1.0)));
+  return false;
 }
 
 inline bool rppConnectionFree(nav2_costmap_2d::Costmap2D & map,

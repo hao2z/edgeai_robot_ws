@@ -30,8 +30,8 @@ def mission_targets(targets_file, cooperative, selection='', count=0):
     if not any(t['type'] == 'normal' for t in targets):
         raise ValueError('The integrated rescue mission requires a normal target')
     cooperative_count = sum(t['type'] == 'cooperative' for t in targets)
-    if cooperative and cooperative_count != 1:
-        raise ValueError('The current C1 task requires exactly one cooperative target')
+    if cooperative and not cooperative_count:
+        raise ValueError('Cooperative rescue requires at least one cooperative target')
     return targets
 
 
@@ -80,7 +80,10 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
     required_targets = mission_targets(targets_file, cooperative, target_selection, target_count)
     arena = yaml.safe_load(Path(targets_file).read_text())
     rescue_rules = arena.get('rescue_rules', {})
+    source = root/'src/edgeai_mission/config'
     c = yaml.safe_load(Path(rescue).read_text())
+    search_profile = 'target_search_midterm.yaml' if Path(targets_file).name == 'targets_midterm.yaml' else 'target_search.yaml'
+    search = yaml.safe_load(Path(os.environ.get('EDGEAI_SEARCH_CONFIG', source/search_profile)).read_text())
     if 'normal' in rescue_rules:
         # The arena chooses the distance reference. A template may have a
         # marker-centred radius that does not apply to this arena.
@@ -89,13 +92,14 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
     if c.get('goal_source') == 'detected_target':
         c.pop('target_id', None)
         c['allowed_target_ids'] = [target['id'] for target in required_targets if target['type'] == 'normal']
-    c['search_clearance_m'] = max(c.get('search_clearance_m', .4), max(radii)+.05)
+    search['search_clearance_m'] = max(search.get('search_clearance_m', .4), max(radii)+.05)
     (directory/'rescue-config.yaml').write_text(yaml.safe_dump(c, sort_keys=False))
-    coop = yaml.safe_load((root/'src/edgeai_navigation/config/cooperative_rescue.yaml').read_text())
+    (directory/'target-search-config.yaml').write_text(yaml.safe_dump(search, sort_keys=False))
+    coop = yaml.safe_load((source/'cooperative_rescue.yaml').read_text())
     coop.update(rescue_rules.get('cooperative', {}))
-    cooperative_target = next((t for t in required_targets if t['type'] == 'cooperative'), None)
-    if cooperative_target is not None:
-        coop['target_id'] = cooperative_target['id']
+    cooperative_targets = [t['id'] for t in required_targets if t['type'] == 'cooperative']
+    if cooperative_targets:
+        coop['target_id'] = cooperative_targets[0]
     if cooperative:
         for key in ('radius_m', 'dwell_s', 'yaw_tolerance_rad'):
             if not math.isfinite(coop[key]) or coop[key] <= 0:
@@ -110,7 +114,8 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
     sys.path.insert(0,str(root/'src/edgeai_mission'))
     from edgeai_tasks.mission_fleet import fleet_layout,validate_fleet
     joint_mapping = os.environ.get('EDGEAI_JOINT_MAPPING') == 'true'
-    relative_pose = coop['initial_relative_pose']
+    localization=yaml.safe_load((source/'fleet_localization.yaml').read_text())
+    relative_pose = localization['initial_relative_pose']
     if (joint_mapping or cooperative) and robots_file:
         from edgeai_nav.geometry import relative
         robots = yaml.safe_load(Path(robots_file).read_text())['robots'][:2]
@@ -123,16 +128,17 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
     fleet=fleet_layout(joint_mapping,cooperative,relative_pose)
     validate_fleet(fleet)
     trees=directory/'mission-trees';trees.mkdir(exist_ok=True)
-    source=root/'src/edgeai_mission/config'
     mapping=yaml.safe_load((source/'mapping.yaml').read_text())
-    localization=yaml.safe_load((source/'localization.yaml').read_text())
     if (not isinstance(localization['startup_attempts'],int) or localization['startup_attempts']<1
             or not math.isfinite(localization['startup_timeout_s']) or localization['startup_timeout_s']<=0):
         raise ValueError('Invalid localization startup settings')
+    localization['initial_relative_pose'] = relative_pose
+    localization['peer_costmap'] = yaml.safe_load((root/'src/edgeai_navigation/config/peer_costmap.yaml').read_text())
+    (directory/'fleet-localization-config.yaml').write_text(yaml.safe_dump(localization, sort_keys=False))
     if (not math.isfinite(mapping['min_known_area_m2']) or mapping['min_known_area_m2'] <= 0
             or mapping['supplement_attempts'] < 0 or mapping['reposition_timeout_s'] <= 0):
         raise ValueError('Invalid mapping completion settings')
-    for name in ('explore','find_targets','s1','c1'):shutil.copyfile(source/'tasks'/f'{name}.xml',trees/f'{name}.xml')
+    for name in ('explore','find_targets','fleet_rescue'):shutil.copyfile(source/'tasks'/f'{name}.xml',trees/f'{name}.xml')
     assignment=yaml.safe_load((source/'exploration.yaml').read_text()) or {}
     shutil.copyfile(source/'integrated.xml',trees/'integrated.xml')
     settings = dict(project_root=str(root), directory=str(directory), map_basename=str(Path(map_basename).resolve()),
@@ -143,25 +149,29 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
                     localization=localization,
                     initial_pose_seed=os.environ.get('EDGEAI_JOINT_MAPPING')!='true',
                     exploration_timeout_s=float(duration), rescue_enabled=rescue_enabled and bool(c.get('enabled')),
-                    cooperative=cooperative, backend=backend,
+                    cooperative=cooperative, fleet_rescue=cooperative, backend=backend,
                     mapping=mapping,
                     exploration_assignment=assignment,
                     search_assignment=yaml.safe_load((source/'search.yaml').read_text()) or {},
-                    single_rescue_assignment=yaml.safe_load((source/'single_rescue_assignment.yaml').read_text()) or {},
+                    single_rescue_assignment=yaml.safe_load((source/'rescue_dispatch.yaml').read_text()) or {},
                     initial_relative_pose=relative_pose,
                     continue_on_task_failure=True,
                     task_retry_delay_s=5.0,
                     # Individual task deadlines still apply in persistent missions.
-                    wall_timeout_s=float(duration)+2*float(c['wall_timeout_s'])+(float(coop['wall_timeout_s']) if cooperative else 0.)
+                    wall_timeout_s=float(duration)+float(search['wall_timeout_s'])+float(c['wall_timeout_s'])+(float(coop['wall_timeout_s'])*len(cooperative_targets) if cooperative else 0.)
                         +localization['startup_attempts']*localization['startup_timeout_s'],
-                    task_wall_timeout_s=dict(explore=float(duration),find_targets=float(c['wall_timeout_s']),s1=float(c['wall_timeout_s']),c1=float(coop['wall_timeout_s'])),
-                    task_attempts=dict(explore=1,s1=int(c.get('rescue_max_retries',2))+1,c1=int(coop.get('rescue_repair_rounds',3))+1),
-                    task_navigation_attempts=dict(explore=1,s1=int(c.get('navigation_max_retries',2))+1,c1=int(coop.get('navigation_retries',2))+1),
+                    task_wall_timeout_s=dict(explore=float(duration),find_targets=float(search['wall_timeout_s']),single_rescue=float(c['wall_timeout_s']),cooperative_rescue=float(coop['wall_timeout_s']),
+                                             fleet_rescue=float(c['wall_timeout_s'])+float(coop['wall_timeout_s'])*len(cooperative_targets)),
+                    task_attempts=dict(explore=1,single_rescue=int(c.get('rescue_max_retries',2))+1,cooperative_rescue=int(coop.get('rescue_repair_rounds',3))+1),
+                    task_navigation_attempts=dict(explore=1,single_rescue=int(c.get('navigation_max_retries',2))+1,cooperative_rescue=int(coop.get('navigation_retries',2))+1),
                     worker_script=str(root/'src/edgeai_mission/scripts/mission_stage.py'),
                     unit_worker_script=str(root/'src/edgeai_mission/scripts/task_units.py'),
                     target_count=len(required_targets), required_targets=required_targets,
-                    target_observation_require_confirmation=c.get('require_confirmation',False),
-                    task_trees={task:str(trees/f'{task}.xml') for task in ('explore','find_targets','s1','c1')},
+                    target_observation_require_confirmation=search.get('require_confirmation',False),
+                    task_trees={task:str(trees/f'{name}.xml') for task,name in
+                                dict(explore='explore',find_targets='find_targets',single_rescue='fleet_rescue',
+                                     cooperative_rescue='fleet_rescue',
+                                     fleet_rescue='fleet_rescue').items()},
                     tree=str(trees/'integrated.xml'))
     if task2b_interactive:
         if task2b_plan or not settings['rescue_enabled']:
@@ -178,7 +188,7 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
         if not cooperative and any(t['kind']=='cooperative' for t in tasks):
             raise ValueError('Task 2B cooperative targets require cooperative rescue to be enabled')
         settings['task2b_plan']=tasks
-        settings['wall_timeout_s']+=2*sum(settings['task_wall_timeout_s']['s1' if t['kind']=='normal' else 'c1'] for t in tasks)
+        settings['wall_timeout_s']+=2*sum(settings['task_wall_timeout_s']['single_rescue' if t['kind']=='normal' else 'cooperative_rescue'] for t in tasks)
         shutil.copyfile(task2b_plan, directory/'task2b-plan.yaml')
     (directory/'mission-runtime.json').write_text(json.dumps(settings, indent=2))
     return settings

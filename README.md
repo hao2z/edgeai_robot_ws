@@ -2,7 +2,7 @@
 
 ROS 2 Jazzy / Gazebo 多机器人探索与救援。工作目录为本仓库；单机作为一台活动机器人的特例，使用 `/robot1`，双机使用 `/robot1`、`/robot2`，共享 `/map` 和 TF。
 
-默认流程：联合建图与寻找全部目标 → 保存地图、切换AMCL定位 → S1 → C1。
+默认流程：联合建图与寻找目标 → 保存地图、切换 AMCL 定位 → 单目标救援 → 协作目标救援。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Start-Autonomous-Mission.ps1
@@ -14,6 +14,11 @@ bash edgeai.sh mission --joint-mapping
 ```
 
 Windows启动参数在 `Start-Autonomous-Mission.ps1` 顶部；Linux入口运行 `bash edgeai.sh --help`。
+
+分级房间测试可用 `-Arena rooms_easy`、`-Arena rooms_medium`、`-Arena rooms_hard`。
+WSL 示例为 `bash edgeai.sh mission --joint-mapping --arena rooms_medium`。
+三个场地使用相同的两车起点和 3 个单目标、2 个协作目标，按 competition 规则救援。
+[房间布置](src/edgeai_simulation/config/room_arenas.yaml) · [目标与救援规则](src/edgeai_simulation/config/targets_rooms.yaml)
 
 手动导航使用 `Start-Navigation-Test.ps1`（如需确认实际专项入口，见[Windows入口](docs/windows-entrypoints.md)）或：
 

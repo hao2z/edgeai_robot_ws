@@ -45,7 +45,7 @@ Linux 显式运行：
 
 ```bash
 EDGEAI_ROS_BACKEND=native EDGEAI_CONTROLLER=mppi \
-  bash scripts/simulation/start-autonomous-exploration.sh 300
+  bash scripts/simulation/start-autonomous-mission.sh 300
 ```
 
 可选低加速度补丁已使用系统编译器/apt 头文件构建，并通过确定性回归；
@@ -54,7 +54,7 @@ EDGEAI_ROS_BACKEND=native EDGEAI_CONTROLLER=mppi \
 ```bash
 EDGEAI_ROS_BACKEND=native bash scripts/setup/build-mppi-runtime.sh
 EDGEAI_ROS_BACKEND=native EDGEAI_MPPI_USE_SOURCE=true EDGEAI_CONTROLLER=mppi \
-  bash scripts/simulation/start-autonomous-exploration.sh 300
+  bash scripts/simulation/start-autonomous-mission.sh 300
 ```
 
 设置 `EDGEAI_ROS_BACKEND=pixi` 可回退。`EDGEAI_GALLIUM_DRIVER=llvmpipe`

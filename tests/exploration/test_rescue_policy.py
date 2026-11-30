@@ -26,7 +26,10 @@ class RescueTests(unittest.TestCase):
         self.assertGreater(rescue_position(config,goal,measurement)[0],limit)
 
     def setUp(self):
-        self.c = yaml.safe_load((Path(__file__).resolve().parents[2]/'src/edgeai_navigation/config/normal_rescue.yaml').read_text())
+        root = Path(__file__).resolve().parents[2]/'src'
+        self.c = yaml.safe_load((root/'edgeai_mission/config/single_rescue.yaml').read_text())
+        arena = yaml.safe_load((root/'edgeai_simulation/config/targets.yaml').read_text())
+        self.c.update(arena['rescue_rules']['normal'])
 
     def test_localized_normal_without_confirmation(self):
         rows = [dict(id=10, type='cooperative', confirmed=True, yaw=0., x=1., y=2., spread_m=.01),
@@ -110,7 +113,7 @@ class RescueTests(unittest.TestCase):
         self.assertEqual(select_goal(self.c, {})['yaw'], .5)
 
     def test_midterm_s1_and_continuous_ten_seconds(self):
-        config = Path(__file__).resolve().parents[2]/'src/edgeai_navigation/config/midterm_single_rescue.yaml'
+        config = Path(__file__).resolve().parents[2]/'src/edgeai_mission/config/single_rescue_midterm.yaml'
         c = yaml.safe_load(config.read_text())
         validate_config(c)
         registry = dict(frame_id='map', targets=[

@@ -24,7 +24,7 @@
 
 观察终点要求空闲连通和车身净空。视线从实际相机位置向面板中心/边缘/角点进行二维 supercover 栅格射线检查，未知格、越界或中途占据格均拒绝，仅允许面板终点格占据。二维图不能表达障碍高度，此检查为保守近似，无法保证实际画面完全无遮挡；路径仍由 Nav2 验证。观察位使用 `/navigation/heading_to_pose` 面向面板，到达后保留连续 Spin。
 
-配置：感知频率、面板尺寸、同步/确认条件在 `src/edgeai_perception/config/suspect_targets.yaml`；调度、距离、图像边距、排除距离在 `midterm_single_rescue.yaml` 的 `search_suspects`。中期默认启用，通用场景关闭；非中期场景需按面板尺寸配置。
+感知频率、面板尺寸、同步与确认条件在 `src/edgeai_perception/config/suspect_targets.yaml`。调度、距离、图像边距和排除距离在 `src/edgeai_mission/config/target_search.yaml` 的 `search_suspects`。中期场地使用同目录的 `_midterm` 版本。两个版本都默认启用疑似目标搜寻。
 
 `/targets/suspected` 以 transient-local QoS 发布 map 坐标候选，供建图后启动的搜寻器立即取得；会话 `suspects.log`、`suspect-diagnostics.jsonl` 每五秒记录候选和平均处理耗时，新增 `accepted_rgbd` / `accepted_depth`、`reject_*`、`laser_supported` / `laser_missing` / `laser_unsynced` / `laser_tf_missing` 累计计数。候选字段 `source` 标明首次或最近匹配来源，`laser_supported` 标明本次观测是否获激光支持。`suspect-candidates.json` 保存最新诊断时的候选快照。`rescue.log`、`search_attempts` 记录实际观察位、投影宽高、距离和动作结果。完整侧视仍可能没有足够 RGB-D 像素，本实现尚未标定实际发现率。
 

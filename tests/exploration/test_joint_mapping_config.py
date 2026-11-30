@@ -19,14 +19,14 @@ class JointRuntimeConfig(unittest.TestCase):
         from launch import LaunchContext
         from edgeai_nav.fleet_config import namespaced_config
         env=dict(os.environ,EDGEAI_JOINT_MAPPING='true',EDGEAI_COOPERATIVE_RESCUE='true',
-                 EDGEAI_CONTROLLER='rpp',EDGEAI_NAV_PROFILE='rectangle')
+                 EDGEAI_CONTROLLER='rpp',EDGEAI_NAV_PROFILE='rectangle',EDGEAI_DEPTH_OBSTACLES='false')
         with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,env):
             directory=Path(tmp);runtime=directory/'nav2-runtime.yaml'
             subprocess.run([sys.executable,str(ROOT/'scripts/ros/prepare_navigation_runtime.py'),
-                str(ROOT/'src/edgeai_navigation/config/nav2_exploration_rectangle.yaml'),str(runtime)],check=True)
+                str(ROOT/'src/edgeai_navigation/config/nav2_common.yaml'),str(runtime)],check=True)
             subprocess.run([sys.executable, str(ROOT/'src/edgeai_mission/scripts/prepare_mission.py'),
                 '--root', str(ROOT), '--directory', str(directory),
-                '--rescue', str(ROOT/'src/edgeai_navigation/config/normal_rescue.yaml'),
+                '--rescue', str(ROOT/'src/edgeai_mission/config/single_rescue.yaml'),
                 '--map', str(directory/'map'), '--duration', '600', '--backend', 'native',
                 '--cooperative', 'true', '--robots-file',
                 str(ROOT/'src/edgeai_simulation/config/robots_joint_development.yaml'), '--targets-file',
@@ -35,7 +35,7 @@ class JointRuntimeConfig(unittest.TestCase):
             self.assertEqual(config['initial_relative_pose'], [0., .8, 0.])
             self.assertEqual(config['fleet']['robots']['robot2']['initial_relative_pose'], [0., .8, 0.])
             self.assertIn(dict(id=10, type='cooperative'), config['required_targets'])
-            self.assertEqual(config['fleet']['task_robots']['c1'], ['robot1', 'robot2'])
+            self.assertEqual(config['fleet']['task_robots']['cooperative_rescue'], ['robot1', 'robot2'])
             spec=importlib.util.spec_from_file_location('joint_launch',ROOT/'src/edgeai_mission/launch/joint_mapping_mission.launch.py')
             launch=importlib.util.module_from_spec(spec);spec.loader.exec_module(launch)
             context=LaunchContext();context.launch_configurations['directory']=str(directory)
@@ -54,6 +54,13 @@ class JointRuntimeConfig(unittest.TestCase):
                 self.assertEqual(c['global_costmap']['global_costmap']['ros__parameters']['global_frame'],'map')
                 self.assertEqual(c['velocity_smoother']['ros__parameters']['odom_topic'],'odom')
             self.assertNotIn('depth_layer',second['local_costmap']['local_costmap']['ros__parameters']['plugins'])
+            expected_peer = yaml.safe_load((ROOT/'src/edgeai_navigation/config/peer_costmap.yaml').read_text())
+            for cfg, other in ((first,'robot2'),(second,'robot1')):
+                peer = cfg['global_costmap']['global_costmap']['ros__parameters']['peer_footprint']
+                self.assertEqual(peer['path_topic'],'/cooperative_rescue/active_path/'+other)
+                self.assertEqual(peer['body_range_m'],expected_peer['global_body_range_m'])
+            self.assertEqual(yaml.safe_load((directory/'fleet-localization-config.yaml').read_text())['peer_costmap'],
+                             expected_peer)
             for name in ('robot1','robot2'):
                 explorer=yaml.safe_load((directory/name/'frontier-runtime.yaml').read_text())['/**']['ros__parameters']
                 self.assertEqual(explorer['completion_event_topic'],'/'+name+'/exploration_complete')

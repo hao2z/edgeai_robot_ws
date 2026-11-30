@@ -19,37 +19,44 @@ class PeerYieldTests(unittest.TestCase):
             yield_max_attempts=2,yield_sample_spacing_m=.2,yield_min_distance_m=1.,
             yield_max_distance_m=3.,yield_requester_clearance_m=1.,yield_route_clearance_m=.5,
             yield_max_candidates=20,yield_navigation_timeout_s=90.)
-        poses={'':[.55,2.05,0.],'robot2':[2.55,2.05,0.]}
+        poses={'robot1':[.55,2.05,0.],'robot2':[2.55,2.05,0.]}
         twist=S(linear=S(x=0.,y=0.),angular=S(z=0.))
         odom=S(header=S(stamp=S(sec=1,nanosec=0)),twist=S(twist=twist))
         events=[]
         n=S(c=dict(yielding=settings,max_data_age_s=.5),map=grid,odom={r:odom for r in poses},
             states={r:dict(phase='IDLE') for r in poses},handles=[],footprint=[[-.1,-.1],[.1,-.1],[.1,.1],[-.1,.1]])
         n.now=lambda:1.;n.check_owner=lambda:None;n.begin_yield=lambda peer:None
-        n.tf_pose=lambda frame:list(poses['robot2' if frame.startswith('robot2/') else ''])
+        n.tf_pose=lambda frame:list(poses['robot2' if frame.startswith('robot2/') else 'robot1'])
         n.event=lambda phase,**data:events.append((phase,data))
         unit=PeerYieldUnit(n,{})
         return unit,n,poses,events
 
     def test_only_actual_peer_blockage_creates_yield_context(self):
         u,n,poses,_=self.make_unit()
-        u.diagnose([dict(robot='',goal=[4.45,2.05,0.])])
+        u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
         self.assertEqual(u.context['peer'],'robot2')
         poses['robot2']=[1.,1.,0.]
-        with self.assertRaisesRegex(RuntimeError,'No confirmed'):u.diagnose([dict(robot='',goal=[4.45,2.05,0.])])
+        with self.assertRaisesRegex(RuntimeError,'No confirmed'):u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
         self.assertIsNone(u.context)
+
+    def test_far_peer_is_not_evaluated_for_blockage(self):
+        unit, node, _, events = self.make_unit()
+        node.c['yielding']['yield_nearby_radius_m'] = 1.4
+        with self.assertRaisesRegex(RuntimeError, 'No confirmed'):
+            unit.diagnose([dict(robot='robot1', goal=[4.45,2.05,0.])])
+        self.assertFalse(events)
 
     def test_active_peer_cannot_be_ordered_to_yield(self):
         u,n,_,_=self.make_unit();n.states['robot2']['phase']='NAVIGATING'
-        with self.assertRaisesRegex(RuntimeError,'No confirmed'):u.diagnose([dict(robot='',goal=[4.45,2.05,0.])])
+        with self.assertRaisesRegex(RuntimeError,'No confirmed'):u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
 
     def test_stopped_active_requester_can_request_idle_peer_yield(self):
-        u,n,_,_=self.make_unit();n.states['']['phase']='ACTIVE'
-        u.diagnose([dict(robot='',goal=[4.45,2.05,0.])])
+        u,n,_,_=self.make_unit();n.states['robot1']['phase']='ACTIVE'
+        u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
         self.assertEqual(u.context['peer'],'robot2')
 
     def test_native_rejection_consumes_attempt_without_dispatch(self):
-        u,n,_,_=self.make_unit();u.diagnose([dict(robot='',goal=[4.45,2.05,0.])])
+        u,n,_,_=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
         n.goal_pose=lambda p:p;n.plan={'robot2':object()}
         n.action=lambda *args:S(status=6,result=S(error_code=208,path=S(poses=[])))
         with self.assertRaisesRegex(RuntimeError,'Native planner'):u.select()
@@ -64,23 +71,24 @@ class PeerYieldTests(unittest.TestCase):
         return u.poll()
 
     def test_action_success_without_movement_does_not_release_route(self):
-        u,n,poses,_=self.make_unit();u.diagnose([dict(robot='',goal=[4.45,2.05,0.])])
+        u,n,poses,_=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
+        u.context['terminal_seen']=time.monotonic()-1.
         with self.assertRaisesRegex(RuntimeError,'did not restore'):self.completed(u,n,poses,poses['robot2'])
         self.assertEqual(u.pending,{})
 
     def test_measured_yield_releases_route_and_cleans_action(self):
-        u,n,poses,events=self.make_unit();u.diagnose([dict(robot='',goal=[4.45,2.05,0.])])
+        u,n,poses,events=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
         self.assertTrue(self.completed(u,n,poses,[1.2,1.,0.])['complete'])
         self.assertTrue(events[-1][1]['route_released'])
         self.assertEqual(n.handles,[])
 
     def test_external_cancel_is_fatal(self):
-        u,n,poses,_=self.make_unit();u.diagnose([dict(robot='',goal=[4.45,2.05,0.])])
+        u,n,poses,_=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
         with self.assertRaises(RuntimeError) as error:self.completed(u,n,poses,poses['robot2'],5)
         self.assertEqual(error.exception.category,'fatal')
 
     def test_yield_uses_position_navigation_and_registers_pending_action(self):
-        u,n,poses,_=self.make_unit();u.diagnose([dict(robot='',goal=[4.45,2.05,0.])])
+        u,n,poses,_=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
         u.context['yield_goal']=[1.2,1.,0.]
         result=Future();sent=Future()
         handle=S(accepted=True,get_result_async=lambda:result)
@@ -96,7 +104,7 @@ class PeerYieldTests(unittest.TestCase):
         self.assertEqual(len(requests),1)
 
     def test_timeout_requires_confirmed_terminal_before_retry(self):
-        u,n,poses,_=self.make_unit();u.diagnose([dict(robot='',goal=[4.45,2.05,0.])])
+        u,n,poses,_=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
         u.context['deadline']=time.monotonic()-1
         result=Future();cancel=Future();cancel.set_result(S())
         def cancel_goal():
@@ -109,7 +117,7 @@ class PeerYieldTests(unittest.TestCase):
         self.assertEqual(n.handles,[])
 
     def test_unknown_timeout_terminal_is_fatal_and_keeps_handle_for_cleanup(self):
-        u,n,poses,_=self.make_unit();u.diagnose([dict(robot='',goal=[4.45,2.05,0.])])
+        u,n,poses,_=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
         u.context['deadline']=time.monotonic()-1
         result=Future();handle=S(cancel_goal_async=lambda:Future())
         u.pending['robot2']=(handle,result,[1.,1.,0.]);n.handles.append(handle)

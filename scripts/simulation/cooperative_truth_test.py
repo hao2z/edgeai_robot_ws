@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone dual-robot C1 test: static truth map/target, estimated AMCL poses."""
+"""Standalone cooperative rescue test using a static truth map and AMCL poses."""
 import argparse
 import json
 import os
@@ -31,7 +31,7 @@ def main():
     if args.duration<=0:parser.error('Invalid time budget')
     nav=yaml.safe_load(args.params.read_text())
     # Use current shared costmap layers when replaying an older controller snapshot.
-    shared=yaml.safe_load((ROOT/'src/edgeai_navigation/config/nav2_exploration_rectangle.yaml').read_text())
+    shared=yaml.safe_load((ROOT/'src/edgeai_navigation/config/nav2_common.yaml').read_text())
     global_params=nav['global_costmap']['global_costmap']['ros__parameters']
     global_params['plugins']=shared['global_costmap']['global_costmap']['ros__parameters']['plugins']
     global_params['obstacle_layer']=shared['global_costmap']['global_costmap']['ros__parameters']['obstacle_layer']
@@ -42,8 +42,12 @@ def main():
         navigation=ROOT/'src/edgeai_navigation'
         sys.path.insert(0,str(navigation/'scripts'))
         from fleet_config import configure_peer_costmaps
-        coop=yaml.safe_load((navigation/'config/cooperative_rescue.yaml').read_text())
-        configure_peer_costmaps(nav,'robot1',coop.get('peer_costmap',{}))
+        peer=yaml.safe_load((navigation/'config/peer_costmap.yaml').read_text())
+        coop=yaml.safe_load((ROOT/'src/edgeai_mission/config/cooperative_rescue.yaml').read_text())
+        localization=yaml.safe_load((ROOT/'src/edgeai_mission/config/fleet_localization.yaml').read_text())
+        localization['peer_costmap']=peer
+        (directory/'fleet-localization-config.yaml').write_text(yaml.safe_dump(localization))
+        configure_peer_costmaps(nav,'robot1',peer)
     from edgeai_nav.fleet_config import namespaced_config
     src_ns='robot1' if nav['bt_navigator']['ros__parameters'].get('robot_base_frame','').startswith('robot1/') else ''
     nav=namespaced_config(nav,'robot1',source_namespace=src_ns)
@@ -52,12 +56,15 @@ def main():
     world=directory/'truth-world.sdf';make_world(share,targets,world,share/'worlds/midterm.sdf')
     generate(world,directory/'cooperative-map')
     data=yaml.safe_load(targets.read_text())
+    if not args.filter_check:
+        cooperative_target, = [target for target in data['targets'] if target['type']=='cooperative']
+        coop['target_id'] = cooperative_target['id']
     (directory/'cooperative-targets.json').write_text(json.dumps(dict(frame_id="map",targets=[
         dict(id=t['id'],type=t['type'],x=t['pose'][0],y=t['pose'][1],yaw=t['pose'][5],
              confirmed=True,spread_m=0.,observations=1,source='specified arena coordinates')
         for t in data['targets']]),indent=2))
     robots=yaml.safe_load((share/'config/robots_midterm.yaml').read_text())
-    # First robot starts beside S1, as after successful single rescue.
+    # First robot starts near the single-robot rescue position.
     if not args.filter_check:robots['robots'][0]['pose']=[1.,3.65,.01,0.,0.,1.5707963267948966]
     (directory/'robots.yaml').write_text(yaml.safe_dump(robots))
     (directory/'cooperative-test-initial.json').write_text(json.dumps([
@@ -146,28 +153,33 @@ def main():
         import rclpy
         from rclpy.action import ActionClient
         from edgeai_mission.action import ExecuteTask
-        task_tree=directory/'c1-task.xml'
-        task_tree.write_text((ROOT/'src/edgeai_mission/config/tasks/c1.xml').read_text())
+        task_tree=directory/'cooperative_rescue-task.xml'
+        task_tree.write_text((ROOT/'src/edgeai_mission/config/tasks/fleet_rescue.xml').read_text())
+        normal_profile = ROOT/'src/edgeai_mission/config/single_rescue_midterm.yaml'
+        (directory/'rescue-config.yaml').write_text(normal_profile.read_text())
+        (directory/'cooperative-rescue-config.yaml').write_text(yaml.safe_dump(coop))
         settings=dict(directory=str(directory),project_root=str(ROOT),cooperative_static_test=True,external_navigation=True,
-            wall_timeout_s=args.duration,task_trees=dict(c1=str(task_tree)),
+            required_targets=[dict(id=coop['target_id'],type='cooperative')],
+            wall_timeout_s=args.duration,task_wall_timeout_s=dict(cooperative_rescue=args.duration),
+            task_trees=dict(cooperative_rescue=str(task_tree)),
             unit_worker_script=str(ROOT/'src/edgeai_mission/scripts/task_units.py'))
         config=directory/'mission-runtime.json';config.write_text(json.dumps(settings,indent=2))
         binary=Path(get_package_prefix('edgeai_mission'))/'lib/edgeai_mission/task_executor'
-        launch('c1-task',[str(binary),'--ros-args','-p','config:='+str(config),'-p','task_name:=c1'])
+        launch('cooperative_rescue-task',[str(binary),'--ros-args','-p','config:='+str(config),'-p','task_name:=cooperative_rescue'])
         time.sleep(8.);(directory/'ready').touch();print('COOPERATIVE TRUTH TEST '+str(directory),flush=True)
         peer=rclpy.create_node('cooperative_test_client')
         try:
-            client=ActionClient(peer,ExecuteTask,'/mission/tasks/c1/execute')
-            if not client.wait_for_server(timeout_sec=10.):raise RuntimeError('C1 task server unavailable')
+            client=ActionClient(peer,ExecuteTask,'/mission/tasks/cooperative_rescue/execute')
+            if not client.wait_for_server(timeout_sec=10.):raise RuntimeError('cooperative rescue task server unavailable')
             end=time.monotonic()+args.duration
             def wait(future):
                 while not future.done() and time.monotonic()<end:
                     rclpy.spin_once(peer,timeout_sec=.025);rclpy.spin_once(bootstrap,timeout_sec=.025)
-                if not future.done():raise subprocess.TimeoutExpired('C1 task Action',args.duration)
+                if not future.done():raise subprocess.TimeoutExpired('cooperative rescue task Action',args.duration)
                 return future.result()
             handle=wait(client.send_goal_async(ExecuteTask.Goal(
-                task_id=directory.name+':c1',target_ids=[coop['target_id']])))
-            if not handle.accepted:raise RuntimeError('C1 task rejected')
+                task_id=directory.name+':cooperative_rescue',target_ids=[coop['target_id']])))
+            if not handle.accepted:raise RuntimeError('cooperative rescue task rejected')
             terminal=wait(handle.get_result_async())
             result=0 if terminal.status==4 and terminal.result.success else 1
             (directory/'task-action-result.json').write_text(json.dumps(dict(success=result==0,reason=terminal.result.reason,result_json=terminal.result.result_json)))

@@ -14,20 +14,22 @@ from edgeai_tasks.cooperative_policy import footprint_clear, separated
 
 
 class FleetRescueUnits(ExplorationUnits):
-    task_name = 's1'
+    task_name = 'single_rescue'
+    result_name = 'rescue-result.json'
     event_prefix = 'FLEET_RESCUE_'
-    operations = ['acquire', 'select_target', 'check_rescue', 'record_success']
+    operations = ('acquire', 'select_target', 'advance_rescues',
+                  'dispatch_rescues', 'check_complete', 'record_success')
 
     def __init__(self, c, unit_factory):
         settings = yaml.safe_load((Path(c['directory'])/'rescue-config.yaml').read_text())
         fleet = c.get('fleet')
         if fleet:
-            fleet = dict(fleet, mapping_robots=fleet['task_robots']['s1'])
+            fleet = dict(fleet, mapping_robots=fleet['task_robots']['single_rescue'])
         super().__init__(dict(c, **({'fleet': fleet} if fleet else {}),
             exploration_timeout_s=settings['wall_timeout_s'],
             exploration_assignment=dict(c.get('exploration_assignment', {}),
                                         **c.get('single_rescue_assignment', {}))))
-        self.children = {r:unit_factory('s1', dict(c, robot=r)) for r in self.robots}
+        self.children = {r:unit_factory('single_rescue', dict(c, robot=r)) for r in self.robots}
         self.data_nodes = [self.node]+[u.node for u in self.children.values()]
         self.held_assignments = {}
         self.remaining = {}
@@ -69,7 +71,7 @@ class FleetRescueUnits(ExplorationUnits):
                 entry['check_error'] = error
 
     def _save(self):
-        path = self.directory/'s1-assignment-result.json'
+        path = self.directory/'single_rescue-assignment-result.json'
         tmp = path.with_suffix('.tmp')
         tmp.write_text(json.dumps(dict(success=self.success and not self.skipped, reason=self.fatal_reason,
             assignments=self.assignments, failures=self.failures, failure_history=self.policy.history,
@@ -272,7 +274,7 @@ class FleetRescueUnits(ExplorationUnits):
             elif wall - self.waiting_since.setdefault(target_id, wall) >= self.settings['assignment_timeout_s']:
                 self.skip(target_id, 'No feasible available rescue assignment before timeout')
 
-    def tick_rescues(self):
+    def advance_rescues(self):
         self._advance()
         self.check_owner()
         if time.monotonic() >= self.work_deadline:
@@ -345,7 +347,7 @@ class FleetRescueUnits(ExplorationUnits):
                     self._cancel(entry, str(error))
                 else:
                     self.release(robot, reason=str(error))
-        self.dispatch_rescues()
+    def check_complete(self):
         return dict(complete=not self.remaining, inflight=len(self.held_assignments),
                     rescued=len(self.completed), skipped=len(self.skipped))
 
@@ -357,7 +359,7 @@ class FleetRescueUnits(ExplorationUnits):
         summary = dict(results[0]) if len(results) == 1 else {}
         summary.update(success=all_rescued, stage_completed=True, target_results=results,
                        skipped_targets=list(self.skipped.values()))
-        path = self.directory/'rescue-result.json'
+        path = self.directory/self.result_name
         temporary = path.with_suffix('.tmp')
         temporary.write_text(json.dumps(summary, indent=2))
         temporary.replace(path)
@@ -367,8 +369,12 @@ class FleetRescueUnits(ExplorationUnits):
         return dict(complete=True)
 
     def invoke(self, op):
-        return {'acquire':self.acquire, 'select_target':self.select_targets,
-                'check_rescue':self.tick_rescues, 'record_success':self.record_success}[op]()
+        operations = dict(acquire=self.acquire, select_target=self.select_targets,
+                          advance_rescues=self.advance_rescues, dispatch_rescues=self.dispatch_rescues,
+                          check_complete=self.check_complete, record_success=self.record_success)
+        if op in ('advance_rescues', 'dispatch_rescues', 'check_complete'):
+            self.check_owner()
+        return operations[op]() or {}
 
     def close(self):
         if self.closed:

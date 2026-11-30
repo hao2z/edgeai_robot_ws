@@ -37,6 +37,9 @@ def setup(context):
         if len(robot['pose']) != 6 or not all(math.isfinite(v) for v in robot['pose']):
             raise ValueError('Robot poses must contain six finite values')
     imu = support.load_yaml(LaunchConfiguration('imu_file').perform(context))
+    gyro_weight = float(imu.get('gyro_weight', 0.75))
+    if not 0 <= gyro_weight <= 1:
+        raise ValueError('gyro_weight must be between 0 and 1')
     world_dir = Path(tempfile.mkdtemp(prefix='edgeai_world_'))
     world_path = world_dir / 'arena.sdf'
     support.make_world(share, LaunchConfiguration('targets_file').perform(context), world_path,
@@ -152,6 +155,16 @@ def setup(context):
             bridge_types.pop('scan', None)
         if 'imu_sensor' in disabled_sensors:
             bridge_types.pop('imu/data_raw', None)
+        fuse_gyro = gyro_weight > 0 and 'imu/data_raw' in bridge_types
+        if fuse_gyro:
+            # The fused node owns odom -> base_footprint. Keep the wheel odometry as input.
+            bridge_types.pop('tf')
+            actions.append(Node(package='edgeai_simulation', executable='gyro_odometry',
+                                namespace=ns, name='gyro_odometry', parameters=[{
+                                    'gyro_weight': gyro_weight,
+                                    'gyro_max_gap_s': float(imu.get('gyro_max_gap_s', 0.04)),
+                                    'gyro_zero_rate_rad_s': float(imu.get('gyro_zero_rate_rad_s', 0.007)),
+                                }]))
         bridge_parameters = {'use_sim_time': True}
         if os.environ.get('EDGEAI_EAGER_POINT_CLOUD', 'false').lower() != 'true' and 'camera/points' in bridge_types:
             # The depth filter normally projects sampled depth pixels itself.
@@ -166,7 +179,8 @@ def setup(context):
             bridge_parameters['config_file'] = str(cloud_config)
         arguments = [f'{topic(name)}@{ros}[{gz}' for name, (ros, gz) in bridge_types.items()]
         arguments.append(f'{topic("cmd_vel")}@geometry_msgs/msg/Twist]gz.msgs.Twist')
-        remaps = [(topic('tf'), '/tf')]
+        remaps = ([(topic('odom'), topic('wheel/odom'))] if fuse_gyro
+                  else [(topic('tf'), '/tf')])
         if truth:
             gz_pose = f'/model/{entity}/pose'
             arguments.append(f'{gz_pose}@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V')

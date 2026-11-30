@@ -118,7 +118,7 @@ class LocalizationTracking(unittest.TestCase):
         rclpy.init()
         try:
             with tempfile.TemporaryDirectory() as temporary:
-                config=yaml.safe_load((ROOT/'src/edgeai_navigation/config/cooperative_rescue.yaml').read_text())
+                config=yaml.safe_load((ROOT/'src/edgeai_mission/config/fleet_localization.yaml').read_text())
                 n=LocalizationRuntime(temporary,config)
                 try:
                     self.assertEqual(len(n.initialization_subscriptions),7)
@@ -134,11 +134,12 @@ class LocalizationTracking(unittest.TestCase):
                 finally:n.destroy_node()
         finally:rclpy.shutdown()
 
-    def test_c1_tree_reuses_prepared_localization(self):
+    def test_shared_rescue_tree_reuses_prepared_localization(self):
         import xml.etree.ElementTree as ET
-        tree=ET.parse(ROOT/'src/edgeai_mission/config/tasks/c1.xml')
+        tree=ET.parse(ROOT/'src/edgeai_mission/config/tasks/fleet_rescue.xml')
         operations=[n.attrib['operation'] for n in tree.iter('TaskUnit')]
-        self.assertIn('wait_navigation_ready',operations)
+        self.assertIn('acquire',operations)
+        self.assertIn('dispatch_rescues',operations)
         self.assertNotIn('localize',operations)
 
 

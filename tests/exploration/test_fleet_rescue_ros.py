@@ -79,8 +79,8 @@ class FleetRescueROS(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory(prefix='fleet-rescue-') as temporary:
                 d=Path(temporary)
-                settings=yaml.safe_load((ROOT/'src/edgeai_navigation/config/normal_rescue.yaml').read_text())
-                settings.update(goal_source='detected_target',target_id=1,dwell_s=.2,settle_margin_s=0.,
+                settings=yaml.safe_load((ROOT/'src/edgeai_mission/config/single_rescue.yaml').read_text())
+                settings.update(normal_offset_m=.4,goal_source='detected_target',target_id=1,dwell_s=.2,settle_margin_s=0.,
                     # This tests assignment/recovery, not subsecond sensor deadlines.
                     # Leave scheduling headroom while Gazebo may be running elsewhere.
                     max_data_age_s=2.,retry_tf_max_age_s=.8,
@@ -95,9 +95,9 @@ class FleetRescueROS(unittest.TestCase):
                 geometry=dict(footprint=json.dumps([[-.2,-.15],[.2,-.15],[.2,.15],[-.2,.15]]),footprint_padding=.01)
                 (d/'nav2-runtime.yaml').write_text(yaml.safe_dump(dict(global_costmap=dict(global_costmap=dict(ros__parameters=geometry)))))
                 c=dict(directory=str(d),project_root=str(ROOT),joint_mapping=True,wall_timeout_s=40.,
-                    task_wall_timeout_s=dict(s1=38.),task_attempts=dict(s1=1),task_navigation_attempts=dict(s1=3),
+                    task_wall_timeout_s=dict(single_rescue=38.),task_attempts=dict(single_rescue=1),task_navigation_attempts=dict(single_rescue=3),
                     unit_worker_script=str(ROOT/'src/edgeai_mission/scripts/task_units.py'),
-                    task_trees=dict(s1=str(ROOT/'src/edgeai_mission/config/tasks/s1.xml')),
+                    task_trees=dict(single_rescue=str(ROOT/'src/edgeai_mission/config/tasks/fleet_rescue.xml')),
                     single_rescue_assignment=dict(max_navigation_attempts=1,max_retry_rounds=1,
                         reservation_radius_m=.15,failure_cooldown_s=10.))
                 if multiple:
@@ -116,7 +116,7 @@ class FleetRescueROS(unittest.TestCase):
                 action='/mission/tests/'+d.name.replace('-','_')+'/execute'
                 with (d/'executor.log').open('w+') as log:
                     process=subprocess.Popen([str(binary),'--ros-args','-p','config:='+str(config),
-                        '-p','task_name:=s1','-r','/mission/tasks/s1/execute:='+action],stdout=log,stderr=log,
+                        '-p','task_name:=single_rescue','-r','/mission/tasks/single_rescue/execute:='+action],stdout=log,stderr=log,
                         env=dict(os.environ,ROS_DOMAIN_ID=str(domain)))
                     client=ActionClient(first,ExecuteTask,action)
                     self.assertTrue(client.wait_for_server(timeout_sec=8.))
@@ -130,16 +130,16 @@ class FleetRescueROS(unittest.TestCase):
                         self.assertFalse(wait(client.send_goal_async(ExecuteTask.Goal(task_id='empty'))).accepted)
                         self.assertFalse(wait(client.send_goal_async(ExecuteTask.Goal(task_id='duplicate',target_ids=[3,3]))).accepted)
                     ids=[3] if selected_only else [target['id'] for target in targets]
-                    handle=wait(client.send_goal_async(ExecuteTask.Goal(task_id='assigned-s1',target_ids=ids)))
+                    handle=wait(client.send_goal_async(ExecuteTask.Goal(task_id='assigned-single_rescue',target_ids=ids)))
                     self.assertTrue(handle.accepted)
                     terminal=wait(handle.get_result_async())
-                    evidence=(d/'rescue.log').read_text()+'\n'+(d/'task-unit-events.jsonl').read_text()
+                    evidence='\n'.join(p.read_text() for p in (d/'rescue.log',d/'task-unit-events.jsonl') if p.exists())
                     self.assertEqual(terminal.status,6 if fail_all or partial or missing else 4,terminal.result.reason+'\n'+evidence)
-                    self.assertEqual(terminal.result.task_id,'assigned-s1')
+                    self.assertEqual(terminal.result.task_id,'assigned-single_rescue')
                     self.assertEqual(list(terminal.result.target_ids),ids)
                     self.assertEqual(set(terminal.result.completed_target_ids),set() if fail_all else {1} if partial or missing else set(ids))
                     self.assertTrue(all(n.mode=='STOPPED' for n in peers.values()),evidence)
-                    history=json.loads((d/'s1-assignment-result.json').read_text())
+                    history=json.loads((d/'single_rescue-assignment-result.json').read_text())
                     if fail_all:
                         self.assertFalse(history['success'])
                         self.assertEqual(sum(f['kind']=='rescue' for f in history['failures']),2,evidence)

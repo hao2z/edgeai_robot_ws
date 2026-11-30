@@ -1,4 +1,4 @@
-# C1救援导航；allow_reverse联动原生Lattice与RPP，不影响S1。
+# 协作救援导航；allow_reverse联动原生Lattice与RPP，不影响单机救援。
 # 本次先保留前进默认；需要倒车时改为true。
 require_heading: true
 allow_reverse: true

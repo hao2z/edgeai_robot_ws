@@ -19,8 +19,8 @@ def setup(context):
     exploration=Path(get_package_share_directory('edgeai_exploration'))
     source=yaml.safe_load((directory/'nav2-runtime.yaml').read_text())
     secondary=namespaced_config(source,'robot2',source_namespace='robot1')
-    cooperative=yaml.safe_load((nav/'config/cooperative_rescue.yaml').read_text())
-    configure_peer_costmaps(secondary,'robot2',cooperative.get('peer_costmap',{}))
+    peer=yaml.safe_load((nav/'config/peer_costmap.yaml').read_text())
+    configure_peer_costmaps(secondary,'robot2',peer)
     second=directory/'robot2';second.mkdir(exist_ok=True)
     (second/'nav2-runtime.yaml').write_text(yaml.safe_dump(secondary,sort_keys=False))
     footprint=json.loads(source['global_costmap']['global_costmap']['ros__parameters']['footprint'])
@@ -41,7 +41,7 @@ def setup(context):
         IncludeLaunchDescription(PythonLaunchDescriptionSource(str(nav/'launch/managed_navigation.launch.py')),
             launch_arguments={'namespace':'robot2','params_file':str(second/'nav2-runtime.yaml')}.items()),
         ExecuteProcess(cmd=['python3','-u',str(nav/'scripts/navigation_authority.py'),'--directory',str(second),
-            '--mode','STOPPED','--tree',str(nav/'config/behavior_trees/explore_recovery.xml'),
+            '--mode','STOPPED','--tree',str(nav/'config/behavior_trees/navigate_with_recovery.xml'),
             '--ros-args','-r','__ns:=/robot2','-p','use_sim_time:=true'],output='screen'),
     ]
     frontier=yaml.safe_load((exploration/'config/frontier_exploration.yaml').read_text())

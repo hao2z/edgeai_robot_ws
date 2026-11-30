@@ -67,10 +67,10 @@ def rescue_yaw_error(pose,target):
 
 
 def parking_pairs(grid,target,footprint,config):
-    if target.get('yaw') is None:raise ValueError('C1 normal not available')
+    if target.get('yaw') is None:raise ValueError('Cooperative target normal not available')
     candidates=[]
     for radius in config.get('parking_radii_m',[.50,.55,.60]):
-        if not math.isfinite(radius) or radius<=0:raise ValueError('Invalid C1 parking radius')
+        if not math.isfinite(radius) or radius<=0:raise ValueError('Invalid cooperative parking radius')
         if radius>config['radius_m']-config['position_margin_m']+1e-6:continue
         for degrees in (0,25,-25,45,-45,65,-65):
             yaw=target['yaw']+math.radians(degrees)
@@ -80,7 +80,7 @@ def parking_pairs(grid,target,footprint,config):
     pairs=[(a,b) for i,a in enumerate(candidates) for b in candidates[i+1:]
            if math.dist(a[:2],b[:2])>=config['min_separation_m'] and separated(
                a,b,footprint,config.get('parking_peer_clearance_m',.08)/2)]
-    if not pairs:raise ValueError('No clear, separated C1 parking pair')
+    if not pairs:raise ValueError('No clear, separated cooperative parking pair')
     return pairs
 
 

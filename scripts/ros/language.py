@@ -9,6 +9,8 @@ ALIASES = {'zh': 'zh', 'zh-cn': 'zh', 'zh-hans': 'zh', 'en': 'en', 'en-us': 'en'
 TEXT = {
     '机器人1': 'Robot 1', '机器人2': 'Robot 2',
     '开始任务：': 'Starting task: ', '开始阶段：': 'Starting stage: ',
+    '预规划失败，交由导航行为树选路并恢复': 'Preplanning failed. Nav2 will plan and recover during navigation.',
+    '双车车身重叠，尝试让对方短距脱困': 'Robot footprints overlap. Trying a short escape with the peer.',
     ' 秒后重试：': ' s before retry: ', '任务暂停，等待人工处理：': 'Mission paused for operator: ',
     '成功': 'Succeeded', '失败': 'Failed', '成功：': 'Succeeded: ', '失败：': 'Failed: ',
     '未确认任务已停止': 'Task stop is unconfirmed', '任务执行状态未知': 'Task state unknown',

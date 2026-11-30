@@ -24,8 +24,8 @@ class FleetSearchROS(unittest.TestCase):
         rclpy.init()
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                settings=yaml.safe_load((ROOT/'src/edgeai_navigation/config/midterm_single_rescue.yaml').read_text())
-                (Path(tmp)/'rescue-config.yaml').write_text(yaml.safe_dump(settings))
+                settings=yaml.safe_load((ROOT/'src/edgeai_mission/config/target_search_midterm.yaml').read_text())
+                (Path(tmp)/'target-search-config.yaml').write_text(yaml.safe_dump(settings))
                 unit=FleetSearchUnits(dict(directory=tmp,required_targets=[dict(id=1,type='normal')]))
                 try:
                     self.assertEqual(set(unit.nav),{'robot1','robot2'})

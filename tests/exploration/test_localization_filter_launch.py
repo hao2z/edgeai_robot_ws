@@ -12,7 +12,7 @@ ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'src/edgeai_navigation/scripts'))
 from fleet_config import namespaced_config
 from navigation_config import load_navigation
-spec=importlib.util.spec_from_file_location('cooperative_launch',ROOT/'src/edgeai_navigation/launch/cooperative_navigation.launch.py')
+spec=importlib.util.spec_from_file_location('cooperative_launch',ROOT/'src/edgeai_navigation/launch/fleet_localization.launch.py')
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 
 
@@ -23,11 +23,12 @@ class LocalizationFilterLaunch(unittest.TestCase):
             filtering=yaml.safe_load((ROOT/'src/edgeai_navigation/config/fleet_scan_filter.yaml').read_text())
             filtering['localization']['enabled']=enabled
             (share/'config/fleet_scan_filter.yaml').write_text(yaml.safe_dump(filtering))
+            (share/'config/amcl_correction_guard.yaml').write_text('enabled: false\n')
             nav=load_navigation(ROOT/'src/edgeai_navigation/config','rpp')
-            nav['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml']=str(ROOT/'src/edgeai_navigation/config/behavior_trees/explore_recovery.xml')
+            nav['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml']=str(ROOT/'src/edgeai_navigation/config/behavior_trees/navigate_with_recovery.xml')
             originals=[]
-            for ns in ('','robot2'):
-                folder=d/ns;config=namespaced_config(nav,ns) if ns else nav
+            for ns in ('robot1','robot2'):
+                folder=d if ns=='robot1' else d/ns;config=namespaced_config(nav,ns)
                 text=yaml.safe_dump(config);originals.append(text);(folder/'nav2-runtime.yaml').write_text(text)
             context=LaunchContext();context.launch_configurations['directory']=str(d)
             if reuse:context.launch_configurations['reuse_robot2_navigation']='true'
@@ -41,23 +42,26 @@ class LocalizationFilterLaunch(unittest.TestCase):
             authorities=[c for c in processes.call_args_list if any('navigation_authority.py' in str(a) for a in c.kwargs['cmd'])]
             self.assertEqual(len(authorities),0 if reuse or single else 1)
             self.assertEqual([c.kwargs['namespace'] for c in nodes.call_args_list
-                if c.kwargs.get('executable')=='amcl'],[''] if single else ['','robot2'])
+                if c.kwargs.get('executable')=='amcl'],['robot1'] if single else ['robot1','robot2'])
             managers=[c.kwargs for c in nodes.call_args_list if c.kwargs.get('executable')=='lifecycle_manager']
-            self.assertEqual(len(managers),1 if single else 2)
-            self.assertEqual(managers[0]['parameters'][0]['node_names'],['map_server','amcl'])
+            self.assertEqual(len(managers),2 if single else 3)
+            self.assertEqual(managers[0]['parameters'][0]['node_names'],['map_server'])
+            self.assertEqual(managers[1]['namespace'],'robot1')
+            self.assertEqual(managers[1]['parameters'][0]['node_names'],['amcl'])
             if not single:
-                self.assertEqual(managers[1]['namespace'],'robot2')
-                self.assertEqual(managers[1]['parameters'][0]['node_names'],['amcl'])
-            for i,ns in enumerate(('',) if single else ('','robot2')):
-                folder=d/ns
+                self.assertEqual(managers[2]['namespace'],'robot2')
+                self.assertEqual(managers[2]['parameters'][0]['node_names'],['amcl'])
+            for i,ns in enumerate(('robot1',) if single else ('robot1','robot2')):
+                folder=d if ns=='robot1' else d/ns
                 amcl=yaml.safe_load((folder/'amcl-localization.yaml').read_text())['/**']['ros__parameters']
                 self.assertEqual(amcl['scan_topic'],'scan_localization' if enabled and not single else 'scan')
                 self.assertEqual((folder/'nav2-runtime.yaml').read_text(),originals[i])
                 if enabled and not single:
                     params=yaml.safe_load((folder/'localization-scan-filter.yaml').read_text())['/**']['ros__parameters']
-                    self.assertEqual(params['own_odom_frame'],ns+'/odom' if ns else 'odom')
-                    self.assertEqual(params['other_base_frame'],'base_footprint' if ns else 'robot2/base_footprint')
-                    self.assertEqual(params['other_pose_topic'],'/amcl_pose' if ns else '/robot2/amcl_pose')
+                    other='robot2' if ns=='robot1' else 'robot1'
+                    self.assertEqual(params['own_odom_frame'],ns+'/odom')
+                    self.assertEqual(params['other_base_frame'],other+'/base_footprint')
+                    self.assertEqual(params['other_pose_topic'],'/'+other+'/amcl_pose')
                     self.assertEqual(params['margin_m'],.05)
                 else:self.assertFalse((folder/'localization-scan-filter.yaml').exists())
 

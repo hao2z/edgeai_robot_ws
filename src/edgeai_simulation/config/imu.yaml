@@ -2,6 +2,12 @@
 # Units: angular velocity rad/s; acceleration m/s^2; time seconds.
 update_rate: 100.0
 enable_orientation: false
+# Fraction of the local turn increment taken from the gyro. Set to 0 for wheel-only odometry.
+gyro_weight: 0.0
+# Allow brief sensor delivery jitter, then use wheel increments alone.
+gyro_max_gap_s: 0.04
+# Ignore gyro noise below this rate when the wheels report no turn.
+gyro_zero_rate_rad_s: 0.007
 angular_velocity:
   stddev: 0.002
   bias_mean: 0.0

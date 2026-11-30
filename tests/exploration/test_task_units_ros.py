@@ -36,7 +36,7 @@ class TaskUnitsROS(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as temporary:
                 d=Path(temporary)
-                settings=yaml.safe_load((ROOT/'src/edgeai_navigation/config/normal_rescue.yaml').read_text())
+                settings=yaml.safe_load((ROOT/'src/edgeai_mission/config/single_rescue.yaml').read_text())
                 settings.update(goal_source='map_pose',target_id=1,map_pose=[1.4 if retry else 1.,2.,0.],
                     dwell_s=.2,alignment_enabled=correction,wall_timeout_s=25.,approach_selection=dict(enabled=False))
                 if find_targets:
@@ -54,10 +54,10 @@ class TaskUnitsROS(unittest.TestCase):
                     fake.create_timer(.05,lambda:camera_pub.publish(info))
                     fake.create_timer(.05,lambda:registry_pub.publish(String(data=fake.search_file.read_text())) if fake.search_file.exists() else None)
                 (d/'rescue-config.yaml').write_text(yaml.safe_dump(settings))
-                task='find_targets' if find_targets else 's1'
+                task='find_targets' if find_targets else 'single_rescue'
                 c=dict(required_targets=[dict(id=1,type='normal'),dict(id=2,type='cooperative')],directory=str(d),project_root=str(ROOT),wall_timeout_s=30.,
                     unit_worker_script=str(ROOT/'src/edgeai_mission/scripts/task_units.py'),
-                    task_trees={task:str(ROOT/'src/edgeai_mission/config/tasks'/('find_targets.xml' if find_targets else 's1.xml'))})
+                    task_trees={task:str(ROOT/'src/edgeai_mission/config/tasks'/('find_targets.xml' if find_targets else 'fleet_rescue.xml'))})
                 from edgeai_tasks.mission_fleet import fleet_layout
                 from edgeai_nav.fleet_config import namespaced_config
                 from navigation_config import load_navigation
@@ -70,7 +70,7 @@ class TaskUnitsROS(unittest.TestCase):
                     process=subprocess.Popen([str(binary),'--ros-args','-p','config:='+str(config),'-p','task_name:='+task],stdout=log,stderr=log)
                     client=ActionClient(fake,ExecuteTask,'/mission/tasks/'+task+'/execute')
                     self.assertTrue(client.wait_for_server(timeout_sec=8.))
-                    sent=client.send_goal_async(ExecuteTask.Goal(task_id='test-s1',target_ids=[] if find_targets else [1]))
+                    sent=client.send_goal_async(ExecuteTask.Goal(task_id='test-single_rescue',target_ids=[] if find_targets else [1]))
                     def wait(future):
                         end=time.monotonic()+30.
                         while not future.done() and time.monotonic()<end:time.sleep(.02)

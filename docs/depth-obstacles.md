@@ -10,8 +10,8 @@
 ```
 
 ```bash
-bash scripts/simulation/start-autonomous-exploration.sh --controller rpp --depth-obstacles true
-bash scripts/simulation/start-autonomous-exploration.sh --controller rpp --depth-obstacles false
+bash scripts/simulation/start-autonomous-mission.sh --controller rpp --depth-obstacles true
+bash scripts/simulation/start-autonomous-mission.sh --controller rpp --depth-obstacles false
 ```
 
 默认`config`读取 YAML 的 `enabled`。开启后，每台启用导航的机器人将自己的深度相机接入本车的局部代价图。关闭时不添加深度插件或处理节点，原有激光、膨胀、控制器、车身和全局地图参数保持原值。

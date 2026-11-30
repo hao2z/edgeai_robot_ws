@@ -20,7 +20,7 @@ RViz 的 **Simulation truth (robot aligned)** 图层显示蓝色半透明真实�
 - `target_estimates`：检测标记转换到 world 后的位置、水平误差和观测年龄（如存在 targets.json）。
 - `truth_valid`、`targets_world`：独立于导航TF的真值状态和目标world位姿。启动时另保存`truth-targets.json`，避免目标元数据缺失影响回放。
 
-S1/C1任务判定成功后，`edgeai_mission/scripts/rescue_success_log.py`读取对应时间的历史记录，输出真值距离和朝向误差、距离/朝向估计误差、目标定位误差，以及停留窗口的距离、朝向和差分速度采样核验。C1要求两车覆盖共同停留时段。通过/未通过/无法确认在主日志分别显示OK/ERROR/WARN；完整结果位于救援结果文件的`success_evidence`。核验是独立仿真诊断，不向任务决策输入真值，不把有限频率采样表述为连续碰撞证明。
+单机和协作救援任务判定成功后，`edgeai_mission/scripts/rescue_success_log.py`读取对应时间的历史记录，输出真值距离和朝向误差、距离/朝向估计误差、目标定位误差，以及停留窗口的距离、朝向和差分速度采样核验。协作救援要求两车覆盖共同停留时段。通过/未通过/无法确认在主日志分别显示OK/ERROR/WARN；完整结果位于救援结果文件的`success_evidence`。核验是独立仿真诊断，不向任务决策输入真值，不把有限频率采样表述为连续碰撞证明。
 
 真值来源是静态场景文件和 Gazebo 物理位姿，不是相机/SLAM 推断。多机器人独立命名空间发布，日志命名为 `<robot>-truth.jsonl`。直接 ros2 launch 时可通过 `EDGEAI_TRUTH_DIRECTORY` 指定日志目录；不设置则只发布 ROS 话题。
 

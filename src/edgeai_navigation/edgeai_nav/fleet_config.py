@@ -36,19 +36,27 @@ def parking_geometry(config, settings):
 
 
 def configure_peer_costmaps(config, namespace, settings):
-    """Subscribe only to the other robot's C1 pose, before inflation."""
+    """Attach the peer body and add route preferences to the global costmap."""
     if not settings.get('enabled',True):return
     global_map=config['global_costmap']['global_costmap']['ros__parameters']
     xs,ys=zip(*json.loads(global_map['footprint']))
+    peer='robot2' if namespace.strip('/') == 'robot1' else 'robot1'
     for key in ('global_costmap','local_costmap'):
         costmap=config[key][key]['ros__parameters']
         plugins=costmap['plugins']
         if 'peer_footprint' not in plugins:
             plugins.insert(plugins.index('inflation_layer'), 'peer_footprint')
         costmap['peer_footprint']=dict(plugin='edgeai_navigation::PeerFootprintLayer',
-            pose_topic='/cooperative_rescue/peer_pose/'+('robot2' if namespace.strip('/') == 'robot1' else 'robot1'),
+            pose_topic='/cooperative_rescue/peer_pose/'+peer,
             bounds=[min(xs),max(xs),min(ys),max(ys)],padding_m=float(global_map.get('footprint_padding',0.)),
             max_age_s=float(settings.get('max_age_s',.5)))
+        if key=='global_costmap':
+            costmap['peer_footprint'].update(
+                body_range_m=float(settings.get('global_body_range_m',1.5)),
+                path_topic='/cooperative_rescue/active_path/'+peer,
+                path_length_m=float(settings.get('global_path_length_m',2.0)),
+                path_radius_m=float(settings.get('global_path_radius_m',.25)),
+                path_cost=int(settings.get('global_path_cost',45)))
 
 
 def namespaced_config(config, namespace, source_namespace=''):

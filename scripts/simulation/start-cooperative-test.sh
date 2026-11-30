@@ -7,7 +7,7 @@ while (( $# )); do
     case "$1" in
         --help|-h)
             echo 'Usage: bash edgeai.sh cooperative [--params FILE] [--duration SECONDS] [--domain ID] [--directory DIR] [--filter-check]'
-            echo 'Defaults: latest run nav2-runtime.yaml, 600 wall seconds, domain 86. Diagnostic only; skips exploration/S1.'
+            echo 'Defaults: latest run nav2-runtime.yaml, 600 wall seconds, domain 86. Runs cooperative rescue on a static map.'
             exit 0 ;;
         --filter-check) extra+=(--filter-check); shift ;;
         --params|--duration|--domain|--directory)

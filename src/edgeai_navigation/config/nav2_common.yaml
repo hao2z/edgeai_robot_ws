@@ -5,7 +5,7 @@
 # 修改本文件供下次启动使用；实际运行参数以该次 nav2-runtime.yaml 为准。
 # 调参入口：跟踪/前视→rpp_controller.yaml；路线/倒车→smac_lattice.yaml。
 # 本文件优先看：①local/global膨胀 ②实际局部窗口 ③进展与到点判定 ④速度平滑限幅。
-# 全局路径复用、刷新周期、短距恢复候选→behavior_trees/explore_recovery.xml。
+# 全局路径复用、刷新周期、短距恢复候选→behavior_trees/navigate_with_recovery.xml。
 # AMCL静态地图定位参数；当前自主探索由SLAM提供定位，本块不调节SLAM。
 amcl:
   ros__parameters:
@@ -25,7 +25,7 @@ amcl:
     laser_max_range: 100.0
     laser_min_range: -1.0
     laser_model_type: likelihood_field
-    max_beams: 60
+    max_beams: 90
     max_particles: 2000
     min_particles: 500
     odom_frame_id: odom
@@ -248,6 +248,7 @@ behavior_server:
     - backup
     - drive_on_heading
     - escape_occupied
+    - escape_occupied_unchecked
     - assisted_teleop
     - wait
     spin:
@@ -258,6 +259,8 @@ behavior_server:
       plugin: nav2_behaviors::DriveOnHeading
     # 仅边距占据时尝试低速退出；实际轮廓和padding由启动脚本从局部地图几何派生。
     escape_occupied:
+      plugin: edgeai_navigation::OccupiedEscape
+    escape_occupied_unchecked:  # 仅仿真，跳过代价图检查的二级脱困动作。
       plugin: edgeai_navigation::OccupiedEscape
     wait:
       plugin: nav2_behaviors::Wait
@@ -334,14 +337,14 @@ velocity_smoother:
     - -0.5
     # 最终加速度上界，顺序 [ax, ay, az]，单位 m/s²、m/s²、rad/s²。
     max_accel:
-    - 0.3
+    - 1.5
     - 0.0
-    - 1.0
+    - 1.5
     # 最终加速度下界，顺序 [ax, ay, az]；通常为负数。
     max_decel:
-    - -0.3
+    - -1.5
     - 0.0
-    - -1.0
+    - -1.5
     odom_topic: odom
     odom_duration: 0.1
     # 各轴输出死区，顺序[vx,vy,wz]；低于阈值置零，过大可能吞掉精细接近指令。

@@ -37,7 +37,7 @@ class CooperativePolicy(unittest.TestCase):
     def test_configured_wider_parking_pair_retains_rescue_margin(self):
         info=Obj(resolution=.05,width=120,height=120,origin=Obj(position=Obj(x=0.,y=0.),orientation=Obj(x=0.,y=0.,z=0.,w=1.)))
         grid=Obj(info=info,data=[0]*14400)
-        config=yaml.safe_load((ROOT/'src/edgeai_navigation/config/cooperative_rescue.yaml').read_text())
+        config=yaml.safe_load((ROOT/'src/edgeai_mission/config/cooperative_rescue.yaml').read_text())
         footprint=[[.1125,.165],[-.3125,.165],[-.3125,-.165],[.1125,-.165]]
         pairs=parking_pairs(grid,dict(x=3.,y=3.,yaw=0.),footprint,config)
         self.assertTrue(pairs)
@@ -76,7 +76,7 @@ class CooperativePolicy(unittest.TestCase):
         self.assertFalse(dwell.update(5.5,[.5,.5]))
 
     def test_namespace_keeps_shared_map_and_isolates_scans_frames_and_bt(self):
-        source=yaml.safe_load((ROOT/'src/edgeai_navigation/config/nav2_exploration_rectangle.yaml').read_text())
+        source=yaml.safe_load((ROOT/'src/edgeai_navigation/config/nav2_common.yaml').read_text())
         original=source['bt_navigator']['ros__parameters']['robot_base_frame']
         config=namespaced_config(source,'robot2')
         self.assertEqual(config['bt_navigator']['ros__parameters']['robot_base_frame'],'robot2/base_footprint')
@@ -85,7 +85,7 @@ class CooperativePolicy(unittest.TestCase):
         self.assertEqual(source['bt_navigator']['ros__parameters']['robot_base_frame'],original)
         with tempfile.TemporaryDirectory() as directory:
             p=Path(directory);(p/'nav2-runtime.yaml').write_text(yaml.safe_dump(config))
-            trees=managed_trees(ROOT/'src/edgeai_navigation/config/behavior_trees/explore_recovery.xml',p)
+            trees=managed_trees(ROOT/'src/edgeai_navigation/config/behavior_trees/navigate_with_recovery.xml',p)
             self.assertIn('robot_frame="robot2/base_footprint"',Path(trees['rescue']).read_text())
 
     def test_parking_pair_stays_in_circle_and_avoids_unknown_cells(self):

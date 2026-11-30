@@ -1,6 +1,7 @@
 """Guard the non-rescue/final-rescue policy across profiles and generation."""
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,6 @@ from navigation_config import load_navigation
 
 class GoalPolicyConfig(unittest.TestCase):
     def test_c1_profile_overrides_are_isolated_and_reverse_is_coordinated(self):
-        import shutil
         from planner_profile import configure_lattice
         from ament_index_python.packages import get_package_share_directory
         resource=ROOT/'src/edgeai_navigation/config'
@@ -28,14 +28,14 @@ class GoalPolicyConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             profiles=Path(tmp)/'tasks';shutil.copytree(resource/'navigation_tasks',profiles)
             path=profiles/'cooperative.yaml';settings=yaml.safe_load(path.read_text())
-            settings.update(allow_reverse=True,controller=dict(desired_linear_vel=.22),
+            settings.update(allow_reverse=False,controller=dict(desired_linear_vel=.22),
                             goal_checker=dict(xy_goal_tolerance=.08))
             path.write_text(yaml.safe_dump(settings));configure_controllers(config,profiles)
         planners=config['planner_server']['ros__parameters']
-        self.assertTrue(control['FollowPathCooperative']['allow_reversing'])
-        self.assertTrue(planners['GridBasedCooperative']['allow_reverse_expansion'])
-        self.assertFalse(control['FollowPathRescue']['allow_reversing'])
-        self.assertFalse(planners['GridBasedHeading']['allow_reverse_expansion'])
+        self.assertFalse(control['FollowPathCooperative']['allow_reversing'])
+        self.assertFalse(planners['GridBasedCooperative']['allow_reverse_expansion'])
+        self.assertTrue(control['FollowPathRescue']['allow_reversing'])
+        self.assertTrue(planners['GridBasedHeading']['allow_reverse_expansion'])
         self.assertIsNot(planners['GridBasedHeading'],planners['GridBasedRescue'])
         planners['GridBasedRescue']['rotation_penalty']=123.
         self.assertNotEqual(planners['GridBasedHeading']['rotation_penalty'],123.)
@@ -49,18 +49,48 @@ class GoalPolicyConfig(unittest.TestCase):
         control['heading_goal_checker']=dict(control['general_goal_checker'])
         control['rescue_goal_checker']=dict(control['general_goal_checker'],xy_goal_tolerance=.10)
         configure_controllers(config)
-        self.assertFalse(control['FollowPath']['use_rotate_to_heading'])
-        for name in ('FollowPathHeading','FollowPathRescue'):
+        for name in ('FollowPath','FollowPathFrontier'):
+            follow=control[name]
+            self.assertEqual(follow['plugin'],'nav2_rotation_shim_controller::RotationShimController')
+            self.assertFalse(follow['use_rotate_to_heading'])
+            self.assertTrue(follow['rotate_to_heading_once'])
+            self.assertFalse(follow['rotate_to_goal_heading'])
+            self.assertFalse(follow['use_path_orientations'])
+            self.assertEqual(follow['angular_dist_threshold'],1.57)
+        for name in ('FollowPathHeading','FollowPathRescue','FollowPathCooperative'):
+            self.assertEqual(control[name]['plugin'],
+                             'nav2_rotation_shim_controller::RotationShimController')
             self.assertFalse(control[name]['use_rotate_to_heading'])
             self.assertTrue(control[name]['rotate_to_goal_heading'])
             self.assertTrue(control[name]['use_path_orientations'])
+            self.assertEqual(control[name]['angular_dist_threshold'],1.57)
             self.assertFalse(control[name]['allow_reversing'])
-        self.assertFalse(control['FollowPath']['rotate_to_goal_heading'])
         self.assertEqual(CONTROLLERS['frontier'],'FollowPathFrontier')
         self.assertEqual(len(control['controller_plugins']),5)
         self.assertEqual(config['local_costmap']['local_costmap']['ros__parameters']['global_frame'],
                          config['global_costmap']['global_costmap']['ros__parameters']['global_frame'])
         self.assertEqual(config['behavior_server']['ros__parameters']['local_frame'],'map')
+
+    def test_position_start_shim_can_be_disabled_independently(self):
+        from motion_limits import configure_motion_limits
+        resource=ROOT/'src/edgeai_navigation/config'
+        config=load_navigation(resource,'rpp')
+        control=config['controller_server']['ros__parameters']
+        control['FollowPath']['angular_dist_threshold']=1.2
+        with tempfile.TemporaryDirectory() as tmp:
+            profiles=Path(tmp)/'tasks';shutil.copytree(resource/'navigation_tasks',profiles)
+            path=profiles/'position.yaml';settings=yaml.safe_load(path.read_text())
+            settings['align_start_with_shim']=False
+            path.write_text(yaml.safe_dump(settings));configure_controllers(config,profiles)
+        configure_motion_limits(config)
+        self.assertEqual(control['FollowPath']['plugin'],'edgeai_navigation::MatchedRPP')
+        self.assertNotIn('primary_controller',control['FollowPath'])
+        self.assertNotIn('rotate_to_goal_heading',control['FollowPath'])
+        self.assertEqual(control['FollowPathFrontier']['primary_controller'],'edgeai_navigation::MatchedRPP')
+        self.assertTrue(control['FollowPathFrontier']['rotate_to_heading_once'])
+        self.assertTrue(control['FollowPathRescue']['rotate_to_goal_heading'])
+        self.assertEqual(control['FollowPathFrontier']['angular_dist_threshold'],1.2)
+        self.assertEqual(control['FollowPathRescue']['angular_dist_threshold'],1.2)
 
     def test_behavior_frame_follows_costmap_when_shim_orientation_is_disabled(self):
         config=load_navigation(ROOT/'src/edgeai_navigation/config','rpp')
@@ -73,23 +103,19 @@ class GoalPolicyConfig(unittest.TestCase):
         configure_controllers(config)
         self.assertEqual(config['behavior_server']['ros__parameters']['local_frame'],'odom')
 
-    def test_lattice_reverse_only_for_position(self):
+    def test_lattice_reverse_does_not_depend_on_shim(self):
         config=load_navigation(ROOT/'src/edgeai_navigation/config','rpp')
         control=config['controller_server']['ros__parameters']
         control['heading_goal_checker']=dict(control['general_goal_checker'])
         control['rescue_goal_checker']=dict(control['general_goal_checker'])
-        config['planner_server']['ros__parameters']['GridBased']['allow_reverse_expansion']=True
+        from planner_profile import configure_lattice
+        from ament_index_python.packages import get_package_share_directory
+        configure_lattice(config,ROOT/'src/edgeai_navigation/config',
+                          get_package_share_directory('nav2_smac_planner'))
         configure_controllers(config)
-        self.assertTrue(control['FollowPath']['allow_reversing'])
-        self.assertFalse(control['FollowPath']['use_rotate_to_heading'])
-        self.assertEqual(control['FollowPath']['plugin'],
-                         'nav2_rotation_shim_controller::RotationShimController')
-        for name in ('FollowPathHeading','FollowPathRescue'):
-            self.assertFalse(control[name]['allow_reversing'])
+        for name in CONTROLLERS.values():
+            self.assertTrue(control[name]['allow_reversing'])
             self.assertFalse(control[name]['use_rotate_to_heading'])
-            self.assertTrue(control[name]['rotate_to_goal_heading'])
-            self.assertEqual(control[name]['plugin'],
-                             'nav2_rotation_shim_controller::RotationShimController')
 
     def test_all_controller_profiles_keep_yaw_only_when_requested(self):
         for profile, controller in product(('rectangle','baseline','safe'), ('dwb','mppi')):
@@ -124,19 +150,19 @@ class GoalPolicyConfig(unittest.TestCase):
 
     def test_generator_and_actual_launcher_runtime_config(self):
         with tempfile.TemporaryDirectory() as tmp:
-            launcher=(ROOT/'scripts/simulation/run-open-source-exploration.sh').read_text()
-            code=launcher.split("<<'PY'\n",1)[1].split('\nPY\n',1)[0]
+            generator=ROOT/'scripts/ros/prepare_navigation_runtime.py'
             active=Path(tmp)/'nav2-runtime.yaml'
-            env=dict(os.environ,EDGEAI_CONTROLLER='dwb',EDGEAI_NAV_PROFILE='rectangle',EDGEAI_RESCUE_CONFIG=str(ROOT/'src/edgeai_navigation/config/midterm_single_rescue.yaml'))
+            env=dict(os.environ,EDGEAI_CONTROLLER='dwb',EDGEAI_NAV_PROFILE='rectangle',EDGEAI_RESCUE_CONFIG=str(ROOT/'src/edgeai_mission/config/single_rescue.yaml'))
             env['EDGEAI_GLOBAL_PLANNER']='navfn'
             env.pop('EDGEAI_MOTION_ABLATION',None)
-            subprocess.run([sys.executable,'-',str(ROOT/'src/edgeai_navigation/config/nav2_exploration_rectangle.yaml'),
-                            str(active)],input=code,text=True,env=env,check=True)
+            subprocess.run([sys.executable,str(generator),str(ROOT/'src/edgeai_navigation/config/nav2_common.yaml'),
+                            str(active)],env=env,check=True)
             config=yaml.safe_load(active.read_text())
             self.assert_ordinary(config)
             rescue=config['controller_server']['ros__parameters']['rescue_goal_checker']
             self.assertEqual(rescue['plugin'],'nav2_controller::StoppedGoalChecker')
-            self.assertEqual(rescue['yaw_goal_tolerance'],.25)
+            self.assertEqual(rescue['yaw_goal_tolerance'],
+                             yaml.safe_load(Path(env['EDGEAI_RESCUE_CONFIG']).read_text())['yaw_tolerance_rad'])
             heading=config['controller_server']['ros__parameters']['heading_goal_checker']
             self.assertEqual(heading['plugin'],'nav2_controller::SimpleGoalChecker')
             planner=config['planner_server']['ros__parameters']

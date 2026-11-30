@@ -6,7 +6,7 @@
 不再由Lattice Shim在碰撞检查后缩放速度。它复用原生路径、前视、曲率减速及碰撞检测，
 先由相同前视点计算速度预算，再交给原生RPP计算和检查。
 
-1. **调整底盘边界**：修改 `nav2_exploration_rectangle.yaml` 的
+1. **调整底盘边界**：修改 `nav2_common.yaml` 的
    `velocity_smoother.max_velocity/min_velocity/max_accel/max_decel`，它们是公共边界来源。
 2. **调整导航偏好**：修改 `rpp_controller.yaml` 的 `desired_linear_vel`、
    `reverse_velocity_limit`、原地对齐速度、转弯及接近参数。
@@ -67,8 +67,8 @@
 | 监视器数据有效性 | 激光源超时1.0 s，TF容忍0.20 s | 无有效数据可能停车；需与碰撞触发区分 |
 | Gazebo DiffDrive | 未显式配置额外速度、加速度、jerk上限 | 不代表真实底盘无限制；接触/动力学仍可能影响运动 |
 
-参数入口：`config/rpp_controller.yaml`、`config/nav2_exploration_rectangle.yaml`、
-`config/behavior_trees/explore_recovery.xml`，机器人模型在
+参数入口：`config/rpp_controller.yaml`、`config/nav2_common.yaml`、
+`config/behavior_trees/navigate_with_recovery.xml`，机器人模型在
 `src/edgeai_robot_description/urdf/edgeai_robot_real.urdf.xacro`。
 
 ## 已确认的问题

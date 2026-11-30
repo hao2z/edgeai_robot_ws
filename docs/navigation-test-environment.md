@@ -28,7 +28,7 @@ RPP对照模式用 `.\Start-Navigation-Test.ps1 -Controller rpp`，参数和自�
 终端方式：
 
 ```bash
-EDGEAI_NAVIGATION_TEST=true bash scripts/simulation/start-autonomous-exploration.sh --duration 3600 --controller dwb --arena midterm --domain 86
+EDGEAI_NAVIGATION_TEST=true bash scripts/simulation/start-autonomous-mission.sh --duration 3600 --controller dwb --arena midterm --domain 86
 ```
 
 自动固定点/U形测试可在此模式同时设置 `EDGEAI_TURN_TEST=true EDGEAI_MOTION_TEST=points`；U形再设置 `EDGEAI_POINT_TEST_SCENARIO=u_wall`。真值模式使用世界坐标测试点：西侧准备点(2.85,1.00)，东侧点(4.50,1.40)，正式往返跨过W2墙，仅各下发一个目标，不插入中间点。详见 `docs/local-controller-point-tests.md`。

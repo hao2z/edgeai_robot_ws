@@ -18,7 +18,7 @@
           <RecoveryNode number_of_retries="1" name="ComputePathToPose">
             <Fallback name="ReuseOrReplan">
               <ReactiveSequence name="ExistingPathUsable">
-                <Inverter><PathExpiringTimer seconds="10.0" path="{path}"/></Inverter>
+                <Inverter><PathExpiringTimer seconds="20.0" path="{path}"/></Inverter>
                 <Inverter><GlobalUpdatedGoal/></Inverter>
                 <PathNearRobot path="{path}" max_distance="0.25"/>
                 <IsPathValid path="{path}" server_timeout="200"/>
@@ -32,7 +32,9 @@
           </RecoveryNode>
         </RateController>
         <!-- Escalate controller failures directly to motion recovery. -->
-        <FollowPath path="{path}" controller_id="{selected_controller}" goal_checker_id="{selected_goal_checker}" error_code_id="{follow_path_error_code}"/>
+        <PublishActivePath path="{path}">
+          <FollowPath path="{path}" controller_id="{selected_controller}" goal_checker_id="{selected_goal_checker}" error_code_id="{follow_path_error_code}"/>
+        </PublishActivePath>
       </PipelineSequence>
       <Sequence>
         <Fallback>
@@ -42,7 +44,7 @@
             <WouldAControllerRecoveryHelp error_code="{follow_path_error_code}"/>
           </Sequence>
           <WouldAPlannerRecoveryHelp error_code="{compute_path_error_code}"/>
-          <!-- 全局安全边距下起点占用时，仅允许通过局部实时检查的退出动作。 -->
+          <!-- 全局起点占用时也进入恢复。 -->
           <PlannerStartOccupied error_code="{compute_path_error_code}"/>
         </Fallback>
         <!-- 已开始的退让先执行到终态；目标更新不反复打断对方导航。 -->
@@ -55,20 +57,20 @@
               <!-- goal is the blocked requester's destination, NOT the peer's parking goal. -->
               <NavigateToPose name="YieldIdlePeer" server_name="navigation/yield_peer" goal="{goal}"/>
               <!-- 动作被服务器拒绝后继续选未尝试候选；不以Wait兜底。 -->
-              <RetryUntilSuccessful num_attempts="8" name="TryRemainingRecoveryMotions">
+              <RetryUntilSuccessful num_attempts="30" name="TryRemainingRecoveryMotions">
                 <Sequence>
                   <!-- 候选平移距离(m)、正负转角(rad)；按实时车身扫掠和净空筛选。 -->
                   <SelectRecovery goal="{goal}" distances="0.05;0.10" angles="0.20;0.35" max_age="0.35"
                                   planner_error="{compute_path_error_code}"
                                   kind="{recovery_kind}" distance="{recovery_distance}" angle="{recovery_angle}"/>
-                  <Switch4 variable="{recovery_kind}" case_1="backup" case_2="forward" case_3="spin" case_4="occupied">
+                  <Switch5 variable="{recovery_kind}" case_1="backup" case_2="forward" case_3="spin" case_4="occupied" case_5="unchecked">
                     <BackUp backup_dist="{recovery_distance}" backup_speed="0.06" time_allowance="4.0" error_code_id="{backup_code_id}"/>
                     <DriveOnHeading dist_to_travel="{recovery_distance}" speed="0.06" time_allowance="4.0" error_code_id="{drive_on_heading_error_code}"/>
                     <Spin spin_dist="{recovery_angle}" time_allowance="6.0" error_code_id="{spin_error_code}"/>
-                    <!-- 实际车身的重叠不能加深；仅边距重叠时允许途中短时增加。 -->
                     <DriveOnHeading name="EscapeKnownOverlap" server_name="escape_occupied" dist_to_travel="{recovery_distance}" speed="0.03" time_allowance="10.0" error_code_id="{escape_error_code}"/>
+                    <DriveOnHeading name="EscapeUncheckedSimulation" server_name="escape_occupied_unchecked" dist_to_travel="{recovery_distance}" speed="0.03" time_allowance="10.0" error_code_id="{escape_error_code}"/>
                     <AlwaysFailure/>
-                  </Switch4>
+                  </Switch5>
                 </Sequence>
               </RetryUntilSuccessful>
             </Fallback>

@@ -48,18 +48,19 @@ gui=${EDGEAI_GUI:-true}
 rviz=${EDGEAI_RVIZ:-true}
 navigation_test=${EDGEAI_NAVIGATION_TEST:-false}
 cooperative_default=false
-if [[ ( $arena == midterm || $arena == competition ) && $navigation_test != true && ${EDGEAI_TURN_TEST:-false} != true && ${EDGEAI_SCAN360:-false} != true && ${EDGEAI_RECOVERY_TEST:-false} != true ]]; then
+if [[ ( $arena == midterm || $arena == competition || $arena == rooms_* ) && $navigation_test != true && ${EDGEAI_TURN_TEST:-false} != true && ${EDGEAI_SCAN360:-false} != true && ${EDGEAI_RECOVERY_TEST:-false} != true ]]; then
     cooperative_default=true
 fi
 cooperative=${EDGEAI_COOPERATIVE_RESCUE:-$cooperative_default}
 joint_mapping=${EDGEAI_JOINT_MAPPING:-false}
 export EDGEAI_COOPERATIVE_RESCUE=$cooperative
 
-if [[ $cooperative == true && ( ( $arena != midterm && $arena != competition ) || $navigation_test == true || ${EDGEAI_TURN_TEST:-false} == true || ${EDGEAI_SCAN360:-false} == true || ${EDGEAI_RECOVERY_TEST:-false} == true ) ]]; then
-    echo 'Cooperative rescue requires a normal midterm or competition mission.' >&2; exit 2
+if [[ $cooperative == true && ( ( $arena != midterm && $arena != competition && $arena != rooms_* ) || $navigation_test == true || ${EDGEAI_TURN_TEST:-false} == true || ${EDGEAI_SCAN360:-false} == true || ${EDGEAI_RECOVERY_TEST:-false} == true ) ]]; then
+    echo 'Cooperative rescue requires an integrated rescue arena.' >&2; exit 2
 fi
 check_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 config_dir="$PROJECT_ROOT/src/edgeai_navigation/config"
+mission_config_dir="$PROJECT_ROOT/src/edgeai_mission/config"
 sim_dir="$PROJECT_ROOT/src/edgeai_simulation"
 exploration_dir="$PROJECT_ROOT/src/edgeai_exploration"
 robots_file="$sim_dir/config/robots.yaml"
@@ -71,12 +72,14 @@ use_robot_pose=false
 camera_pose='3.8 -4.35 6 0 0.80 2.288'
 if [[ $arena == competition ]]; then
     targets_config="$sim_dir/config/targets_competition.yaml"
+elif [[ $arena == rooms_* ]]; then
+    targets_config="$sim_dir/config/targets_rooms.yaml"
 elif [[ $arena == midterm ]]; then
     robots_file="$sim_dir/config/robots_midterm.yaml"
     targets_config="$sim_dir/config/targets_midterm.yaml"
     use_robot_pose=true
     camera_pose='2.5 -3.8 7 0 0.85 1.57079632679'
-    export EDGEAI_RESCUE_CONFIG=${EDGEAI_RESCUE_CONFIG:-$config_dir/midterm_single_rescue.yaml}
+    export EDGEAI_RESCUE_CONFIG=${EDGEAI_RESCUE_CONFIG:-$mission_config_dir/single_rescue_midterm.yaml}
 elif [[ $arena != simple ]]; then
     echo "Unknown arena: $arena" >&2; exit 2
 fi
@@ -85,7 +88,7 @@ read -r marker_dictionary marker_size suspect_panel_size <<< "$camera_config"
 perception_args=(-p "dictionary:=$marker_dictionary" -p "marker_size_m:=$marker_size")
 arena_args=("targets_file:=$targets_config" "robots_file:=$robots_file" "use_robot_pose:=$use_robot_pose")
 case "$controller" in
-    dwb|mppi|rpp) nav_config="$config_dir/nav2_exploration_rectangle.yaml" ;;
+    dwb|mppi|rpp) nav_config="$config_dir/nav2_common.yaml" ;;
     *) echo "Unknown controller: $controller" >&2; exit 2 ;;
 esac
 case "$profile" in
@@ -200,10 +203,14 @@ trap 'exit 143' TERM
 event "启动测试：ROS 域 $ROS_DOMAIN_ID，场地 $arena，轮廓 $profile；所有原始输出实时保存"
 # Use the installed native GUI plugin configuration; change only the view.
 world_source="$sim_dir/worlds/empty.sdf"
-[[ $arena != competition ]] || world_source="$sim_dir/worlds/competition_rooms.sdf"
+[[ $arena != competition && $arena != rooms_* ]] || world_source="$sim_dir/worlds/competition_rooms.sdf"
 [[ $arena != midterm ]] || world_source="$sim_dir/worlds/midterm.sdf"
+room_args=()
+if [[ $arena == rooms_* ]]; then
+    room_args=("$sim_dir/config/room_arenas.yaml" "$arena")
+fi
 python3 "$PROJECT_ROOT/src/edgeai_simulation/tools/prepare_observation_world.py" "$world_source" "$temp_dir/observation.sdf" \
-    "$EDGEAI_GZ_GUI_CONFIG" "$camera_pose"
+    "$EDGEAI_GZ_GUI_CONFIG" "$camera_pose" "${room_args[@]}"
 arena_args+=("world_file:=$temp_dir/observation.sdf")
 simulation_slam=true
 [[ $joint_mapping != true ]] || simulation_slam=false
@@ -241,13 +248,13 @@ if [[ $joint_mapping == true ]]; then
 fi
 if [[ $joint_mapping == true ]]; then perception_args+=(-p 'camera_robots:=robot1,robot2'); else perception_args+=(-p 'camera_robots:=robot1'); fi
 # The mission node starts early to capture the mapping-start relative reference.
-# Shell owns process launch/cleanup only, never S1/C1 stage transitions.
+# The shell owns process launch and cleanup; mission scheduling belongs to the coordinator.
 mission_enabled=true
 if [[ $navigation_test == true || ${EDGEAI_TURN_TEST:-false} == true || ${EDGEAI_RECOVERY_TEST:-false} == true ]]; then
     mission_enabled=false
 fi
 if [[ $mission_enabled == true ]]; then
-    mission_rescue=${EDGEAI_RESCUE_CONFIG:-$config_dir/normal_rescue.yaml}
+    mission_rescue=${EDGEAI_RESCUE_CONFIG:-$mission_config_dir/single_rescue.yaml}
     python3 "$PROJECT_ROOT/src/edgeai_mission/scripts/prepare_mission.py" \
         --root "$PROJECT_ROOT" --directory "$temp_dir" --rescue "$mission_rescue" \
         --map "${map_basename:-$temp_dir/map}" --duration "$duration" --backend "$backend" \
@@ -286,7 +293,7 @@ authority_mode=STOPPED
 [[ ${EDGEAI_RECOVERY_TEST:-false} != true ]] || authority_mode=MANUAL
 [[ $joint_mapping != true ]] || authority_mode=STOPPED
 python3 -u "$PROJECT_ROOT/src/edgeai_navigation/scripts/navigation_authority.py" --directory "$temp_dir" \
-    --mode "$authority_mode" --tree "$config_dir/behavior_trees/explore_recovery.xml" \
+    --mode "$authority_mode" --tree "$config_dir/behavior_trees/navigate_with_recovery.xml" \
     --ros-args -r __ns:=/robot1 -p use_sim_time:=true >"$temp_dir/authority.log" 2>&1 9>&- &
 authority_pid=$!
 if [[ ${EDGEAI_TARGET_SEARCH:-true} == true ]]; then
@@ -444,7 +451,7 @@ if [[ -n $map_basename && $navigation_test != true ]]; then
     elif [[ $arena == simple ]]; then
         python3 "$PROJECT_ROOT/tests/exploration/evaluate_exploration_map.py" "$map_basename.yaml" | tee "$temp_dir/evaluation.log"
     else
-        echo 'Midterm map saved; legacy fixed-start development coverage evaluator is not applicable.' | tee "$temp_dir/evaluation.log"
+        echo "Map saved for $arena; fixed-start coverage evaluator is not applicable." | tee "$temp_dir/evaluation.log"
     fi
 fi
 # Goal changes and failures have already been reported by the event stream.

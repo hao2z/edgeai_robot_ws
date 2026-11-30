@@ -19,7 +19,7 @@ def request_peer_yield(node,robot,blocked_goal,wait):
         error=RuntimeError('Yield request acceptance unknown');error.category='fatal';raise error from cause
     handle=sent.result()
     if not handle.accepted:return False
-    # This is a request to another robot, not a navigation handle owned by C1.
+    # The peer owns the navigation handle for its yielding motion.
     # Task cleanup must not cancel a committed peer maneuver.
     result=handle.get_result_async()
     try:wait(result.done,120.)

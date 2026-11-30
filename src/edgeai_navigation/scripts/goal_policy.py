@@ -38,11 +38,14 @@ def configure_controllers(config, profile_dir=None):
     configured=set()
     for policy,(checker,planner_id) in POLICIES.items():
         settings=yaml.safe_load((profile_dir/(policy+'.yaml')).read_text())
-        if set(settings)-{'require_heading','allow_reverse','controller','planner','goal_checker'}:
+        if set(settings)-{'require_heading','allow_reverse','align_start_with_shim','controller','planner','goal_checker'}:
             raise ValueError('Unknown navigation task option: '+policy)
         if any(type(settings.get(k)) is not bool for k in ('require_heading','allow_reverse')):
             raise ValueError('Navigation task flags must be booleans: '+policy)
         heading=settings['require_heading'];reverse=settings['allow_reverse']
+        align_start=settings.get('align_start_with_shim',False)
+        if type(align_start) is not bool:
+            raise ValueError('align_start_with_shim must be a boolean: '+policy)
         for key in ('controller','planner','goal_checker'):
             if not isinstance(settings.get(key,{}),dict):raise ValueError('Invalid '+policy+'.'+key)
         if 'allow_reversing' in settings.get('controller',{}) or 'allow_reverse_expansion' in settings.get('planner',{}):
@@ -84,15 +87,23 @@ def configure_controllers(config, profile_dir=None):
             follow['use_rotate_to_heading']=heading and not follow['allow_reversing']
         if follow['plugin']=='nav2_rotation_shim_controller::RotationShimController':
             if primary=='nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController':
-                # Native Shim owns initial/final rotation; RPP only tracks.
-                follow['rotate_to_goal_heading']=heading and follow.get('rotate_to_goal_heading',True)
-                follow['use_path_orientations']=base.get('use_path_orientations',True)
-                if follow['use_path_orientations']:
-                    # Jazzy native Shim compares path yaw and robot yaw directly.
-                    # Keep its controller pose and planner path in the same frame.
-                    config['local_costmap']['local_costmap']['ros__parameters']['global_frame']=(
-                        config['global_costmap']['global_costmap']['ros__parameters']['global_frame'])
                 follow['use_rotate_to_heading']=False
+                if heading:
+                    # Shim owns the rotation for a goal that requires a yaw.
+                    if follow.setdefault('use_path_orientations',True):
+                        # Jazzy native Shim compares path yaw and robot yaw directly.
+                        config['local_costmap']['local_costmap']['ros__parameters']['global_frame']=(
+                            config['global_costmap']['global_costmap']['ros__parameters']['global_frame'])
+                elif align_start:
+                    # Face the direction of travel at departure while keeping reverse tracking available.
+                    follow.update(use_path_orientations=False, rotate_to_heading_once=True,
+                                  rotate_to_goal_heading=False)
+                else:
+                    follow['plugin']=primary
+                    for key in ('primary_controller','angular_dist_threshold','angular_disengage_threshold',
+                                'forward_sampling_distance','simulate_ahead_time','rotate_to_heading_once',
+                                'rotate_to_goal_heading','use_path_orientations','closed_loop'):
+                        follow.pop(key,None)
             else:
                 follow['rotate_to_goal_heading']=False
         control[CONTROLLERS[policy]]=follow

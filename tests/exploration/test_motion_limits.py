@@ -35,8 +35,8 @@ class MotionLimits(unittest.TestCase):
             self.assertEqual(follow['motion_angular_limit'],.9)
             self.assertEqual(follow['motion_reverse_limit'],.25)
         self.assertTrue(control['FollowPath']['allow_reversing'])
-        self.assertFalse(control['FollowPathHeading']['allow_reversing'])
-        self.assertFalse(control['FollowPathRescue']['allow_reversing'])
+        self.assertTrue(control['FollowPathHeading']['allow_reversing'])
+        self.assertTrue(control['FollowPathRescue']['allow_reversing'])
         self.assertTrue(config['velocity_smoother']['ros__parameters']['scale_velocities'])
 
     def test_changing_actuator_envelope_derives_every_rpp_instance_and_warns(self):

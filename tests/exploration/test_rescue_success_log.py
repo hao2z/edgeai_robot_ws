@@ -18,7 +18,7 @@ class TruthEvidence(unittest.TestCase):
             rows = [dict(status='ok', sample_time=float(i), robot_world=pose,
                          targets_world=[dict(id=1, pose=[0., 0., math.pi/2])]) for i in range(5)]
             (directory/'truth.jsonl').write_text('\n'.join(json.dumps(row) for row in rows))
-            evidence, _ = success_evidence(directory, 's1', 1, [0., 0., math.pi/2], [pose],
+            evidence, _ = success_evidence(directory, 'single_rescue', 1, [0., 0., math.pi/2], [pose],
                                            [.05], [0.], .1, .25, 3., 3.5, parking_offset=(.7, 0.))
             self.assertEqual(evidence['truth_verification']['status'], 'passed')
             truth = evidence['robots'][0]['truth']
@@ -31,7 +31,7 @@ class TruthEvidence(unittest.TestCase):
             rows=[dict(status='ok',sample_time=float(i),robot_world=[.4,0.,math.pi],
                        targets_world=[dict(id=1,pose=[0.,0.,0.])]) for i in range(12)]
             (directory/'robot2-truth.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))
-            evidence,messages=success_evidence(directory,'s1',1,[0.,0.,0.],[[.4,0.,math.pi]],
+            evidence,messages=success_evidence(directory,'single_rescue',1,[0.,0.,0.],[[.4,0.,math.pi]],
                                               [.4],[0.],.5,.25,10.,10.5,robots=['robot2'])
             self.assertEqual(evidence['truth_verification']['status'],'passed')
             self.assertEqual(evidence['robots'][0]['robot'],'robot2')
@@ -52,11 +52,11 @@ class TruthEvidence(unittest.TestCase):
                            targets_world=[dict(id=1,pose=[0.,0.,0.])]) for t in range(12)]
                 for filename in ('truth.jsonl','robot2-truth.jsonl'):
                     (directory/filename).write_text('\n'.join(json.dumps(r) for r in rows))
-                for task,count in (('s1',1),('c1',2)):
+                for task,count in (('single_rescue',1),('cooperative_rescue',2)):
                     evidence,_=success_evidence(directory,task,1,[0.,0.,0.],
                         [pose]*count,[math.hypot(.3,.3)]*count,[0.]*count,.5,.25,10.,10.5)
                     self.assertEqual(evidence['truth_verification']['status'],expected)
-    def evaluate(self,task='s1',alter=None):
+    def evaluate(self,task='single_rescue',alter=None):
         with tempfile.TemporaryDirectory() as tmp:
             directory=Path(tmp)
             (directory/'truth-targets.json').write_text(json.dumps(dict(targets_world=[dict(id=1,pose=[0.,0.,0.])])) )
@@ -67,25 +67,25 @@ class TruthEvidence(unittest.TestCase):
                 if alter:alter(rows,robot)
                 (directory/('truth.jsonl' if robot==1 else 'robot2-truth.jsonl')).write_text(
                     '\n'.join(json.dumps(r) for r in rows)+'\n{"partial":')
-            count=1 if task=='s1' else 2
+            count=1 if task=='single_rescue' else 2
             return success_evidence(directory,task,1,[0.,0.,0.],[[1.,2.,0.]]*count,
                                     [.45]*count,[.1]*count,.5,.25,10.,10.5)
 
     def test_world_history_passes_without_map_tf_and_reports_errors(self):
-        evidence,messages=self.evaluate('c1')
+        evidence,messages=self.evaluate('cooperative_rescue')
         self.assertEqual(evidence['truth_verification']['status'],'passed')
         self.assertEqual(len(evidence['robots']),2)
         truth=evidence['robots'][0]['truth']
         self.assertAlmostEqual(truth['distance_error_m'],.05)
         self.assertAlmostEqual(truth['yaw_estimation_error_rad'],.1)
         self.assertIn('目标定位误差 0.030 m','\n'.join(messages))
-        self.assertIn('C1 真值核验：通过',messages)
+        self.assertIn('协作目标救援 真值核验：通过',messages)
 
     def test_one_robot_outside_circle_fails_joint_verification(self):
         def alter(rows,robot):
             if robot==2:
                 for row in rows:row['robot_world'][0]=.6
-        evidence,_=self.evaluate('c1',alter)
+        evidence,_=self.evaluate('cooperative_rescue',alter)
         self.assertEqual(evidence['truth_verification']['status'],'failed')
 
     def test_bad_heading_during_dwell_is_not_hidden_by_final_pose(self):

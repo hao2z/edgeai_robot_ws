@@ -1,19 +1,7 @@
-# 开发场景救援协议，官方尺寸/停留标准公布后更新。参考点为 base_footprint。
-enabled: true  # 探索自然完成后执行一次；时间到/进程失败不会启动救援。
+# Single-robot rescue execution. Arena manifests can override rescue criteria.
+enabled: true
 require_confirmation: false  # 一次有效定位即可救援；多帧确认仅记录质量，不作为门槛。
 goal_source: detected_target  # detected_target 或 map_pose
-search_enabled: true
-search_suspects:
-  enabled: true  # 中期场景默认启用；其他目标尺寸需配置检测节点。
-  max_positions_per_suspect: 12  # 每个疑似候选独立预算，双车共享；新候选不消耗其他候选的额度。
-search_timeout_s: 480.0  # 搜寻仿真时间上限；到时交接已定位的目标。
-search_max_positions: 24
-search_spacing_m: 1.0
-search_clearance_m: 0.40
-search_navigation_timeout_s: 30.0
-search_spin_timeout_s: 30.0  # 每个位置连续转2π；发现目标立即取消旋转并转入救援。
-search_frustum:
-  enabled: true  # 中期场景默认启用；其他场景可单独选择。
 approach_selection:
   enabled: true
   angles_deg: [0, 30, -30, 60, -60]

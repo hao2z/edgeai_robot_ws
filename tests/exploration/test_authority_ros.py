@@ -78,7 +78,7 @@ class ActionHandshakeTest(unittest.TestCase):
             server = ActionServer(backend_node, NavigateToPose,
                 '/navigation_backend/navigate_to_pose', execute_callback=execute,
                 cancel_callback=lambda handle: CancelResponse.ACCEPT, callback_group=group)
-            tree=Path(__file__).resolve().parents[2]/'src/edgeai_navigation/config/behavior_trees/explore_recovery.xml'
+            tree=Path(__file__).resolve().parents[2]/'src/edgeai_navigation/config/behavior_trees/navigate_with_recovery.xml'
             authority = NavigationAuthority(directory, mode='MANUAL', tree=str(tree))
             client_node = Node('replacement_owner')
             dispatched = []

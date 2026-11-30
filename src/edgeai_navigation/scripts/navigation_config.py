@@ -25,7 +25,7 @@ def load_navigation(resource_dir, controller='dwb', profile='rectangle', depth_o
         profile = 'safe'
     if profile not in ('rectangle', 'baseline', 'safe'):
         raise ValueError('Unknown navigation profile: '+profile)
-    config = yaml.safe_load((resource_dir/'nav2_exploration_rectangle.yaml').read_text())
+    config = yaml.safe_load((resource_dir/'nav2_common.yaml').read_text())
     profiles = yaml.safe_load((resource_dir/'navigation_profiles.yaml').read_text())
     selected = profiles.get(profile, {})
     config = merge(config, selected.get('navigation', {}))

@@ -62,7 +62,7 @@ public:
   Json task2b_results=Json::array();
   Child localization;
   bool localization_ready = false;
-  Child exploration_task_server, search_task_server, single_task_server, joint_task_server;
+  Child exploration_task_server, search_task_server, single_task_server, joint_task_server, fleet_rescue_server;
   Json supervised_processes;
   Clock::time_point next_health_check{};
   std::optional<Pose> initial1, initial2, start_map;
@@ -190,6 +190,7 @@ public:
       }
     }
     if(c.at("rescue_enabled").get<bool>() && search_task_server.done()) {reason="Target search task server exited";return false;}
+    if(c.at("rescue_enabled").get<bool>() && c.value("fleet_rescue",false) && fleet_rescue_server.done()) {reason="Fleet rescue task server exited";return false;}
     if(c.at("rescue_enabled").get<bool>() && single_task_server.done()) {reason="Single-target rescue task server exited";return false;}
     if(c.at("rescue_enabled").get<bool>() && c.at("cooperative").get<bool>() && joint_task_server.done()) {reason="Cooperative-target rescue task server exited";return false;}
     auto path = directory/"mission-processes.json";
@@ -287,7 +288,7 @@ public:
   void onHalted() override {child.stop();}
 };
 
-// This process outlives individual tasks: C1 must never restart S1's localization.
+// Shared localization outlives individual rescue tasks.
 class EnableLocalization : public BT::StatefulActionNode
 {
   Coordinator & n;
@@ -402,9 +403,9 @@ public:
     stage=getInput<std::string>("stage").value();
     const auto request=getInput<std::string>("request_id");
     request_id=request?request.value():"";
-    if(task!="explore" && task!="find_targets" && task!="s1" && task!="c1") {throw std::runtime_error("Unregistered task");}
+    if(task!="explore" && task!="find_targets" && task!="single_rescue" && task!="cooperative_rescue" && task!="fleet_rescue") {throw std::runtime_error("Unregistered task");}
     target_ids.clear();
-    if(task=="s1" || task=="c1") {
+    if(task=="single_rescue" || task=="cooperative_rescue" || task=="fleet_rescue") {
       target_ids=getInput<std::vector<int32_t>>("target_ids").value();
       if(n.persistent() && stage=="2A") {
         for (const auto & attempt:n.rescue_results) {
@@ -462,6 +463,13 @@ public:
       details["stage"]=stage;
       details["target_ids"]=target_ids;
       details["completed_target_ids"]=terminal.result->completed_target_ids;
+      if(task=="fleet_rescue" && n.missing_targets) {
+        const auto & rescued=terminal.result->completed_target_ids;
+        auto & missing=*n.missing_targets;
+        missing.erase(std::remove_if(missing.begin(),missing.end(),[&](const Json & target) {
+          return std::find(rescued.begin(),rescued.end(),target.at("id").get<int32_t>())!=rescued.end();
+        }),missing.end());
+      }
       details["status"]=static_cast<int>(terminal.code);
       details["stage_completed"]=data.value("stage_completed",false);
       details["safe_to_continue"]=terminal.code==rclcpp_action::ResultCode::ABORTED &&
@@ -530,6 +538,34 @@ public:
   void halt() override {retry_at={};DecoratorNode::halt();}
 };
 
+class ForEachCooperativeTarget : public BT::DecoratorNode
+{
+  std::vector<int32_t> targets;
+  size_t index=0;
+public:
+  using DecoratorNode::DecoratorNode;
+  static BT::PortsList providedPorts() {
+    return {BT::InputPort<std::vector<int32_t>>("target_ids"),
+            BT::OutputPort<std::vector<int32_t>>("current_target")};
+  }
+
+  BT::NodeStatus tick() override
+  {
+    if(status()==BT::NodeStatus::IDLE) {
+      targets=getInput<std::vector<int32_t>>("target_ids").value();
+      index=0;
+    }
+    if(index==targets.size()) {return BT::NodeStatus::SUCCESS;}
+    setStatus(BT::NodeStatus::RUNNING);
+    setOutput("current_target",std::vector<int32_t>{targets[index]});
+    const auto result=child_node_->executeTick();
+    if(result!=BT::NodeStatus::SUCCESS) {return result;}
+    resetChild();
+    ++index;
+    return index==targets.size()?BT::NodeStatus::SUCCESS:BT::NodeStatus::RUNNING;
+  }
+};
+
 class Task2BPlan : public BT::DecoratorNode
 {
   Coordinator & n;
@@ -586,7 +622,7 @@ public:
       // Each submitted command has its own action budget and another idle window.
       double extra=900.;
       for(const auto & task:n.c.at("task2b_plan")) {
-        extra+=2*n.c.at("task_wall_timeout_s").at(task.at("kind")=="normal"?"s1":"c1").get<double>();
+        extra+=2*n.c.at("task_wall_timeout_s").at(task.at("kind")=="normal"?"single_rescue":"cooperative_rescue").get<double>();
       }
       n.c["wall_timeout_s"]=n.c.at("wall_timeout_s").get<double>()+extra;
     }
@@ -647,7 +683,7 @@ public:
         if(!complete) {n.reason="Task 2B has failed or blocked tasks";}
         return complete?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
       }
-      bb->set("b_action",std::string(kind=="normal"?"s1":"c1"));
+      bb->set("b_action",std::string(kind=="normal"?"single_rescue":"cooperative_rescue"));
       bb->set("b_targets",ids);
       bb->set("b_request",std::string("2b-")+std::to_string(++sequence));
       bb->set("b_outcome",Json::object());
@@ -714,8 +750,11 @@ int main(int argc, char ** argv)
     if(n->c.at("rescue_enabled").get<bool>()) {
       auto binary=n->c.value("task_server_executable",(fs::read_symlink("/proc/self/exe").parent_path()/"task_executor").string());
       n->search_task_server.launch({binary,"--ros-args","-p","config:="+n->config.string(),"-p","task_name:=find_targets","-r","__node:=find_targets_task_executor"},n->directory/"find-targets-task.log");
-      n->single_task_server.launch({binary,"--ros-args","-p","config:="+n->config.string(),"-p","task_name:=s1","-r","__node:=s1_task_executor"},n->directory/"s1-task.log");
-      if(n->c.at("cooperative").get<bool>()) {n->joint_task_server.launch({binary,"--ros-args","-p","config:="+n->config.string(),"-p","task_name:=c1","-r","__node:=c1_task_executor"},n->directory/"c1-task.log");}
+      n->single_task_server.launch({binary,"--ros-args","-p","config:="+n->config.string(),"-p","task_name:=single_rescue","-r","__node:=single_rescue_task_executor"},n->directory/"single_rescue-task.log");
+      if(n->c.value("fleet_rescue",false)) {
+        n->fleet_rescue_server.launch({binary,"--ros-args","-p","config:="+n->config.string(),"-p","task_name:=fleet_rescue","-r","__node:=fleet_rescue_task_executor"},n->directory/"fleet-rescue-task.log");
+      }
+      if(n->c.at("cooperative").get<bool>()) {n->joint_task_server.launch({binary,"--ros-args","-p","config:="+n->config.string(),"-p","task_name:=cooperative_rescue","-r","__node:=cooperative_rescue_task_executor"},n->directory/"cooperative_rescue-task.log");}
     }
     BT::BehaviorTreeFactory f;
     f.registerBuilder<AwaitMappingReady>("AwaitMappingReady", [&n](auto & name, auto & config) {return std::make_unique<AwaitMappingReady>(name, config, *n);});
@@ -726,6 +765,7 @@ int main(int argc, char ** argv)
     f.registerBuilder<RetryMissionStage>("RetryMissionStage",[&n](const auto & name,const auto & config) {
       return std::make_unique<RetryMissionStage>(name,config,*n);
     });
+    f.registerNodeType<ForEachCooperativeTarget>("ForEachCooperativeTarget");
     f.registerBuilder<Task2BPlan>("Task2BPlan",[&n](const auto & name,const auto & config){return std::make_unique<Task2BPlan>(name,config,*n);});
     f.registerSimpleCondition("PersistentMission",[&n](BT::TreeNode &) {
       return n->persistent()?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
@@ -735,6 +775,9 @@ int main(int argc, char ** argv)
     });
     f.registerSimpleCondition("RescueEnabled", [&n](BT::TreeNode &) {return n->c.at("rescue_enabled").get<bool>() ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;});
     f.registerSimpleCondition("JointMappingEnabled", [&n](BT::TreeNode &) {return n->c.value("joint_mapping",false) ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;});
+    f.registerSimpleCondition("FleetRescueEnabled", [&n](BT::TreeNode &) {
+      return n->c.value("fleet_rescue",false) ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+    });
     f.registerSimpleCondition("CooperativeEnabled", [&n](BT::TreeNode &) {return n->c.at("cooperative").get<bool>() ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;});
     f.registerSimpleCondition("RescueTargetAvailable", [&n](BT::TreeNode & node) {
       const auto type=node.getInput<std::string>("type").value();
@@ -749,7 +792,7 @@ int main(int argc, char ** argv)
           })) {ids.push_back(target.at("id").get<int32_t>());}
       }
       if(type=="any" && ids.empty()) {n->reason="No rescue targets localized";}
-      if(type!="any") {node.setOutput("target_ids",ids);}
+      if(std::as_const(node).config().output_ports.count("target_ids")) {node.setOutput("target_ids",ids);}
       return ids.empty()?BT::NodeStatus::FAILURE:BT::NodeStatus::SUCCESS;
     },{BT::InputPort<std::string>("type"),BT::OutputPort<std::vector<int32_t>>("target_ids")});
     f.registerSimpleCondition("MapAreaSufficient", [&n](BT::TreeNode &) {
@@ -803,9 +846,9 @@ int main(int argc, char ** argv)
   if (n) {n->event("FINISHED", {{"success", success}});}
   if (tree) {tree->haltTree();}
   if (n) {
-    n->exploration_task_server.stop();n->search_task_server.stop();n->single_task_server.stop();n->joint_task_server.stop();
+    n->exploration_task_server.stop();n->search_task_server.stop();n->single_task_server.stop();n->joint_task_server.stop();n->fleet_rescue_server.stop();
     n->localization.stop();
-    for(const std::string task:{"explore","find_targets","s1","c1"}) {n->stopOwnedProcess(n->directory/("task-"+task+"-worker-process.json"),"CLEANUP_ORPHAN_TASK_BACKEND");}
+    for(const std::string task:{"explore","find_targets","single_rescue","cooperative_rescue","fleet_rescue"}) {n->stopOwnedProcess(n->directory/("task-"+task+"-worker-process.json"),"CLEANUP_ORPHAN_TASK_BACKEND");}
     n->stopOwnedProcess(n->directory/"mission-owned-navigation.json","CLEANUP_OWNED_NAVIGATION");
     n->stopNavigation();
     if(success && (std::any_of(n->rescue_results.begin(),n->rescue_results.end(),[&](const Json & outcome) {

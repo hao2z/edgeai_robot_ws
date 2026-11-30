@@ -13,7 +13,7 @@ MPPI 是尚未通过起步方向验收的实验配置，须显式使用 `-Contro
 ```
 
 控制器参数在 `src/edgeai_navigation/config/mppi_controller.yaml`。
-公共导航参数在 `nav2_exploration_rectangle.yaml`，历史圆形对照差异在 `navigation_profiles.yaml`。
+公共导航参数在 `nav2_common.yaml`，历史圆形对照差异在 `navigation_profiles.yaml`。
 启动器通过 `navigation_config.py` 组合三者，再应用所选全局规划器和到点策略；不再生成或维护重复的整套MPPI导航配置。
 runner 必须同时选择 mppi + rectangle，避免 rectangle 配置覆盖 controller 选择而实际仍运行 DWB。
 

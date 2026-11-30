@@ -24,7 +24,7 @@
   <exec_depend>tf2_ros</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>tf2_msgs</exec_depend>
-  <exec_depend>nav_msgs</exec_depend>
+  <depend>nav_msgs</depend>
   <depend>std_msgs</depend>
   <exec_depend>edgeai_mapping</exec_depend>
   <depend>std_srvs</depend>

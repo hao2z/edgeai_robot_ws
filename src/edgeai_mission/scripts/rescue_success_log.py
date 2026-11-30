@@ -117,7 +117,8 @@ def success_evidence(directory, task, target_id, target_pose, poses, distances, 
     if len(robots) != len(poses) or any(r not in ('robot1','robot2') for r in robots):
         raise ValueError('Success evidence robot identities must match poses')
     rows = []
-    heading = f'{task.upper()} 救援成功｜目标 {target_id}｜map 目标位姿={pose_text(target_pose)}｜连续满足 {dwell:.1f} s'
+    task_label = {'single_rescue': '单目标救援', 'cooperative_rescue': '协作目标救援'}.get(task, task)
+    heading = f'{task_label} 救援成功｜目标 {target_id}｜map 目标位姿={pose_text(target_pose)}｜连续满足 {dwell:.1f} s'
     messages = [heading]
     deadline=time.monotonic()+wait_s
     while True:
@@ -162,7 +163,7 @@ def success_evidence(directory, task, target_id, target_pose, poses, distances, 
     if status=='passed':
         common_duration=min(r['truth']['window_end_s'] for r in rows)-max(r['truth']['window_start_s'] for r in rows)
         if common_duration+1e-6<dwell:status='unavailable'
-    messages.append(f'{task.upper()} 真值核验：'+{'passed':'通过','failed':'未通过','unavailable':'无法确认'}[status])
+    messages.append(f'{task_label} 真值核验：'+{'passed':'通过','failed':'未通过','unavailable':'无法确认'}[status])
     return dict(task=task, target_id=target_id, frame_id='map', target_pose=target_pose,
                 sample_time_s=stamp, radius_m=radius, yaw_tolerance_rad=yaw_limit,
                 dwell_s=dwell, robots=rows,truth_verification=dict(status=status,common_duration_s=common_duration,

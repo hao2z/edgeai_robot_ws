@@ -1,20 +1,12 @@
-# 第一台保持现有接口，第二台使用robot2命名空间；初值是估计，不读取Gazebo真值。
-target_id: 2
-initial_relative_pose: [0.0, -0.60, 0.0]  # robot2相对robot1初始车体坐标：x向前，y向左，yaw(rad)
-initial_std_xy_m: 0.20
-initial_std_yaw_rad: 0.25
-localization_timeout_s: 90.0  # 墙钟；无有效定位时不派发救援导航
-localization_startup_timeout_s: 40.0  # 生命周期服务墙钟预算；失败由顶层定位接管重试。
-localization_stable_s: 2.0  # 仿真秒；首次接管收敛一次，S1/C1复用。
-nomotion_update_interval_s: 0.25  # 仿真秒；仅首次收敛且停车时强制AMCL更新，完成后停止。
-max_std_xy_m: 0.15
-max_std_yaw_rad: 0.20
-scan_match_distance_m: 0.18
-min_scan_match_ratio: 0.55
-max_data_age_s: 0.5
+# Cooperative rescue parking, motion recovery and dwell.
 navigation_timeout_s: 180.0  # 每次导航的墙钟预算
 navigation_retries: 2
-preplan_recovery:  # 预规划起点占据时由C1任务树调用；成功后必须重新验路。
+parking_recovery:
+  nearby_radius_m: 1.4  # 只在车身附近判断同伴阻挡
+  corridor_half_width_m: 0.55
+  busy_peer_wait_s: 4.0  # 墙钟；同伴仍忙时先保持空闲
+  self_yield_distance_m: 0.40
+preplan_recovery:  # 协作目标救援的预规划起点占据时调用；成功后必须重新验路。
   enabled: true
   speed_mps: 0.03
   time_allowance_s: 10.0  # 单个Nav2行为的仿真秒上限。
@@ -38,6 +30,7 @@ preplan_recovery:  # 预规划起点占据时由C1任务树调用；成功后必
     - {kind: escape, distance_m: 0.15}
     - {kind: escape, distance_m: -0.20}
     - {kind: escape, distance_m: 0.20}
+allow_navigation_without_preplan: true  # 预规划与让路失败时，合法停车点交给完整 Nav2 行为树处理。
 rescue_repair_rounds: 3  # 导航成功但救援距离或朝向不达标：重新停车的重试上限
 radius_m: 0.70
 dwell_s: 10.0  # 两机同时满足距离、朝向和停车条件的连续仿真时间
@@ -55,8 +48,4 @@ parking_radii_m: [0.50, 0.55, 0.60]  # 两停车点距目标的候选距离；�
 position_margin_m: 0.15  # 停车点距圆边界的余量；覆盖0.10m导航容差并保留净余量
 min_separation_m: 0.20  # 两停车点间的最小距离；还需通过完整车身分离检查
 parked_peer_clearance_m: 0.02  # 进场路径上的车身与对方停车车身之间的净空
-peer_costmap:
-  enabled: true  # C1定位就绪后，在双方全局和局部代价地图标记对方车身
-  # 车身padding从导航全局footprint_padding派生，不在此重复配置。
-  max_age_s: 0.5  # 位姿过期后撤下车身标记，雷达障碍层照常工作
-wall_timeout_s: 600.0  # S1成功后的总墙钟预算
+wall_timeout_s: 600.0  # 单次协作目标任务的墙钟预算
