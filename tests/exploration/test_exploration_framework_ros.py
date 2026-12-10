@@ -46,8 +46,8 @@ class ExplorationFrameworkROS(unittest.TestCase):
                 d=Path(temporary);package=d/'src/edgeai_mission/edgeai_tasks';package.mkdir(parents=True)
                 (package/'__init__.py').touch();(package/'exploration.py').write_text(ALGORITHM)
                 (d/'exploration-result.json').write_text(json.dumps(dict(success=True,stale=True)))
-                c=dict(directory=str(d),project_root=str(d),wall_timeout_s=20.,cleanup_fail=cleanup_fail,incomplete=cancel,
-                    task_wall_timeout_s=dict(explore=15.),unit_worker_script=str(ROOT/'src/edgeai_mission/scripts/task_units.py'),
+                c=dict(directory=str(d),project_root=str(d),execution_timeout_s=20.,cleanup_fail=cleanup_fail,incomplete=cancel,
+                    task_timeout_s=dict(explore=15.),unit_worker_script=str(ROOT/'src/edgeai_mission/scripts/task_units.py'),
                     task_trees=dict(explore=str(ROOT/'src/edgeai_mission/config/tasks/explore.xml')))
                 config=d/'mission.json';config.write_text(json.dumps(c))
                 binary=Path(get_package_prefix('edgeai_mission'))/'lib/edgeai_mission/task_executor'

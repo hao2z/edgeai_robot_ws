@@ -19,7 +19,7 @@ class JointRuntimeConfig(unittest.TestCase):
         from launch import LaunchContext
         from edgeai_nav.fleet_config import namespaced_config
         env=dict(os.environ,EDGEAI_JOINT_MAPPING='true',EDGEAI_COOPERATIVE_RESCUE='true',
-                 EDGEAI_CONTROLLER='rpp',EDGEAI_NAV_PROFILE='rectangle',EDGEAI_DEPTH_OBSTACLES='false')
+                 EDGEAI_MISSION_ROBOT_COUNT='3', EDGEAI_CONTROLLER='rpp',EDGEAI_NAV_PROFILE='rectangle',EDGEAI_DEPTH_OBSTACLES='false')
         with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,env):
             directory=Path(tmp);runtime=directory/'nav2-runtime.yaml'
             subprocess.run([sys.executable,str(ROOT/'scripts/ros/prepare_navigation_runtime.py'),
@@ -29,13 +29,13 @@ class JointRuntimeConfig(unittest.TestCase):
                 '--rescue', str(ROOT/'src/edgeai_mission/config/single_rescue.yaml'),
                 '--map', str(directory/'map'), '--duration', '600', '--backend', 'native',
                 '--cooperative', 'true', '--robots-file',
-                str(ROOT/'src/edgeai_simulation/config/robots_joint_development.yaml'), '--targets-file',
+                str(ROOT/'src/edgeai_simulation/config/robots_rooms.yaml'), '--targets-file',
                 str(ROOT/'src/edgeai_simulation/config/targets_competition.yaml')], check=True)
             config=json.loads((directory/'mission-runtime.json').read_text())
-            self.assertEqual(config['initial_relative_pose'], [0., .8, 0.])
+            self.assertNotIn('initial_relative_pose', config)
             self.assertEqual(config['fleet']['robots']['robot2']['initial_relative_pose'], [0., .8, 0.])
             self.assertIn(dict(id=10, type='cooperative'), config['required_targets'])
-            self.assertEqual(config['fleet']['task_robots']['cooperative_rescue'], ['robot1', 'robot2'])
+            self.assertEqual(config['fleet']['task_robots']['cooperative_rescue'], ['robot1', 'robot2', 'robot3'])
             spec=importlib.util.spec_from_file_location('joint_launch',ROOT/'src/edgeai_mission/launch/joint_mapping_mission.launch.py')
             launch=importlib.util.module_from_spec(spec);spec.loader.exec_module(launch)
             context=LaunchContext();context.launch_configurations['directory']=str(directory)
@@ -44,8 +44,10 @@ class JointRuntimeConfig(unittest.TestCase):
             detector=[c.kwargs['cmd'] for c in processes.call_args_list
                       if any('suspect_targets.py' in str(v) for v in c.kwargs['cmd'])]
             self.assertFalse(detector, 'Perception owns the shared image subscriptions')
-            self.assertTrue(any(dict(getattr(a, 'launch_arguments', ())).get('initial_relative_pose')
-                                == '[0.0, 0.8, 0.0]' for a in actions))
+            initial_priors=next(json.loads(dict(a.launch_arguments)['initial_priors']) for a in actions
+                               if 'initial_priors' in dict(getattr(a,'launch_arguments',())))
+            self.assertEqual(set(initial_priors),{'robot1','robot2'})
+            self.assertEqual(initial_priors['robot2'],[0.,.8,0.])
             first=yaml.safe_load(runtime.read_text())
             second=yaml.safe_load((directory/'robot2/nav2-runtime.yaml').read_text())
             for name,c in [('robot1',first),('robot2',second)]:
@@ -80,7 +82,7 @@ class JointRuntimeConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,EDGEAI_RUNTIME_PROFILE='debug'):
             context=LaunchContext()
             context.launch_configurations.update(directory=tmp,body_bounds='[-0.3125,0.1125,-0.165,0.165]',
-                                                 initial_relative_pose='[0.0, 0.8, 0.0]')
+                                                 robots='["robot1","robot2"]', initial_priors='{"robot1":[0,0,0],"robot2":[0,0.8,0]}')
             with patch.object(module,'Node',wraps=Node) as nodes:
                 actions=module.setup(context)
             self.assertEqual(len(actions),5)
@@ -99,7 +101,7 @@ class JointRuntimeConfig(unittest.TestCase):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp,patch.dict(
                     os.environ,EDGEAI_RUNTIME_PROFILE=profile):
                 context=LaunchContext()
-                context.launch_configurations.update(directory=tmp,body_bounds='[-0.3125,0.1125,-0.165,0.165]')
+                context.launch_configurations.update(directory=tmp,body_bounds='[-0.3125,0.1125,-0.165,0.165]',robots='["robot1","robot2"]',initial_priors='{"robot1":[0,0,0],"robot2":[0,-0.6,0]}')
                 with patch.object(module,'ExecuteProcess',wraps=module.ExecuteProcess) as processes,patch.object(
                         module,'Node',wraps=module.Node) as nodes:
                     actions=module.setup(context)
@@ -115,10 +117,10 @@ class JointRuntimeConfig(unittest.TestCase):
         spec=importlib.util.spec_from_file_location('monitor',ROOT/'src/edgeai_mission/scripts/joint_frontier_monitor.py')
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         times=dict(robot1=10.,robot2=10.)
-        self.assertEqual(module.aggregate(dict(robot1=1,robot2=2),times,11.,2.),3)
-        self.assertEqual(module.aggregate(dict(robot1=0,robot2=-1),times,11.,2.),-1)
-        self.assertEqual(module.aggregate(dict(robot1=0,robot2=0),times,13.,2.),-1)
-        self.assertEqual(module.aggregate(dict(robot1=0),dict(robot1=10.),11.,2.),-1)
+        self.assertEqual(module.aggregate(dict(robot1=1,robot2=2),times,11.,2., ('robot1','robot2')),3)
+        self.assertEqual(module.aggregate(dict(robot1=0,robot2=-1),times,11.,2., ('robot1','robot2')),-1)
+        self.assertEqual(module.aggregate(dict(robot1=0,robot2=0),times,13.,2., ('robot1','robot2')),-1)
+        self.assertEqual(module.aggregate(dict(robot1=0),dict(robot1=10.),11.,2., ('robot1','robot2')),-1)
 
 
 if __name__=='__main__':unittest.main()

@@ -1,4 +1,4 @@
-# Shared by rooms_easy, rooms_medium and rooms_hard. Rescue rules match competition.
+# Rooms targets. Rescue rules match competition.
 dictionary: DICT_4X4_50
 marker_size_m: 0.2
 panel_size_m: 0.24
@@ -7,12 +7,16 @@ rescue_rules:
     normal_offset_m: 0.4
     position_tolerance_m: 0.1
     target_radius_m: 0.5
-    dwell_s: 3.0
+    dwell_s: 2.0  # Fast simulation; official rulebook requires 10 s.
+    settle_margin_s: 0.0  # No additional dwell beyond the configured two seconds.
     alignment_enabled: true
+    heading_required: false  # Final rulebook: position and stationary dwell; no heading condition.
     yaw_tolerance_rad: 0.2
   cooperative:
-    radius_m: 0.6
-    dwell_s: 5.0
+    radius_m: 0.7
+    dwell_s: 2.0  # Fast simulation; official rulebook requires 10 s.
+    settle_margin_s: 0.0  # No additional dwell beyond the configured two seconds.
+    heading_required: false  # Final rulebook: position and stationary dwell; no heading condition.
     yaw_tolerance_rad: 0.2
     parking_radii_m:
     - 0.4

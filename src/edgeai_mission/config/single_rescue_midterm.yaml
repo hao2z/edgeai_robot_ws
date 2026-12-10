@@ -12,11 +12,10 @@ map_pose: [0.0, 0.0, 0.0]
 # Approach from the observed marker normal. Stay away from the stand.
 normal_offset_m: 0.35
 approach_selection:
-  enabled: true  # 先验全局规划；终点不可达时换救援圈内停车位，保持目标ID。
+  enabled: true  # 按几何生成救援圈内停车候选；导航失败后换点，保持目标ID。
   angles_deg: [0, 30, -30, 60, -60]
   extra_distances_m: [0.30, 0.40]
   max_candidates: 12
-  planning_timeout_s: 10.0
 target_update_distance_m: 0.10  # 偏移点移动达到此距离时重新派发导航。
 target_update_yaw_rad: 0.25
 target_update_interval_s: 1.0  # 墙钟秒；导航途中检查最新定位的间隔。
@@ -32,7 +31,10 @@ max_data_age_s: 0.5
 navigation_timeout_s: 180.0
 navigation_max_retries: 2  # 每个导航点最多额外重试2次；同一点合计最多3次下发。
 rescue_max_retries: 2  # 导航/末端修正失败后先重检救援条件，仍不满足才重做救援，最多额外2轮。
-navigation_retry_delay_s: 1.0  # 墙钟秒；等待后仍须检查仲裁空闲及TF新鲜度。
-navigation_retry_wait_s: 5.0  # 墙钟秒；单次等待恢复上限，受总预算约束。
+navigation_retry_delay_s: 1.0  # ROS秒；等待后仍须检查仲裁空闲及TF新鲜度。
+navigation_retry_wait_s: 5.0  # ROS秒；单次等待恢复上限，受总预算约束。
 retry_tf_max_age_s: 0.15  # 配对位姿的仿真时间年龄，小于DWB的0.30秒容差。
-wall_timeout_s: 600.0
+execution_timeout_s: 600.0
+
+# ROS seconds for a rescue polling unit response; service discovery uses wall time.
+unit_response_timeout_s: 10.0

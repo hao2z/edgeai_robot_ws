@@ -1,8 +1,35 @@
 #include <gtest/gtest.h>
 #include "recovery_geometry.hpp"
 #include "recovery_history.hpp"
+#include "recovery_tf_timing.hpp"
 #include "nav2_costmap_2d/footprint_collision_checker.hpp"
 using namespace edgeai_navigation;
+
+TEST(RecoveryTfTiming, ToleratesSmallClockLeadAndConfiguredAge)
+{
+  RecoveryTfTiming timing;
+  timing.max_age = .75; timing.future_tolerance = .15;
+  EXPECT_TRUE(timing.fresh(-.1));
+  EXPECT_TRUE(timing.fresh(.6));
+  EXPECT_FALSE(timing.fresh(-.2));
+  EXPECT_FALSE(timing.fresh(.8));
+  EXPECT_FALSE(timing.fresh(std::numeric_limits<double>::quiet_NaN()));
+  timing.max_age = .2; timing.future_tolerance = .01;
+  EXPECT_FALSE(timing.fresh(.3));
+  EXPECT_FALSE(timing.fresh(-.02));
+}
+
+TEST(RecoveryTfTiming, InterruptionExpiresAndFreshDataResetsGrace)
+{
+  RecoveryTfTiming timing;
+  timing.wait_timeout = 2.;
+  EXPECT_FALSE(timing.expired(10.));
+  EXPECT_FALSE(timing.expired(11.9));
+  EXPECT_TRUE(timing.expired(12.));
+  timing.reset();
+  EXPECT_FALSE(timing.expired(20.));
+  EXPECT_TRUE(timing.expired(22.));
+}
 
 static Polygon body()
 {
@@ -99,10 +126,30 @@ TEST(RecoveryGeometry, KnownBodyAndPaddingOverlapCanExitButNewObstaclesCannot)
   EXPECT_FALSE(occupiedOverlap(map,body(),pose).valid);
 }
 
+TEST(RecoveryGeometry, RotationCanReduceOccupiedCornerAndRejectsUnknown)
+{
+  nav2_costmap_2d::Costmap2D map(600, 600, .005, 0, 0, 0);
+  const RecoveryPose pose{2., 2., 0.};
+  // A rear-left corner cell is released by counterclockwise rotation.
+  map.setCost(337, 433, 254);
+  const auto initial = occupiedOverlap(map, body(), pose);
+  ASSERT_GT(initial.area, 0.);
+  EXPECT_FALSE(motionFree(map, body(), pose, {"spin", .35}));
+  EXPECT_TRUE(occupiedEscapeFree(map, body(), body(), pose, {"spin", .35}, initial));
+  // Clockwise rotation sweeps into this new rear-right corner cell.
+  for (unsigned x = 330; x <= 333; ++x) {
+    for (unsigned y = 387; y <= 390; ++y) {map.setCost(x, y, 254);}
+  }
+  EXPECT_FALSE(occupiedEscapeFree(map, body(), body(), pose, {"spin", -.35}, initial));
+  map.setCost(332, 389, 255);
+  EXPECT_FALSE(occupiedEscapeFree(map, body(), body(), pose, {"spin", -.35}, initial));
+}
+
 TEST(RecoveryHistory, SmallRecoveryTranslationDoesNotForgetAttempt)
 {
   RecoveryHistory history;history.add({2.,2.,0.},{"backup",.1});
-  EXPECT_TRUE(history.tried({1.9,2.,.2},{"backup",.1}));
+  EXPECT_TRUE(history.tried({1.99,2.,.2},{"backup",.1}));
+  EXPECT_FALSE(history.tried({1.9,2.,.2},{"backup",.1}));
   EXPECT_FALSE(history.tried({1.9,2.,.2},{"backup",.05}));
   EXPECT_FALSE(history.tried({1.5,2.,.2},{"backup",.1}));
   EXPECT_EQ(history.size(),1u);
@@ -173,7 +220,7 @@ TEST(RecoveryGeometry, BodyOverlapAllowsPartialProgressAndRejectsUnknown)
   ASSERT_FALSE(poseFree(map,actual,pose));
   EXPECT_TRUE(occupiedEscapeFree(map,actual,body(),pose,{"backup",.05},overlap));
   EXPECT_TRUE(occupiedEscapeFree(map,actual,body(),pose,{"backup",.10},overlap));
-  EXPECT_FALSE(occupiedEscapeFree(map,actual,body(),pose,{"spin",.20},overlap));
+  EXPECT_TRUE(occupiedEscapeFree(map,actual,body(),pose,{"spin",.20},overlap));
   for(unsigned y=0;y<600;++y){map.setCost(411,y,255);}
   EXPECT_FALSE(occupiedEscapeFree(map,actual,body(),pose,{"backup",.10},overlap));
 }

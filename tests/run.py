@@ -9,6 +9,11 @@ ROOT = Path(__file__).resolve().parents[1]
 PROFILES = {
     'navigation': ['test_goal_policy', 'test_motion_limits', 'test_yield_routes', 'test_navigation_authority'],
     'mission': ['test_exploration_assignment', 'test_frontier_updates', 'test_fleet_search', 'test_mission_config'],
+    'config': ['test_goal_policy', 'test_motion_limits', 'test_mission_config'],
+    'allocation': ['test_exploration_assignment', 'test_frontier_updates', 'test_rescue_membership'],
+    'task2b': ['test_instruction_plan', 'test_instruction_updates'],
+    'remote': ['test_remote_console', 'test_remote_transport'],
+    'ros-task2b': ['test_mission_ros.MissionROS.test_task2b_live_update_retains_round_history'],
     'ros-smoke': [
         'test_peer_yield_ros.PeerYieldROS.test_generated_tree_endpoints_are_available',
         'test_peer_yield_ros.PeerYieldROS.test_active_stopped_requester_and_idle_peer',
@@ -18,7 +23,9 @@ PROFILES = {
     'ros-tasks': ['test_peer_yield_ros', 'test_fleet_search_ros', 'test_task_units_ros',
                   'test_fleet_rescue_ros', 'test_fleet_coordination_ros', 'test_mission_ros'],
 }
-PROFILES['quick'] = PROFILES['navigation'] + PROFILES['mission']
+# Default checks cover execution ownership and allocation invariants only.
+# Configuration, ROS, clocks and hardware-specific suites are opt-in by scope.
+PROFILES['quick'] = ['test_navigation_authority', 'test_exploration_assignment']
 
 
 def main():

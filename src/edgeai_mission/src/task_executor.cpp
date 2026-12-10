@@ -24,6 +24,13 @@ public:
   int rescue_lock{-1};
   rclcpp_action::Server<Task>::SharedPtr server;
   Child worker;
+  rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr backend_ready;
+  std::optional<rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture> readiness;
+  std::vector<std::string> worker_command;
+  fs::path worker_log;
+  Clock::time_point worker_started;
+  unsigned startup_attempt=0;
+  bool backend_started=false;
   std::string feedback_phase;
   std::string logged_operation;
   Clock::time_point feedback_at{};
@@ -51,6 +58,8 @@ public:
     task=declare_parameter<std::string>("task_name", "single_rescue");
     if(task!="explore" && task!="find_targets" && task!="single_rescue" && task!="cooperative_rescue" && task!="fleet_rescue") {throw std::runtime_error("Unregistered task");}
     c=readJson(config);directory=c.at("directory").get<std::string>();
+    backend_ready=create_client<std_srvs::srv::Trigger>("/mission/tasks/"+task+"/ready");
+    set_parameter(rclcpp::Parameter("use_sim_time",c.at("use_sim_time").get<bool>()));
     server=rclcpp_action::create_server<Task>(this,"/mission/tasks/"+task+"/execute",
       [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const Task::Goal> goal) {
         using Response = rclcpp_action::GoalResponse;
@@ -58,7 +67,18 @@ public:
         const auto & ids=goal->target_ids;
         if(active || rescue_lock>=0 || goal->task_id.empty() || (rescue ? ids.empty() : !ids.empty()) ||
            (task=="cooperative_rescue" && ids.size()!=1)) {return Response::REJECT;}
-        const auto targets=c.value("required_targets",Json::array());
+        auto targets=c.value("required_targets",Json::array());
+        if(!goal->options_json.empty()) {
+          try {
+            const auto options=Json::parse(goal->options_json);
+            if(task!="fleet_rescue" || !options.at("tasks").is_array()) {return Response::REJECT;}
+            for(const auto & specification:options.at("tasks")) {
+              if(specification.contains("location")) {
+                targets.push_back({{"id",specification.at("target_id")},{"type",specification.at("kind")}});
+              }
+            }
+          } catch(const std::exception &) {return Response::REJECT;}
+        }
         const std::string type=task=="single_rescue"?"normal":"cooperative";
         std::set<int32_t> seen;
         for(const auto id:ids) {
@@ -85,6 +105,7 @@ class TaskUnit : public BT::StatefulActionNode
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr client;
   std::optional<rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture> pending;
   Clock::time_point started;
+  rclcpp::Time execution_started{0,0,RCL_ROS_TIME};
   std::string op;
 public:
   TaskUnit(const std::string & name,const BT::NodeConfig & config,TaskExecutor & node)
@@ -104,22 +125,23 @@ public:
   {
     if(!pending) {
       if(!client->service_is_ready()) {
-        if(Clock::now()-started>std::chrono::seconds(15)) {
+        if(std::chrono::duration<double>(Clock::now()-started).count()>
+           n.c.value("stage_management",Json::object()).value("connection_timeout_s",15.0)) {
           n.reason="Unit unavailable: "+op;return BT::NodeStatus::FAILURE;
         }
         return BT::NodeStatus::RUNNING;
       }
       pending=client->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>()).future;
-      started=Clock::now();
+      started=Clock::now();execution_started=n.now();
       return BT::NodeStatus::RUNNING;
     }
     if(pending->wait_for(std::chrono::seconds(0))!=std::future_status::ready) {
       if((op=="check_rescue" || (n.task=="single_rescue" &&
           (op=="advance_rescues" || op=="dispatch_rescues"))) &&
-         Clock::now()-started>std::chrono::seconds(10)) {
+         (n.now()-execution_started).seconds()>n.c.at("unit_response_timeout_s").get<double>()) {
         client->prune_pending_requests();pending.reset();
         config().blackboard->set("retry_kind",std::string("unit_timeout"));
-        n.reason="Rescue condition check did not respond within 10 wall seconds";
+        n.reason="Rescue unit response exceeded its ROS time budget";
         return BT::NodeStatus::FAILURE;
       }
       return BT::NodeStatus::RUNNING;
@@ -191,28 +213,38 @@ int main(int argc,char ** argv)
       BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
   },{BT::InputPort<std::string>("category")});
   std::optional<BT::Tree> tree;
-  Clock::time_point begin;
+  rclcpp::Time begin(0,0,RCL_ROS_TIME);
   bool finished=false,okay=false;
   while(rclcpp::ok() && !interrupted) {
     rclcpp::spin_some(n);
     if(n->active) {
       try {
         if(!tree) {
-          n->reason.clear();finished=false;okay=false;begin=Clock::now();
+          n->reason.clear();finished=false;okay=false;begin=n->now();
           n->feedback_seen.clear();n->feedback_phase.clear();n->logged_operation.clear();
           fs::remove(n->directory/("task-"+n->task+"-worker-result.json"));
           if(n->task=="explore") {fs::remove(n->directory/"exploration-result.json");}
           if(n->task=="find_targets") {fs::remove(n->directory/"target-search-result.json");}
           const auto & ids=n->active->get_goal()->target_ids;
+          auto worker_config=n->config;
+          if(!n->active->get_goal()->options_json.empty()) {
+            auto options=n->c;
+            options["instruction_options"]=Json::parse(n->active->get_goal()->options_json);
+            worker_config=n->directory/("task-"+n->task+"-instruction-runtime.json");
+            writeJson(worker_config,options);
+          }
           std::vector<std::string> command{"python3","-u",n->c.at("unit_worker_script").get<std::string>(),
-              "--task",n->task,"--config",n->config.string()};
+              "--task",n->task,"--config",worker_config.string()};
           if(!ids.empty()) {
             command.push_back("--target-ids");
             for(const auto id:ids) {command.push_back(std::to_string(id));}
             fs::remove(n->directory/(n->task=="single_rescue"?"rescue-result.json":
               n->task=="fleet_rescue"?"fleet-rescue-result.json":"cooperative-result.json"));
           }
-          n->worker.launch(command,n->directory/(n->task=="explore"?"fleet-exploration.log":n->task=="find_targets"?"target-search.log":n->task=="single_rescue"?"rescue.log":n->task=="fleet_rescue"?"fleet-rescue.log":"cooperative.log"));
+          n->worker_command=command;
+          n->worker_log=n->directory/(n->task=="explore"?"fleet-exploration.log":n->task=="find_targets"?"target-search.log":n->task=="single_rescue"?"rescue.log":n->task=="fleet_rescue"?"fleet-rescue.log":"cooperative.log");
+          n->worker.launch(n->worker_command,n->worker_log);
+          n->worker_started=Clock::now();n->startup_attempt=1;n->backend_started=false;n->readiness.reset();
           writeJson(n->directory/("task-"+n->task+"-worker-process.json"),{{"pid",n->worker.pid},{"start_ticks",processStart(n->worker.pid)}});
           tree.emplace(factory.createTreeFromFile(n->c.at("task_trees").at(n->task).get<std::string>()));
           tree->rootBlackboard()->set("complete",false);tree->rootBlackboard()->set("needs_correction",false);
@@ -225,11 +257,35 @@ int main(int argc,char ** argv)
           tree->rootBlackboard()->set("navigation_attempts",nav_attempts);
         }
         if(n->active->is_canceling()) {n->reason="Task canceled";finished=true;}
-        const auto budgets=n->c.value("task_wall_timeout_s",Json::object());
-        const auto budget=budgets.value(n->task,n->c.at("wall_timeout_s").get<double>());
-        if(std::chrono::duration<double>(Clock::now()-begin).count()>budget) {n->reason="Task wall budget exhausted";finished=true;okay=false;}
-        if(!finished && n->worker.done()) {n->reason="Unit backend exited unexpectedly";finished=true;}
-        if(!finished) {
+        const auto budgets=n->c.value("task_timeout_s",Json::object());
+        const auto budget=budgets.value(n->task,n->c.at("execution_timeout_s").get<double>());
+        if(n->backend_started && (n->now()-begin).seconds()>budget) {n->reason="Task ROS budget exhausted";finished=true;okay=false;}
+        if(!finished && !n->backend_started) {
+          const auto limits=n->c.value("stage_management",Json::object());
+          const double timeout=limits.value("task_backend_startup_timeout_s",120.0);
+          const unsigned attempts=limits.value("task_backend_startup_attempts",2u);
+          if(!std::isfinite(timeout) || timeout<=0 || attempts<1) {throw std::runtime_error("Invalid task backend startup limits");}
+          const bool exited=n->worker.done();
+          if(exited || std::chrono::duration<double>(Clock::now()-n->worker_started).count()>timeout) {
+            n->reason=exited?"Unit backend exited during initialization":"Unit backend readiness timed out";
+            n->worker.stop();n->backend_ready->prune_pending_requests();n->readiness.reset();
+            if(n->startup_attempt>=attempts) {finished=true;}
+            else {
+              ++n->startup_attempt;
+              RCLCPP_WARN(n->get_logger(),"%s; retrying backend startup (%u/%u)",n->reason.c_str(),n->startup_attempt,attempts);
+              n->worker.launch(n->worker_command,n->worker_log);n->worker_started=Clock::now();
+              writeJson(n->directory/("task-"+n->task+"-worker-process.json"),{{"pid",n->worker.pid},{"start_ticks",processStart(n->worker.pid)}});
+            }
+          } else if(!n->readiness && n->backend_ready->service_is_ready()) {
+            n->readiness=n->backend_ready->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>()).future;
+          } else if(n->readiness && n->readiness->wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+            const auto ready=n->readiness->get();n->readiness.reset();
+            if(!ready->success) {throw std::runtime_error("Unit backend readiness rejected: "+ready->message);}
+            n->backend_started=true;begin=n->now();n->reason.clear();
+            RCLCPP_INFO(n->get_logger(),"TASK_BACKEND_READY: %s (attempt %u)",n->task.c_str(),n->startup_attempt);
+          }
+        } else if(!finished && n->worker.done()) {n->reason="Unit backend exited unexpectedly";finished=true;}
+        if(!finished && n->backend_started) {
           auto status=tree->tickExactlyOnce();finished=status!=BT::NodeStatus::RUNNING;okay=status==BT::NodeStatus::SUCCESS;
         }
       } catch(const std::exception & e) {n->reason=e.what();finished=true;okay=false;}
@@ -253,6 +309,12 @@ int main(int argc,char ** argv)
         if(!okay && data.at("stage_completed")==true) {n->reason="Requested rescue targets incomplete";}
         result->reason=okay?"Completed":n->reason.empty()?data.value("reason","Task failed"):n->reason;
         result->result_json=data.dump();
+        if(!n->active->get_goal()->options_json.empty()) {
+          const auto stamp=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+          writeJson(n->directory/("instruction-result-"+std::to_string(stamp)+".json"),
+            {{"task_id",result->task_id},{"options",Json::parse(n->active->get_goal()->options_json)},
+             {"result",data}});
+        }
         if(n->rescue_lock>=0) {close(n->rescue_lock);n->rescue_lock=-1;}
         if(n->active->is_canceling()) {n->active->canceled(result);}else if(okay) {n->active->succeed(result);}else {n->active->abort(result);}
         n->active.reset();tree.reset();

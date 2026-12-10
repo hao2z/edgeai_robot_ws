@@ -1,7 +1,7 @@
 """Task-layer camera search: shared reservations, independent robot actions.
 
-Candidate geometry stays in edgeai_search. This coordinator reuses the fleet
-ownership/terminal-state/retry machinery, and credits only completed scans.
+Candidate geometry stays in edgeai_search. This coordinator shares camera
+views, reservations and failure handling across the fleet.
 """
 import copy
 import json
@@ -12,7 +12,7 @@ from pathlib import Path
 
 import yaml
 
-from edgeai_tasks.exploration import ExplorationUnits, ROBOTS
+from edgeai_tasks.exploration import ExplorationUnits
 from edgeai_tasks.search_candidates import make_candidates
 
 
@@ -69,12 +69,16 @@ class FleetSearchUnits(ExplorationUnits):
         settings_path = directory/'target-search-config.yaml'
         if not settings_path.is_file():settings_path = directory/'rescue-config.yaml'
         settings = yaml.safe_load(settings_path.read_text())
-        merged = dict(c, exploration_timeout_s=settings['wall_timeout_s'],
+        merged = dict(c, fleet=dict(c['fleet'],mapping_robots=c['fleet']['search_robots']),
+                      exploration_timeout_s=settings['execution_timeout_s'],
                       exploration_assignment=dict(c.get('exploration_assignment', {}), **c.get('search_assignment', {})))
         super().__init__(merged)
         self.search = settings
         self.registry = None
         self.infos, self.suspects, self.planners, self.offers = {}, {}, {}, {}
+        self.coverage_cursor = {}
+        if self.camera_coverage:
+            self.infos = self.camera_coverage.infos
         self.waiting_sweeps, self.sweep_attempts = {}, []
         self.visited = []
         self.visits = {r: 0 for r in self.robots}
@@ -92,8 +96,9 @@ class FleetSearchUnits(ExplorationUnits):
             self.nav[robot] = ActionClient(self.node, NavigateToPose, prefix+'/navigate_to_pose')
             self.heading[robot] = ActionClient(self.node, NavigateToPose, prefix+'/navigation/heading_to_pose')
             self.spin[robot] = ActionClient(self.node, Spin, prefix+'/navigation_backend/spin')
-            self.subscriptions.append(self.node.create_subscription(CameraInfo, '/'+robot+'/camera/camera_info',
-                lambda msg, r=robot: self.infos.update({r: msg}), qos_profile_sensor_data))
+            if not self.camera_coverage:
+                self.subscriptions.append(self.node.create_subscription(CameraInfo, prefix+'/camera/camera_info',
+                    lambda msg, r=robot: self.infos.update({r: msg}), qos_profile_sensor_data))
             topic = '/'+robot+'/targets/suspected'
             self.subscriptions.append(self.node.create_subscription(String, topic,
                 lambda msg, r=robot: self.suspects.update({r: json.loads(msg.data)}), qos))
@@ -125,6 +130,7 @@ class FleetSearchUnits(ExplorationUnits):
                 hints.extend(dict(h, id=source+':'+str(h['id'])) for h in payload.get('candidates', []))
         return SimpleNamespace(c=self.search, buffer=self.buffer, search_base_frame=robot+'/base_footprint',
             search_camera_info=self.infos.get(robot), search_map=self.map,
+            rank_sweeps=bool(getattr(self,'camera_coverage',None)),
             search_suspects=dict(frame_id='map', stamp=now, candidates=hints),
             get_clock=self.node.get_clock, read_target_registry=lambda **_: self.registry,
             event=lambda code, description: self.event(code, robot=robot, description=description))
@@ -145,7 +151,8 @@ class FleetSearchUnits(ExplorationUnits):
             pose = self.pose(robot)
             if pose is not None:
                 actual = (pose['x'], pose['y'], pose['yaw'])
-                for planner in self.planners.values():planner.record_sweep(actual)
+                if not getattr(self,'camera_coverage',None):
+                    for planner in self.planners.values():planner.record_sweep(actual)
                 self.visited.append(dict(x=pose['x'], y=pose['y']))
             self.waiting_sweeps.pop(robot, None)
             self.retry_goals[robot] = [g for g in self.retry_goals[robot] if g != entry['goal']]
@@ -196,10 +203,30 @@ class FleetSearchUnits(ExplorationUnits):
             if (self.now_ns()-entry['record']['sent_ns'])/1e9 >= limit:
                 self._cancel(entry, 'Search action simulation timeout')
         for robot, goal in list(self.waiting_sweeps.items()):
-            if (robot not in self.pending and self.states[robot].get('phase') == 'IDLE'
+            if (self._fresh_state(robot) and robot not in self.pending and self.states[robot].get('phase') == 'IDLE'
                     and self.now_ns() >= self.settle_until.get(robot, 0)):
                 self.start_sweep(robot, goal)
         return dict(complete=False, missing=self.missing(), inflight=len(self.pending))
+
+    def update_coverage(self, robot):
+        recorder = getattr(self,'camera_coverage',None)
+        planner = self.planners[robot]
+        baseline = getattr(planner,'baseline',planner)
+        if recorder is None or not hasattr(baseline,'record_view'):
+            return True
+        cursor = self.coverage_cursor.get(robot,0)
+        warming = cursor < recorder.mapping_end
+        deadline = time.perf_counter()+(.060 if warming else .015)
+        for index, pose, camera in recorder.after(cursor)[:32 if warming else 16]:
+            baseline.record_view(pose,camera)
+            self.coverage_cursor[robot] = index
+            if time.perf_counter() >= deadline:
+                break
+        updated = self.coverage_cursor.get(robot,0)
+        if warming and recorder.mapping_end <= updated:
+            self.event('CAMERA_COVERAGE_READY', robot=robot,
+                       mapping_views=recorder.mapping_end, covered_keys=len(baseline.covered))
+        return updated >= recorder.mapping_end
 
     def dispatch(self):
         self.check_owner()
@@ -218,6 +245,7 @@ class FleetSearchUnits(ExplorationUnits):
                     or any(math.hypot(goal['x']-p['x'],goal['y']-p['y'])<self.policy.radius for p in occupied))
         for robot in self.robots:
             if robot in self.pending or robot in self.waiting_sweeps:continue
+            if not self._fresh_state(robot):continue
             if self.states[robot].get('phase')!='IDLE' or self.now_ns()<self.settle_until.get(robot,0):continue
             pose = self.pose(robot)
             if pose is None or robot not in self.infos:continue
@@ -227,6 +255,8 @@ class FleetSearchUnits(ExplorationUnits):
                 if self.search.get('search_suspects',{}).get('enabled'):
                     from edgeai_search.suspect_search import ParallelCandidates
                     self.planners[robot] = ParallelCandidates(self.planners[robot], adapter)
+            if not self.update_coverage(robot):
+                continue
             planner = clone_candidates(self.planners[robot])
             if hasattr(planner,'visits_by_suspect'):
                 planner.visits_by_suspect=dict(self.suspect_visits)
@@ -245,14 +275,14 @@ class FleetSearchUnits(ExplorationUnits):
                     if hasattr(planner,'visits_by_suspect'):
                         planner.visits_by_suspect=dict(before.visits_by_suspect)
                 if blocked(goal):continue
-                if self.policy.eligibility(robot,goal,time.monotonic())!='eligible':continue
+                if self.policy.eligibility(robot,goal,self.now())!='eligible':continue
                 offers.append(goal)
                 self.offers[robot,goal['x'],goal['y']] = selected
                 if len(offers)>=4:break
             candidates[robot], poses[robot] = offers, pose
             if self.visits[robot]>=self.search.get('search_max_positions',6):candidates[robot]=[]
             candidates[robot].extend(g for g in self.retry_goals[robot]
-                if self.policy.eligibility(robot,g,time.monotonic())=='eligible'
+                if self.policy.eligibility(robot,g,self.now())=='eligible'
                 and not blocked(g))
         # Suspect views finish before baseline views whenever any robot can inspect one.
         if (any(g.get('strategy')=='suspected_panel' for gs in candidates.values() for g in gs)
@@ -260,7 +290,12 @@ class FleetSearchUnits(ExplorationUnits):
                        [p['goal'] for p in self.pending.values()]+list(self.waiting_sweeps.values()))):
             candidates = {r:[g for g in gs if g.get('strategy')=='suspected_panel'] for r,gs in candidates.items()}
         reserved = {r:p['goal'] for r,p in self.pending.items()}
-        for robot, goal in self.policy.allocate(candidates,poses,reserved,time.monotonic()).items():
+        ordering = {}
+        if getattr(self,'camera_coverage',None):
+            def search_priority(goal, travel):
+                return (-goal['score'], travel) if goal.get('strategy')=='frustum' else (0., travel)
+            ordering['priority'] = search_priority
+        for robot, goal in self.policy.allocate(candidates,poses,reserved,self.now(),**ordering).items():
             if not self.navigation_client(robot,goal).server_is_ready():continue
             sid=goal.get('suspect_id')
             fresh=goal not in self.retry_goals[robot]
@@ -287,7 +322,7 @@ class FleetSearchUnits(ExplorationUnits):
             self._send(robot,goal,poses[robot],'search')
         if (not self.pending and not self.waiting_sweeps and
             all(self.visits[r]>=self.search.get('search_max_positions',6) for r in self.robots)
-            and not any(self.policy.eligibility(r,g,time.monotonic())!='exhausted'
+            and not any(self.policy.eligibility(r,g,self.now())!='exhausted'
                         for r in self.robots for g in self.retry_goals[r])):
             self.exhaust_budget('Fleet target search visit budget exhausted')
         return dict(complete=False)

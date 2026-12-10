@@ -1,10 +1,8 @@
-# 协作救援导航；allow_reverse联动原生Lattice与RPP，不影响单机救援。
-# 本次先保留前进默认；需要倒车时改为true。
+# 协作救援导航。规划与跟踪的倒车许可可独立调整。
 require_heading: true
-allow_reverse: true
 # 示例：controller: {desired_linear_vel: 0.25, reverse_velocity_limit: 0.10}
 # 示例：planner: {rotation_penalty: 3.0}
 # 示例：goal_checker: {xy_goal_tolerance: 0.08, yaw_goal_tolerance: 0.20}
-controller: {}
-planner: {}
+controller: {allow_reversing: true}
+planner: {allow_reverse_expansion: true}
 goal_checker: {}

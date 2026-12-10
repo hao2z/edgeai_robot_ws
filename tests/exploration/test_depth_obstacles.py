@@ -41,15 +41,22 @@ class DepthObstacles(unittest.TestCase):
 
     def test_switch_preserves_laser_global_and_controllers(self):
         for controller in ('rpp', 'dwb', 'mppi'):
-            for profile in ('rectangle', 'baseline', 'safe'):
+            for profile in ('rectangle',):
                 off = load_navigation(ROOT/'src/edgeai_navigation/config', controller, profile, False)
                 on = load_navigation(ROOT/'src/edgeai_navigation/config', controller, profile, True)
                 local = on['local_costmap']['local_costmap']['ros__parameters']
+                self.assertLess(local['plugins'].index('static_layer'), local['plugins'].index('obstacle_layer'))
+                self.assertEqual(local['static_layer']['map_topic'], '/map')
+                self.assertFalse(local['static_layer']['footprint_clearing_enabled'])
+                self.assertEqual(local['obstacle_layer']['combination_method'], 1)
                 self.assertLess(local['plugins'].index('obstacle_layer'), local['plugins'].index('depth_layer'))
                 self.assertEqual(local['plugins'].index('depth_layer')+1, local['plugins'].index('inflation_layer'))
                 self.assertEqual(local['depth_layer']['combination_method'], 1)
                 del local['depth_layer']
                 local['plugins'].remove('depth_layer')
+                recovery = on['recovery_costmap']['recovery_costmap']['ros__parameters']
+                del recovery['depth_layer']
+                recovery['plugins'].remove('depth_layer')
                 del on['depth_obstacle_filter']
                 self.assertEqual(on, off)
 
@@ -63,13 +70,22 @@ class DepthObstacles(unittest.TestCase):
         self.assertEqual(local['depth_layer']['depth']['topic'], '/robot2/camera/obstacle_points')
         self.assertEqual(local['depth_layer']['depth_clear']['topic'], '/robot2/camera/obstacle_points')
         self.assertEqual(local['obstacle_layer']['scan']['topic'], '/robot2/scan')
+
+    def test_fleet_recovery_costmaps_share_static_map_and_keep_sensor_namespaces(self):
+        for robot in ('robot1', 'robot2', 'robot3'):
+            config = namespaced_config(load_navigation(
+                ROOT/'src/edgeai_navigation/config', 'rpp', 'rectangle', True), robot)
+            local = config['local_costmap']['local_costmap']['ros__parameters']
+            self.assertIn('static_layer', local['plugins'])
+            self.assertEqual(local['static_layer']['map_topic'], '/map')
+            self.assertEqual(local['obstacle_layer']['scan']['topic'], '/'+robot+'/scan')
         self.assertEqual(config['depth_obstacle_filter']['ros__parameters']['input_topic'], 'camera/points')
 
     def test_rviz_switch_and_fleet_generation(self):
         generator = ROOT/'scripts/ros/prepare_session_rviz.py'
         for controller in ('rpp','dwb','mppi'):
             for enabled in (False,True):
-                for mode in ('single','cooperative','joint'):
+                for mode in ('single','cooperative','joint','three'):
                     with tempfile.TemporaryDirectory() as directory:
                         nav = Path(directory)/'nav.yaml'
                         output = Path(directory)/'view.rviz'
@@ -78,7 +94,8 @@ class DepthObstacles(unittest.TestCase):
                         subprocess.run([sys.executable,str(generator),str(ROOT/'src/edgeai_exploration/rviz/exploration.rviz'),
                                         str(output),'false',controller,str(nav)],check=True,
                                        env=dict(os.environ,EDGEAI_COOPERATIVE_RESCUE=str(mode=='cooperative').lower(),
-                                                EDGEAI_JOINT_MAPPING=str(mode=='joint').lower()))
+                                                EDGEAI_JOINT_MAPPING=str(mode in ('joint','three')).lower(),
+                                                EDGEAI_MISSION_ROBOT_COUNT=str({'single':1,'three':3}.get(mode,2))))
                         displays = yaml.safe_load(output.read_text())['Visualization Manager']['Displays']
                         def flatten(items):
                             for item in items:
@@ -86,8 +103,15 @@ class DepthObstacles(unittest.TestCase):
                                 yield from flatten(item.get('Displays', []))
                         clouds = [d for d in flatten(displays) if d['Class']=='rviz_default_plugins/PointCloud2']
                         topics=['/robot1/camera/obstacle_points']
-                        if mode=='joint' or (mode=='cooperative' and enabled):
+                        if mode in ('joint','three') or (mode=='cooperative' and enabled):
                             topics.append('/robot2/camera/obstacle_points')
+                        if mode=='three':
+                            topics.append('/robot3/camera/obstacle_points')
+                            paths=[d for d in flatten(displays) if d.get('Topic',{}).get('Value','').endswith('/plan')]
+                            self.assertEqual(len({d['Color'] for d in paths}),3)
+                            overlays=[d for d in flatten(displays) if d.get('Topic',{}).get('Value','').endswith('/truth/markers')]
+                            self.assertEqual([d['Topic']['Value'] for d in overlays],
+                                             [f'/robot{i}/truth/markers' for i in (1,2,3)])
                         self.assertEqual([cloud['Topic']['Value'] for cloud in clouds],topics)
                         for cloud in clouds:
                             self.assertEqual(cloud['Enabled'],enabled)

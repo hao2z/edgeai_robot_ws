@@ -4,36 +4,31 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 
-def add_room_layout(world, layout_path, level):
-    """Reuse competition physics, boundary and lighting with cumulative room geometry."""
+def add_room_layout(world, layout_path):
+    """Reuse competition physics, boundary and lighting with the Rooms obstacles."""
     import yaml
 
-    levels = yaml.safe_load(layout_path.read_text(encoding='utf-8'))
-    if level not in levels:
-        raise ValueError(f'Unknown room layout: {level}')
+    boxes = yaml.safe_load(layout_path.read_text(encoding='utf-8'))
     boundary = {'ground_plane', 'north_wall', 'south_wall', 'east_wall', 'west_wall'}
     for model in world.findall('model'):
         if model.get('name') not in boundary:
             world.remove(model)
-    for name, boxes in levels.items():
-        for box, (x, y, width, depth) in boxes.items():
-            model = ET.SubElement(world, 'model', name=box)
-            ET.SubElement(model, 'static').text = 'true'
-            ET.SubElement(model, 'pose').text = f'{x} {y} 0.25 0 0 0'
-            link = ET.SubElement(model, 'link', name='body')
-            for kind in ('collision', 'visual'):
-                element = ET.SubElement(link, kind, name=kind)
-                shape = ET.SubElement(ET.SubElement(element, 'geometry'), 'box')
-                ET.SubElement(shape, 'size').text = f'{width} {depth} 0.5'
-        if name == level:
-            break
+    for box, (x, y, width, depth) in boxes.items():
+        model = ET.SubElement(world, 'model', name=box)
+        ET.SubElement(model, 'static').text = 'true'
+        ET.SubElement(model, 'pose').text = f'{x} {y} 0.25 0 0 0'
+        link = ET.SubElement(model, 'link', name='body')
+        for kind in ('collision', 'visual'):
+            element = ET.SubElement(link, kind, name=kind)
+            shape = ET.SubElement(ET.SubElement(element, 'geometry'), 'box')
+            ET.SubElement(shape, 'size').text = f'{width} {depth} 0.5'
 
 source, output, gui_config = map(Path, sys.argv[1:4])
 camera_pose = sys.argv[4] if len(sys.argv) > 4 else '3.8 -4.35 6 0 0.80 2.288'
 tree = ET.parse(source)
 world = tree.getroot().find('world')
-if len(sys.argv) == 7:
-    add_room_layout(world, Path(sys.argv[5]), sys.argv[6])
+if len(sys.argv) == 6:
+    add_room_layout(world, Path(sys.argv[5]))
 old_gui = world.find('gui')
 if old_gui is not None:
     world.remove(old_gui)

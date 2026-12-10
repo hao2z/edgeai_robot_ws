@@ -20,7 +20,7 @@ from fleet_scan_filter import LocalizationScanFilter
 class LocalizationScanROS(unittest.TestCase):
     def test_two_directions_bootstrap_tracking_and_degraded_passthrough(self):
         rclpy.init();peer=rclpy.create_node('localization_filter_peer')
-        first=LocalizationScanFilter()
+        first=LocalizationScanFilter(parameter_overrides=[Parameter('own_odom_frame',value='odom')])
         second=LocalizationScanFilter(namespace='robot2',parameter_overrides=[
             Parameter('other_base_frame',value='base_footprint'),Parameter('own_odom_frame',value='robot2/odom'),
             Parameter('other_odom_frame',value='odom'),Parameter('other_pose_topic',value='/amcl_pose')])

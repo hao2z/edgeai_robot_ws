@@ -3,6 +3,8 @@ string task_id
 # Marker IDs. Empty for exploration/search, one or more for single-robot
 # rescue, exactly one for cooperative rescue.
 int32[] target_ids
+# Optional validated instruction task specifications and dependency history.
+string options_json
 ---
 string task_id
 int32[] target_ids

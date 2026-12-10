@@ -1,6 +1,5 @@
 #include <gtest/gtest.h>
 #include "shim_heading.hpp"
-#include "lattice_heading_order.hpp"
 #include "heading_candidates.hpp"
 #include <thread>
 
@@ -58,29 +57,6 @@ TEST_F(ShimFrames, StaticFrameDoesNotExpire)
 {
   transform(0, true);
   EXPECT_NEAR(edgeai_navigation::shimHeadingError(*buffer, path, robot, .3), 0.0, 1e-8);
-}
-
-TEST(GoalHeading, NarrowSlotPrefersBodyAlignedWithFreeSpace)
-{
-  nav2_costmap_2d::Costmap2D map(100, 100, .05, 0., 0., 0);
-  for (unsigned int y = 0; y < 100; ++y) {
-    map.setCost(34, y, 254); map.setCost(46, y, 254);
-  }
-  nav2_costmap_2d::Footprint footprint;
-  for (const auto & xy : std::vector<std::pair<double, double>>{
-      {.1325, .185}, {-.3325, .185}, {-.3325, -.185}, {.1325, -.185}})
-  {
-    geometry_msgs::msg::Point p; p.x = xy.first; p.y = xy.second; footprint.push_back(p);
-  }
-  EXPECT_FALSE(edgeai_navigation::exactGoalFootprintClear(map, footprint, 2., 2., 0., true));
-  EXPECT_FALSE(edgeai_navigation::exactGoalFootprintClear(map, footprint, 2., 2., M_PI, true));
-  EXPECT_TRUE(edgeai_navigation::exactGoalFootprintClear(map, footprint, 2., 2., M_PI / 2., true));
-  std::vector<double> candidates{0., M_PI, M_PI / 2., 3. * M_PI / 2.};
-  std::stable_partition(candidates.begin(), candidates.end(), [&](double yaw) {
-      return edgeai_navigation::exactGoalFootprintClear(map, footprint, 2., 2., yaw, true);
-    });
-  EXPECT_NEAR(candidates.front(), M_PI / 2., 1e-8);
-  EXPECT_EQ(candidates.size(), 4u);  // Retain approximate-goal alternatives.
 }
 
 namespace
@@ -163,7 +139,7 @@ TEST(HeadingCandidates, TimeSlicesShareOneBudgetAndAreNotExternalCancellation)
 TEST(HeadingCandidates, PathScoringAccountsForCostReverseAndRotation)
 {
   nav2_costmap_2d::Costmap2D map(40,40,.1,-1.,-1.,0);
-  const auto cost=[&](const auto & p) {return edgeai_navigation::headingPathCost(p,map,2.,5.,2.,false);};
+  const auto cost=[&](const auto & p) {return edgeai_navigation::headingPathCost(p,map,2.,5.,2.);};
   auto forward=testPath(1.),backward=forward,spin=testPath(0.);
   std::reverse(backward.poses.begin(),backward.poses.end());
   EXPECT_GT(cost(backward),cost(forward));
@@ -171,5 +147,8 @@ TEST(HeadingCandidates, PathScoringAccountsForCostReverseAndRotation)
   EXPECT_GT(cost(spin),0.);
   const double free=cost(forward);map.setCost(20,10,200);
   EXPECT_GT(cost(forward),free);
-  map.setCost(20,10,254);EXPECT_FALSE(std::isfinite(cost(forward)));
+  // Native validity is authoritative; late map changes affect ranking only.
+  map.setCost(20,10,254);EXPECT_TRUE(std::isfinite(cost(forward)));
+  map.setCost(20,10,255);EXPECT_TRUE(std::isfinite(cost(forward)));
+  EXPECT_TRUE(std::isfinite(cost(testPath(5.))));
 }

@@ -6,7 +6,7 @@
 
 疑似观察预算在 `src/edgeai_mission/config/target_search.yaml` 的 `search_suspects.max_positions_per_suspect`：每个候选独立计数，双车共享额度，只有实际派发的新观察点计数，失败重试沿用原点；总搜寻仍受 `search_max_positions` 和 `search_timeout_s` 限制。`src/edgeai_perception/config/suspect_targets.yaml` 的 `peer_filter_enabled` 开启对方车身过滤，采用图像时刻的估计 TF、导航运行配置的矩形车身和 padding，排除计数记录为 `peer_body_excluded`；缺少对方 TF 时保留检测并记录 `peer_tf_missing`。
 
-使用 `-JointMapping` / `--joint-mapping` 时，两机同时探索同一张公共 SLAM 地图。初始激光配准和双方入图通过后开始建图，面积达标后结束探索并进入搜寻。公共 SLAM 故障或状态断流会终止本轮。救援前，顶层读取最终位姿、启用 AMCL 并复用已有导航进程。两个救援任务共用这次定位接管。详见[联合建图](joint-mapping.md)。
+使用 `-JointMapping` / `--joint-mapping` 时，两机同时探索同一张公共 SLAM 地图。初始激光配准和双方入图通过后开始建图，面积达标后结束探索并进入搜寻。公共 SLAM 故障或状态断流会终止本轮。救援前，顶层读取最终位姿、启用 AMCL 并复用已有导航进程。两个救援任务共用这次定位接管。详见[联合建图](fleet-task-coordination.md)。
 
 联合探索现由独立任务层节点 `fleet_exploration_coordinator` 分配前沿；两个探索器只计算候选。任务树管理单车终态、超时、有限重试及空闲车让路，顶层仅调用任务和检查阶段门槛。详细边界、诊断局限及尚未接入让路的其他任务见[任务层协调](fleet-task-coordination.md)。
 
@@ -102,3 +102,9 @@ Nav2的bond使用相对话题和节点短名，不能把 `robot2/amcl` 直接塞
 本次未放宽救援范围、朝向或停留时间。
 
 定位接管成功后，`mission_localization` 释放初始化用的地图、雷达、里程计、权限订阅及动作客户端，仅保留定位进程监管和对方位姿发布。AMCL继续正常激光跟踪；`nomotion_update_interval_s` 只控制首次收敛时的停车强制更新。独立P2/协作测试仍先完成自身定位初始化，再执行救援任务。
+
+## 时间基准
+
+导航、退让、搜寻、末端修正、恢复无进展、救援停留与任务总预算使用 ROS 时间。仿真暂停不会消耗这些预算；真机使用系统时间。通信发现、请求接受/取消、数据接收新鲜度、进程启停及算法计算预算仍使用墙钟/单调时钟。
+
+生成运行配置前设置 `EDGEAI_USE_SIM_TIME=true`（仿真，默认）或 `false`（真机）；该值写入 `mission-runtime.json` 的 `use_sim_time`，供本地与 R1 节点共用。不要在有活动任务时切换时钟。任务配置使用 `execution_timeout_s`，生成配置中各任务预算为 `task_timeout_s`；旧的 `wall_timeout_s` / `task_wall_timeout_s` 已移除。`single_rescue.yaml` 中 `unit_response_timeout_s` 限制救援轮询单元的 ROS 响应时间；阶段操作的时间基准见 `stage_management.yaml`。

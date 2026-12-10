@@ -8,8 +8,9 @@ import math
 
 
 class GridRoutes:
-    def __init__(self, grid, body_radius, max_cells=20000):
+    def __init__(self, grid, body_radius, max_cells=20000, *, allow_unknown=False):
         self.grid, self.radius, self.limit = grid, body_radius, int(max_cells)
+        self.allow_unknown = allow_unknown
         self.res = grid.info.resolution
         self.w, self.h = grid.info.width, grid.info.height
         q = grid.info.origin.orientation
@@ -33,17 +34,21 @@ class GridRoutes:
     def clear(self, p):
         if p not in self.cache:
             self.cache[p] = all(0 <= p[0]+dx < self.w and 0 <= p[1]+dy < self.h
-                and 0 <= self.grid.data[(p[1]+dy)*self.w+p[0]+dx] < 50
+                and (0 <= self.grid.data[(p[1]+dy)*self.w+p[0]+dx] < 50
+                     or self.allow_unknown and self.grid.data[(p[1]+dy)*self.w+p[0]+dx] == -1)
                 for dx,dy in self.offsets)
         return self.cache[p]
 
-    def route(self, start, goal, peer=None):
+    def route(self, start, goal, peer=None, *, peers=()):
         a,b = self.cell(start), self.cell(goal)
+        if peer is not None:
+            peers = (*peers, peer)
         queue, parent = deque([a]), {a:None}
         while queue:
             p = queue.popleft()
-            if not self.clear(p) or (peer is not None and
-                    math.dist(self.world(p),peer[:2]) <= 2*self.radius):
+            if not self.clear(p):
+                continue
+            if peers and any(math.dist(self.world(p), other[:2]) <= 2*self.radius for other in peers):
                 continue
             if p == b:
                 path=[]
@@ -67,7 +72,7 @@ class GridRoutes:
                     else 'inconclusive' if occupied['status']=='budget_exhausted' else 'route_available',
                     baseline=baseline['status'],with_peer=occupied['status'],path=baseline['path'])
 
-    def yielding_pose(self, peer, requester, path, settings):
+    def yielding_pose(self, peer, requester, path, settings, *, other_peers=()):
         # Coarse bounded sampling; exact native planning verifies the winner.
         stride=max(1,round(settings['yield_sample_spacing_m']/self.res))
         candidates=[]
@@ -83,6 +88,6 @@ class GridRoutes:
                 if self.clear((x,y)):
                     candidates.append((travel,p))
         for _,p in sorted(candidates)[:int(settings['yield_max_candidates'])]:
-            if self.route(peer,p,requester)['status']=='reachable':
+            if self.route(peer,p,requester,peers=other_peers)['status']=='reachable':
                 return dict(x=p[0],y=p[1],size=0.)
         return None

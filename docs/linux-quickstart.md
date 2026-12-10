@@ -22,7 +22,7 @@ bash edgeai.sh check
 
 主任务和手动导航测试支持 `--language en` / `--language zh`，默认中文。例如 `bash edgeai.sh mission --language en`。其他子进程继承 `EDGEAI_LANGUAGE`，也可使用 `EDGEAI_LANGUAGE=en bash edgeai.sh cooperative`。项目可读事件和自定义 RViz 面板随语言切换，原始 ROS 日志保持原文。
 
-联合建图集成任务：`bash edgeai.sh mission --joint-mapping`，参数和接口见 [联合建图](joint-mapping.md)。默认由单台机器人建图。
+联合建图集成任务：`bash edgeai.sh mission --joint-mapping`，参数和接口见 [联合建图](fleet-task-coordination.md)。默认由单台机器人建图。
 
 | 命令 | 用途 |
 |---|---|
@@ -54,6 +54,7 @@ bash edgeai.sh cooperative --filter-check
 
 - 通常修改 `src/edgeai_navigation/config/` 的对应YAML，实际生效值检查本轮 `nav2-runtime.yaml`。入口支持 `--controller`、`--planner`、`--domain`、`--duration`、`--single-robot` 和深度开关。
 - 最新会话路径在 `runtime/latest-session.txt`；日志、地图、诊断和结果在 `tests/results/runs/`。这些生成文件不提交Git。完整任务自动管理历史保留，协作专项暂不自动裁剪历史。
+- RViz导航面板顶部显示近10秒平均仿真倍率，每秒刷新；复用RViz已有时钟，不新增ROS订阅或进程。暂停或时钟未更新时会提示，真机模式不显示。
 - `simulation` 是低层仿真入口，ROS启动参数按 `name:=value` 传递。它没有完整任务的会话日志和历史管理；停止可用当前终端Ctrl+C。
 - 原生Linux保留已有 `DISPLAY`、`WAYLAND_DISPLAY`、`XAUTHORITY` 和GPU驱动设置；WSL自动应用WSLg默认值。排查自动检测时可显式设置 `EDGEAI_DISPLAY_PLATFORM=native` 或 `wslg`。
 - Windows自动截图、窗口最大化和终端窗口关闭没有Linux等效；Linux日志照常保存，截图手动完成。当前仅做入口和环境检查，尚未在队员的原生Ubuntu桌面完成图形验收。

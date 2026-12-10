@@ -155,9 +155,9 @@ class SessionLoggingTest(unittest.TestCase):
         self.assertEqual(len(records), 1)
         now[0] = 20
         reducer.consume('cooperative', '[INFO] [1] [joint_rescue]: COOPERATIVE_JOINT_STATUS: '
-                        '{"valid":true,"distances_m":[0.41,0.62],"dwell_s":3.0}')
+                        '{"valid":true,"robots":["robot3","robot1"],"distances_m":[0.41,0.62],"dwell_s":3.0}')
         reducer.flush()
-        self.assertIn('机器人1 0.41 m / 机器人2 0.62 m', records[-1][0][2])
+        self.assertIn('robot3 0.41 m / robot1 0.62 m', records[-1][0][2])
         self.assertEqual(records[-1][1]['event'], 'MISSION_PROGRESS')
         reducer.consume('mission', 'MISSION_RESULT: {"success":true}')
         now[0] = 60
@@ -259,7 +259,7 @@ class SessionLoggingTest(unittest.TestCase):
                 wait_for(lambda: '已到达导航目标' in content('events.log'))
                 (directory / 'cooperative-nav.log').write_text(
                     '[INFO] [1] [robot2.bt_navigator]: Goal succeeded\n', encoding='utf-8')
-                wait_for(lambda: '[机器人2]' in content('events.log'))
+                wait_for(lambda: '[robot2]' in content('events.log'))
                 self.assertNotIn('探索器报告完成', content('events.log'))
                 self.assertNotIn('前沿候选均被抑制', content('events.log'))
                 self.assertIn('不等于已发生物理碰撞', content('events.log'))

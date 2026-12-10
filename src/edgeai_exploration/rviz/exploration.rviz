@@ -152,33 +152,33 @@ Visualization Manager:
     Size (m): 0.009999999776482582
     Style: Flat Squares
     Topic:
-      Depth: 5
+      Depth: 1
       Durability Policy: Volatile
       Filter size: 10
       History Policy: Keep Last
-      Reliability Policy: Reliable
+      Reliability Policy: Best Effort
       Value: /scan
     Use Fixed Frame: true
     Use rainbow: true
     Value: true
   - Class: rviz_default_plugins/Image
-    Enabled: true
+    Enabled: false
     Max Value: 1
     Median window: 5
     Min Value: 0
     Name: RGB camera
     Normalize Range: true
     Topic:
-      Depth: 5
+      Depth: 1
       Durability Policy: Volatile
       History Policy: Keep Last
-      Reliability Policy: Reliable
+      Reliability Policy: Best Effort
       Value: /camera/image
-    Value: true
+    Value: false
   - Class: rviz_default_plugins/PointCloud2
     Name: Depth costmap input (cyan)
-    Enabled: true
-    Value: true
+    Enabled: false
+    Value: false
     Alpha: 0.65
     Color Transformer: FlatColor
     Color: 0; 220; 255

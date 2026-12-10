@@ -13,7 +13,7 @@ namespace edgeai_navigation
 // Reuse native RPP tracking and collision checks. Choose its speed budget from
 // the same carrot/curvature before native compute, rather than scaling afterwards.
 class MatchedRPP : public nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
-
+{
 public:
   void configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent,
     std::string name, std::shared_ptr<tf2_ros::Buffer> tf,

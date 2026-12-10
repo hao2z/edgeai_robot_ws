@@ -1,4 +1,4 @@
-# MPPI独立调参；地图/车身差异见navigation_profiles.yaml，Lattice模式统一使用矩形。
+# MPPI独立调参；地图与矩形车身使用 nav2_common.yaml。
 FollowPath:
   plugin: nav2_mppi_controller::MPPIController
   time_steps: 80
@@ -93,58 +93,3 @@ FollowPath:
   enforce_path_inversion: false
   inversion_xy_tolerance: 0.15
   inversion_yaw_tolerance: 0.25
-profiles:
-  baseline:
-    CostCritic:
-      near_goal_distance: 1.0
-      trajectory_point_step: 2
-    GoalCritic:
-      threshold_to_consider: 1.4
-    PathAlignCritic:
-      cost_weight: 14.0
-    PathFollowCritic:
-      cost_weight: 5.0
-      threshold_to_consider: 1.4
-    PreferForwardCritic:
-      cost_weight: 5.0
-    TrajectoryVisualizer:
-      time_step: 3
-      trajectory_step: 5
-    batch_size: 800
-    enforce_path_inversion: null
-    inversion_xy_tolerance: null
-    inversion_yaw_tolerance: null
-    prune_distance: 1.7
-    time_steps: 56
-    transform_tolerance: 0.1
-    vx_std: 0.1
-    vy_max: 0.5
-    vy_std: 0.2
-    wz_std: 0.25
-  safe:
-    CostCritic:
-      near_goal_distance: 1.0
-      trajectory_point_step: 2
-    GoalCritic:
-      threshold_to_consider: 1.4
-    PathAlignCritic:
-      cost_weight: 14.0
-    PathFollowCritic:
-      cost_weight: 5.0
-      threshold_to_consider: 1.4
-    PreferForwardCritic:
-      cost_weight: 5.0
-    TrajectoryVisualizer:
-      time_step: 3
-      trajectory_step: 5
-    batch_size: 800
-    enforce_path_inversion: null
-    inversion_xy_tolerance: null
-    inversion_yaw_tolerance: null
-    prune_distance: 1.7
-    time_steps: 56
-    transform_tolerance: 0.1
-    vx_std: 0.1
-    vy_max: 0.5
-    vy_std: 0.2
-    wz_std: 0.25

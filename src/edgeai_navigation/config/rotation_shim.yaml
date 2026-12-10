@@ -1,0 +1,12 @@
+# RPP 外层的 Rotation Shim。任务可用 shim: {...} 覆盖对齐参数。
+plugin: nav2_rotation_shim_controller::RotationShimController
+# 普通到点和前沿的起步开关，各任务可覆盖。
+align_start_with_shim: true
+angular_dist_threshold: 0.785  # rad，约 45°
+angular_disengage_threshold: 0.5
+forward_sampling_distance: 0.3  # m
+simulate_ahead_time: 1.0  # s
+rotate_to_heading_once: false
+rotate_to_goal_heading: true
+use_path_orientations: false
+closed_loop: true

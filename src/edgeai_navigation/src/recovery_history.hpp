@@ -7,12 +7,12 @@ namespace edgeai_navigation
 class RecoveryHistory
 {
 public:
-  bool tried(RecoveryPose pose, const RecoveryMotion & motion) const
+  bool tried(RecoveryPose pose, const RecoveryMotion & motion, double position_radius = .03) const
   {
     for (const auto & item : attempts_) {
       const double yaw = std::atan2(std::sin(pose.yaw - item.pose.yaw), std::cos(pose.yaw - item.pose.yaw));
       if (item.motion.kind == motion.kind && std::abs(item.motion.amount - motion.amount) < .001 &&
-        std::hypot(pose.x - item.pose.x, pose.y - item.pose.y) < .20 && std::abs(yaw) < .35) {return true;}
+        std::hypot(pose.x - item.pose.x, pose.y - item.pose.y) < position_radius && std::abs(yaw) < .35) {return true;}
     }
     return false;
   }

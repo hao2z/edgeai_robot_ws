@@ -1,6 +1,5 @@
 # 指定朝向的普通导航点。
 require_heading: true
-allow_reverse: true
 controller: {}
 planner: {}
 goal_checker: {}

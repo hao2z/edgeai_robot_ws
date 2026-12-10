@@ -5,6 +5,7 @@ Nav2 Actions. Canceling the owning Task Action terminates this backend and
 confirms legacy Action cleanup before releasing the task slot.
 """
 import argparse
+from edgeai_nav.clock_config import ros_time_argument
 import json
 import math
 import os
@@ -27,6 +28,8 @@ class UnitFailure(RuntimeError):
 
 
 class Units:
+    joint_robots=()
+
     def __init__(self,task,c):
         self.task,self.c=task,c;self.directory=Path(c['directory']);root=Path(c['project_root'])
         self.pending={};self.arrived=set();self.selected=None;self.success=False;self.last=None
@@ -41,14 +44,15 @@ class Units:
             from edgeai_tasks.rescue_policy import validate_config,Dwell
             settings=yaml.safe_load((self.directory/'rescue-config.yaml').read_text());validate_config(settings)
             if 'robot' in c:settings['robot']=c['robot']
+            settings['target_types']={str(t['id']):t['type'] for t in c.get('required_targets',[])}
             self.node=Rescue(settings,self.directory);self.dwell=Dwell(settings);self.goal=None
             self.target_index=0;self.required_targets=c.get('required_targets',[])
         else:
             if c.get('fleet'):
                 from edgeai_tasks.mission_fleet import validate_fleet
                 validate_fleet(c['fleet'])
-                if len(c['fleet']['task_robots'].get('cooperative_rescue',[]))!=2:
-                    raise ValueError('Cooperative-target rescue requires two assigned and localized robots')
+                if len(c['fleet']['task_robots'].get('cooperative_rescue',[]))<2:
+                    raise ValueError('Cooperative-target rescue requires two eligible localized robots')
             from edgeai_tasks.cooperative_rescue import CooperativeRescue
             from edgeai_tasks.cooperative_policy import JointDwell
             settings_path = self.directory/'cooperative-rescue-config.yaml'
@@ -59,16 +63,32 @@ class Units:
                 localization_path = root/'src/edgeai_mission/config/fleet_localization.yaml'
             settings=yaml.safe_load(localization_path.read_text())
             settings.update(yaml.safe_load(settings_path.read_text()))
+            settings['remote_execution'] = bool(c.get('remote_execution', False))
+            if c.get('fleet'):
+                settings['localization_namespaces']=c['fleet']['task_robots']['cooperative_rescue']
             check_limit=settings.get('dwell_check_timeout_s',30.)
             if not math.isfinite(check_limit) or check_limit<=0:
                 raise ValueError('dwell_check_timeout_s must be positive and finite')
             if c.get('requested_target_ids'):
                 settings['target_id'], = c['requested_target_ids']
-            self.node=CooperativeRescue(self.directory,settings)
+            self.node=CooperativeRescue(self.directory,settings,
+                node_name=c.get('cooperative_instance','cooperative_rescue'))
             self.node.static_test=bool(c.get('cooperative_static_test',False))
             self.node.external_navigation=bool(c.get('external_navigation',False) or c.get('post_mapping_localization',False))
             self.node.mission_localization_required=bool(c.get('post_mapping_localization',False))
-            self.dwell=JointDwell(settings['radius_m'],settings['dwell_s']+settings.get('settle_margin_s',0.),settings.get('dwell_data_grace_s',2.))
+            self.dwell=JointDwell(settings['radius_m'],settings['dwell_s']+settings.get('settle_margin_s',0.),settings.get('dwell_data_grace_s',2.),settings.get('required_robot_count',2))
+
+        if c.get('instruction_registry'):
+            registry = c['instruction_registry']
+            self.node.c['heading_required'] = False
+            self.node.c['update_target_during_rescue'] = False
+            if self.node.c.get('allowed_target_ids') is not None:
+                self.node.c['allowed_target_ids'] = sorted(set(self.node.c['allowed_target_ids']) |
+                    {target['id'] for target in registry['targets']})
+            if task == 'cooperative_rescue':
+                self.node.targets = registry
+            else:
+                self.node.rescue_target_registry = registry
 
     def reset_dwell(self):
         self.condition_complete=False
@@ -77,7 +97,7 @@ class Units:
             self.dwell=Dwell(self.node.c)
         else:
             from edgeai_tasks.cooperative_policy import JointDwell
-            self.dwell=JointDwell(self.node.c['radius_m'],self.node.c['dwell_s']+self.node.c.get('settle_margin_s',0.),self.node.c.get('dwell_data_grace_s',2.))
+            self.dwell=JointDwell(self.node.c['radius_m'],self.node.c['dwell_s']+self.node.c.get('settle_margin_s',0.),self.node.c.get('dwell_data_grace_s',2.),self.node.c.get('required_robot_count',2))
         self.last_sample=None
 
     def joint_target(self, registry):
@@ -118,7 +138,8 @@ class Units:
         if self.task!='cooperative_rescue':
             self.cancel_navigation(True);self.goal.update(n.latest_goal(self.goal));goals={n.robot:self.goal}
         else:
-            parking=dict(zip(('robot1','robot2'),self.selected))
+            if len(self.joint_robots)!=self.node.c.get('required_robot_count',2):raise UnitFailure('Cooperative parking must be assigned by fleet dispatch','fatal')
+            parking=dict(zip(self.joint_robots,self.selected))
             order=getattr(n,'rescue_dispatch_order',parking)
             goals={ns:parking[ns] for ns in order}
         for ns,goal in goals.items():
@@ -140,7 +161,7 @@ class Units:
             handle=sent.result()
             if not handle.accepted:raise UnitFailure('Navigation goal rejected')
             self.pending[ns]=(handle,handle.get_result_async(),dict(goal) if self.task!='cooperative_rescue' else list(goal))
-            self.navigation_deadlines.setdefault(ns,time.monotonic()+n.c['navigation_timeout_s'])
+            self.navigation_deadlines.setdefault(ns,n.get_clock().now().nanoseconds/1e9+n.c['navigation_timeout_s'])
             if self.task!='cooperative_rescue':
                 n.goal_handle=handle;self.last_nav_goal=dict(goal)
                 n.navigation_attempts.append(dict(attempt=len(n.navigation_attempts)+1,goal=dict(goal),arrival_policy='rescue',accepted=True))
@@ -160,7 +181,7 @@ class Units:
         failures=[]
         for ns,(handle,future,goal) in list(self.pending.items()):
             if not future.done():
-                if time.monotonic()>=self.navigation_deadlines[ns]:
+                if n.get_clock().now().nanoseconds/1e9>=self.navigation_deadlines[ns]:
                     canceled=handle.cancel_goal_async()
                     n.wait(lambda:canceled.done() and future.done(),8.)
                     if self.task!='cooperative_rescue':n.goal_handle=None
@@ -186,7 +207,7 @@ class Units:
                 failures.append(f'{ns or "robot1"}: status={terminal.status}, error={terminal.result.error_code}')
         if failures:
             self.failure_kind='failure';raise UnitFailure('; '.join(failures))
-        done=len(self.arrived)==(1 if self.task!='cooperative_rescue' else 2)
+        done=len(self.arrived)==(1 if self.task!='cooperative_rescue' else self.node.c.get('required_robot_count',2))
         if done:
             self.navigation_after=n.get_clock().now().nanoseconds/1e9;self.reset_dwell()
             if self.task=='cooperative_rescue':
@@ -231,27 +252,29 @@ class Units:
 
     def check_joint(self):
         from edgeai_tasks.cooperative_policy import rescue_yaw_error
+        from edgeai_tasks.rescue_policy import heading_tolerance
         n=self.node;self.check_owner();now=n.now()
-        wall=time.monotonic()
-        if self.joint_check_started is None:self.joint_check_started=wall
+        if self.joint_check_started is None:self.joint_check_started=now
         limit=n.c.get('dwell_check_timeout_s',30.)
-        if wall-self.joint_check_started>=limit:
+        if now-self.joint_check_started>=limit:
             reason=self.joint_check_reason or 'No stable continuous dwell'
-            n.event('JOINT_CHECK_TIMEOUT',limit_wall_s=limit,reason=reason)
+            n.event('JOINT_CHECK_TIMEOUT',limit_ros_s=limit,reason=reason)
             if self.selected and self.last:
-                for ns, pose, distance, yaw in zip(('robot1','robot2'),self.selected,
+                for ns, pose, distance, yaw in zip(self.joint_robots,self.selected,
                         self.last['distances_m'],self.last['yaw_errors_rad']):
-                    if distance>n.c['radius_m'] or abs(yaw)>n.c['yaw_tolerance_rad']:
+                    if distance>n.c['radius_m'] or abs(yaw)>heading_tolerance(n.c):
                         self.arrived.discard(ns)
                         self.failed_parking.setdefault(ns,[]).append(pose)
-            raise UnitFailure(f'Cooperative rescue dwell check timed out ({limit:g} wall s): {reason}','dwell_timeout')
+            raise UnitFailure(f'Cooperative rescue dwell check timed out ({limit:g} ROS s): {reason}','dwell_timeout')
         # Re-evaluate both robots against the newest estimate. An estimate
         # update alone is not a violation of the continuous rescue conditions.
         n.refresh_target()
         try:
-            stamp=min(Time.from_msg(m.header.stamp).nanoseconds for m in n.odom.values())
-            for frame in ('robot1/base_footprint','robot2/base_footprint'):
-                stamp=min(stamp,Time.from_msg(n.buffer.lookup_transform('map',frame,Time()).header.stamp).nanoseconds)
+            if any(ns not in n.odom for ns in self.joint_robots):
+                return self.wait_joint_data(now,'Assigned robot odometry unavailable')
+            stamp=min(Time.from_msg(n.odom[ns].header.stamp).nanoseconds for ns in self.joint_robots)
+            for ns in self.joint_robots:
+                stamp=min(stamp,Time.from_msg(n.buffer.lookup_transform('map',ns+'/base_footprint',Time()).header.stamp).nanoseconds)
             age=now-stamp/1e9
             if not 0<=age<=n.c['max_data_age_s'] or stamp/1e9<self.navigation_after:
                 return self.wait_joint_data(now,'Pose sample ahead of clock' if age<0 else 'Pose sample stale or before navigation completion',
@@ -259,7 +282,7 @@ class Units:
             if stamp==self.last_sample:return dict(complete=False,needs_correction=False)
             distances=[];yaw_errors=[];poses=[];reasons=[];waiting=[]
             if not n.target_ready:waiting.append('Cooperative target estimate unavailable')
-            for ns in ('robot1','robot2'):
+            for ns in self.joint_robots:
                 p=n.tf_pose(ns+'/base_footprint',Time(nanoseconds=stamp))
                 poses.append(list(p))
                 distances.append(math.hypot(p[0]-n.target['x'],p[1]-n.target['y']))
@@ -270,11 +293,11 @@ class Units:
                 try:
                     if not n.localized(ns,require_data=True):reasons.append(ns+' localization quality invalid')
                 except ValueError as error:waiting.append(str(error))
-            heading_ok=[abs(e)<=n.c['yaw_tolerance_rad'] for e in yaw_errors]
+            heading_ok=[abs(e)<=heading_tolerance(n.c) for e in yaw_errors]
             in_range=[d<=n.c['radius_m'] for d in distances]
             blockers=reasons+waiting
-            blockers.extend(ns+' outside rescue region' for ns,inside in zip(('robot1','robot2'),in_range) if not inside)
-            blockers.extend(ns+' heading outside tolerance' for ns,ok in zip(('robot1','robot2'),heading_ok) if not ok)
+            blockers.extend(ns+' outside rescue region' for ns,inside in zip(self.joint_robots,in_range) if not inside)
+            blockers.extend(ns+' heading outside tolerance' for ns,ok in zip(self.joint_robots,heading_ok) if not ok)
             self.joint_check_reason='; '.join(blockers) or None
             # Missing callbacks are not evidence of motion or failed localization.
             # Physical violations still reset immediately, even during data skew.
@@ -287,13 +310,13 @@ class Units:
                            poses=poses,sample_time_s=stamp/1e9)
             self.condition_complete=done
             if now-self.last_event>=1.:
-                self.last_event=now;n.event('JOINT_STATUS',distances_m=distances,yaw_errors_rad=yaw_errors,heading_ok=heading_ok,valid=valid,reasons=reasons+waiting,in_range=[d<=n.c['radius_m'] for d in distances],dwell_s=stamp/1e9-self.dwell.start if self.dwell.start is not None else 0.)
+                self.last_event=now;n.event('JOINT_STATUS',robots=list(self.joint_robots),distances_m=distances,yaw_errors_rad=yaw_errors,heading_ok=heading_ok,valid=valid,reasons=reasons+waiting,in_range=[d<=n.c['radius_m'] for d in distances],dwell_s=stamp/1e9-self.dwell.start if self.dwell.start is not None else 0.)
             if valid and (any(d>n.c['radius_m'] for d in distances) or not all(heading_ok)):
                 if n.c.get('alignment_enabled',True):
                     return dict(complete=False,needs_correction=True,distances_m=distances,
                                 yaw_errors_rad=yaw_errors,heading_ok=heading_ok)
-                self.arrived={ns for ns,d,h in zip(('robot1','robot2'),distances,heading_ok) if d<=n.c['radius_m'] and h}
-                for ns,pose,distance in zip(('robot1','robot2'),self.selected,distances):
+                self.arrived={ns for ns,d,h in zip(self.joint_robots,distances,heading_ok) if d<=n.c['radius_m'] and h}
+                for ns,pose,distance in zip(self.joint_robots,self.selected,distances):
                     if distance>n.c['radius_m']:self.failed_parking.setdefault(ns,[]).append(pose)
                 reason='Outside rescue circle; reselect parking' if any(d>n.c['radius_m'] for d in distances) else 'Rescue heading outside tolerance; retry parking alignment'
                 raise UnitFailure(reason,'outside' if all(heading_ok) else 'heading')
@@ -327,7 +350,7 @@ class Units:
 
     def _invoke(self,op):
         n=self.node
-        if time.monotonic()>=n.deadline:raise UnitFailure('Task wall budget exhausted','budget_exhausted')
+        if n.get_clock().now().nanoseconds/1e9>=n.deadline:raise UnitFailure('Task ROS budget exhausted','budget_exhausted')
         if op=='acquire':
             n.acquire_control();self.has_control=True;n.navigation_started=n.get_clock().now().nanoseconds/1e9
         elif op=='select_target':
@@ -369,53 +392,9 @@ class Units:
             if self.alignment_started is None:self.alignment_started=now
             if now-self.alignment_started>n.c.get('alignment_timeout_s',60.) or len(n.alignment_attempts)>=n.c.get('alignment_max_actions',20):raise UnitFailure('Correction budget exhausted')
             self.reset_dwell();adjust(n,self.goal,self.last);self.navigation_after=n.get_clock().now().nanoseconds/1e9
-        elif op=='handover':n.handover();self.has_control=True
-        elif op=='wait_navigation_ready':n.wait_navigation_active()
-        elif op=='prepare_target':
-            n.target=self.joint_target(n.targets)
-            n.target_observation_floor=n.targets.get('stamp_ns',0);n.refresh_target()
-            if not n.target_ready:raise UnitFailure('Target estimate unavailable')
-            from edgeai_nav.fleet_config import parking_geometry
-            nav=yaml.safe_load((self.directory/'nav2-runtime.yaml').read_text());n.footprint=parking_geometry(nav,n.c)
-        elif op=='recover_preplan_start':
-            if self.failure_kind!='start_occupied':raise UnitFailure('Not a preplan start occupancy failure',self.failure_kind)
-            self.cancel_navigation(robots=set(n.preplan_blocked))
-            n.recover_preplan_start()
-        elif self.task=='cooperative_rescue' and op=='yield_peer':
-            return self.yield_peer()
-        elif op in ('select_parking','select_parking_locked'):
-            locked={ns:self.selected[i] for i,ns in enumerate(('robot1','robot2')) if self.selected and (ns in self.pending or ns in self.arrived)} if op.endswith('locked') else {}
-            self.selected=n.select_parking_pair(locked=locked,excluded=self.failed_parking,
-                                               settled=self.arrived.intersection(locked))
-            self.alignment_started=None
-        elif op=='select_parking_without_preplan':
-            if not n.c.get('allow_navigation_without_preplan',True) or not getattr(n,'parking_preplan_candidate',False):
-                raise UnitFailure('No cooperative parking preplan fallback available', self.failure_kind)
-            if n.handles:
-                raise UnitFailure('Previous action terminal unconfirmed', 'fatal')
-            self.selected=n.select_parking_pair(excluded=self.failed_parking,verify_route=False)
-            self.alignment_started=None
         elif op=='record_success':self.record_success()
         else:raise UnitFailure('Unregistered unit: '+op)
         return {}
-
-    def yield_peer(self):
-        from edgeai_nav.yield_client import request_peer_yield
-        n=self.node;self.check_owner()
-        failures=getattr(n,'parking_route_failures',[])
-        tried=set()
-        for failure in failures:
-            robot=failure['robot'];key=(robot,tuple(failure['goal'][:2]))
-            if key in tried:continue
-            tried.add(key)
-            result=request_peer_yield(n,robot,n.goal_pose(failure['goal']),
-                                      wait=lambda predicate,timeout:n.wait(predicate,timeout,True))
-            if result or (robot in getattr(n,"preplan_blocked",{}) and n.recover_peer_overlap(robot)):
-                # Peer motion invalidates parking locks and the dwell window.
-                self.selected=None;self.arrived.clear();self.reset_dwell()
-                return dict(complete=True)
-        category='start_occupied' if getattr(n,'preplan_blocked',{}) else 'failure'
-        raise UnitFailure('No confirmed peer blockage released', category)
 
     def record_success(self):
         n=self.node
@@ -425,9 +404,10 @@ class Units:
             result=dict(success=True,required_targets=self.required_targets,search_attempts=n.search_attempts)
         elif self.task=='single_rescue':
             result=dict(success=True,robot=getattr(n,'robot','robot1'),goal=self.goal,measurement=self.last,dwell_s=n.c['dwell_s'],target_id=self.goal['target_id'],task_state='completed',judge='estimated map pose',navigation_attempts=n.navigation_attempts,alignment_attempts=n.alignment_attempts)
-        else:result=dict(success=True,target_id=n.target['id'],distances_m=self.last['distances_m'],yaw_errors_rad=self.last['yaw_errors_rad'],dwell_s=n.c['dwell_s'],goals=self.selected,alignment_attempts=getattr(self,'joint_corrections',[]))
+        else:result=dict(success=True,target_id=n.target['id'],robots=list(self.joint_robots),distances_m=self.last['distances_m'],yaw_errors_rad=self.last['yaw_errors_rad'],dwell_s=n.c['dwell_s'],goals=self.selected,alignment_attempts=getattr(self,'joint_corrections',[]))
         if self.task in ('single_rescue','cooperative_rescue'):
             from rescue_success_log import success_evidence
+            from edgeai_tasks.rescue_policy import heading_tolerance
             parking_offset = None
             if self.task=='single_rescue':
                 m=self.last;g=self.goal
@@ -443,10 +423,11 @@ class Units:
                 poses=self.last['poses'];distances=self.last['distances_m'];errors=self.last['yaw_errors_rad']
                 radius=n.c['radius_m'];stamp=self.last['sample_time_s']
             evidence,messages=success_evidence(self.directory,self.task,result['target_id'],target_pose,poses,distances,errors,
-                                              radius,n.c['yaw_tolerance_rad'],n.c['dwell_s'],stamp,
+                                              radius,heading_tolerance(n.c),n.c['dwell_s'],stamp,
                                               n.c.get('stopped_linear_mps',.02),n.c.get('stopped_angular_rps',.05),wait_s=3.,
-                                              robots=[getattr(n,'robot','robot1')] if self.task=='single_rescue' else None,
-                                              pump=getattr(n, 'pump_peers', None), parking_offset=parking_offset)
+                                              robots=[getattr(n,'robot','robot1')] if self.task=='single_rescue' else self.joint_robots,
+                                              pump=getattr(n, 'pump_peers', None), parking_offset=parking_offset,
+                                              heading_required=n.c.get('heading_required', True))
             result['success_evidence']=evidence
             for message in messages:
                 if self.task=='single_rescue':n.event('SUCCESS_POSE',message)
@@ -461,7 +442,7 @@ class Units:
 
     def close(self):
         self.node.closing=True
-        self.node.deadline=time.monotonic()+35.
+        self.node.deadline=self.node.get_clock().now().nanoseconds/1e9+35.
         errors=[]
         try:
             try:self.cancel_navigation(True,shutting_down=True)
@@ -509,7 +490,19 @@ def main():
     # installed package overlay predates a newly added task implementation.
     sys.path[:0]=[str(root/'src/edgeai_mission'),str(root/'src/edgeai_navigation'),
                   str(root/'src/edgeai_navigation/scripts'),str(root/'src/edgeai_exploration')]
-    rclpy.init(args=['--ros-args','-p','use_sim_time:=true'])
+    if c.get('instruction_options'):
+        from edgeai_tasks.instruction_plan import prepare_instruction
+        c = prepare_instruction(c, c['instruction_options']['tasks'])
+    rclpy.init(args=['--ros-args','-p',ros_time_argument(c)])
+    stopping=[False]
+    units=None
+    def request_stop(*_):
+        # Install before construction: SIGTERM must not invalidate the context
+        # while a fleet's subscriptions/action clients are still being created.
+        stopping[0]=True
+        if units is not None:
+            for data_node in getattr(units,'data_nodes',[units.node]):data_node.stop_requested=True
+    signal.signal(signal.SIGTERM,request_stop)
     if a.task=='explore':
         from edgeai_tasks.exploration import ExplorationUnits
         units=ExplorationUnits(c)
@@ -522,18 +515,11 @@ def main():
     else:
         from edgeai_tasks.mixed_rescue import MixedRescueUnits
         if a.task=='cooperative_rescue':
-            budgets=c['task_wall_timeout_s']
-            c=dict(c,task_wall_timeout_s=dict(budgets,fleet_rescue=budgets['cooperative_rescue']))
+            budgets=c['task_timeout_s']
+            c=dict(c,task_timeout_s=dict(budgets,fleet_rescue=budgets['cooperative_rescue']))
         units=MixedRescueUnits(c, Units, accept_late_targets=a.task=='fleet_rescue')
         if a.task=='cooperative_rescue':units.result_name='cooperative-result.json'
     server=Node(a.task+'_unit_backend');result=dict(success=False)
-    stopping=[False]
-    def request_stop(*_):
-        # Never raise inside an arbitrary rclpy C-extension call or destructor.
-        # The main loop and algorithm waits stop at their next Python boundary.
-        stopping[0]=True
-        for data_node in getattr(units,'data_nodes',[units.node]):data_node.stop_requested=True
-    signal.signal(signal.SIGTERM,request_stop)
     if hasattr(units,'operations'):
         operations=units.operations
     else:
@@ -567,6 +553,11 @@ def main():
     data_executor=rclpy.get_global_executor()
     data_nodes=getattr(units,'data_nodes',[units.node])
     for data_node in data_nodes:data_executor.add_node(data_node)
+    def ready(_request,response):
+        response.success=not stopping[0]
+        response.message='ready' if response.success else 'stopping'
+        return response
+    readiness=server.create_service(Trigger,'/mission/tasks/'+a.task+'/ready',ready)
     try:
         while rclpy.ok() and not stopping[0]:
             # Drain data callbacks before the next service. One spin per 20 ms
@@ -584,6 +575,7 @@ def main():
         if saved.exists() and (result['success'] or a.task in ('single_rescue','cooperative_rescue','fleet_rescue')):
             result['task_result']=json.loads(saved.read_text())
         if hasattr(units,'completed'):result['completed_target_ids']=list(units.completed)
+        if hasattr(units,'instruction_revision'):result['instruction_revision']=units.instruction_revision
         path=units.directory/('task-'+a.task+'-worker-result.json');path.write_text(json.dumps(result))
         service_executor.shutdown();server.destroy_node()
         if rclpy.ok():rclpy.shutdown()

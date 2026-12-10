@@ -1,5 +1,6 @@
-"""Single-robot compatible entry point, with optional 1..4 namespaced robots."""
+"""One common entry point for 1..4 namespaced simulated robots."""
 import importlib.util
+import json
 import math
 import os
 from pathlib import Path
@@ -24,9 +25,9 @@ def setup(context):
     support = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(support)
     count = int(LaunchConfiguration('robot_count').perform(context))
-    multi = LaunchConfiguration('multi_robot').perform(context).lower() == 'true'
-    if not 1 <= count <= 4 or (not multi and count != 1):
-        raise ValueError('Use multi_robot:=true for 2..4 robots; robot_count must be 1..4')
+    multi = count>1
+    if not 1 <= count <= 4:
+        raise ValueError('robot_count must be 1..4')
     fleet = support.load_yaml(LaunchConfiguration('robots_file').perform(context))['robots'][:count]
     if len(fleet) != count:
         raise ValueError('robots_file does not contain enough robot entries')
@@ -44,8 +45,19 @@ def setup(context):
     world_path = world_dir / 'arena.sdf'
     support.make_world(share, LaunchConfiguration('targets_file').perform(context), world_path,
                        LaunchConfiguration('world_file').perform(context))
+    # Gazebo camera looks along +X. At pitch pi/2, its screen-up direction is
+    # the configured yaw, which is the primary robot's initial north heading.
+    world_tree = ET.parse(world_path)
+    start = fleet[0]['pose']
+    for camera in world_tree.findall('.//gui/plugin[@filename="MinimalScene"]/camera_pose'):
+        camera.text = (f'{start[0]+2.5*math.cos(start[5])} '
+                       f'{start[1]+2.5*math.sin(start[5])} 10 0 {math.pi/2} {start[5]}')
+    world_tree.write(world_path, encoding='utf-8', xml_declaration=True)
     gz_share = Path(get_package_share_directory('ros_gz_sim'))
     gui = LaunchConfiguration('gui').perform(context).lower() == 'true'
+    headless = LaunchConfiguration('headless_rendering').perform(context).lower() == 'true'
+    if gui and headless:
+        raise ValueError('headless_rendering requires gui:=false')
     depth_obstacles = LaunchConfiguration('depth_obstacles').perform(context).lower() == 'true'
     truth = LaunchConfiguration('truth').perform(context).lower() == 'true'
     navigation_test = LaunchConfiguration('navigation_test').perform(context).lower() == 'true'
@@ -56,7 +68,7 @@ def setup(context):
         raise ValueError('clock_rate must be 0 (unthrottled) or 20..1000 wall Hz')
     actions = [IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(gz_share / 'launch/gz_sim.launch.py')),
-        launch_arguments={'gz_args': f'-r {"" if gui else "-s "}{world_path}'}.items()),
+        launch_arguments={'gz_args': f'-r {"" if gui else "-s "}{"--headless-rendering " if headless else ""}{world_path}'}.items()),
         Node(package='ros_gz_bridge', executable='parameter_bridge', name='clock_bridge',
              arguments=['/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock'],
              remappings=[('/clock', '/simulation/clock_raw')] if clock_rate else [],
@@ -109,7 +121,7 @@ def setup(context):
         topic = lambda name: '/' + prefix + name
         robot_xml=raw_xml
         robot_disabled=set(disabled_sensors)
-        if os.environ.get('EDGEAI_JOINT_MAPPING')!='true' and not depth_obstacles and robot is not fleet[0]:
+        if os.environ.get('EDGEAI_MISSION_ROBOT_COUNT') is None and os.environ.get('EDGEAI_JOINT_MAPPING')!='true' and not depth_obstacles and robot is not fleet[0]:
             # Skip secondary RGB-D rendering when neither search nor depth navigation uses it.
             robot_disabled.add('rgbd_camera')
             root=ET.fromstring(robot_xml)
@@ -166,17 +178,20 @@ def setup(context):
                                     'gyro_zero_rate_rad_s': float(imu.get('gyro_zero_rate_rad_s', 0.007)),
                                 }]))
         bridge_parameters = {'use_sim_time': True}
-        if os.environ.get('EDGEAI_EAGER_POINT_CLOUD', 'false').lower() != 'true' and 'camera/points' in bridge_types:
-            # The depth filter normally projects sampled depth pixels itself.
-            # Subscribe to the costly Gazebo cloud only while a ROS client needs it.
-            ros_type, gz_type = bridge_types.pop('camera/points')
-            cloud_topic = topic('camera/points')
-            cloud_config = world_dir / (entity + '-cloud-bridge.yaml')
-            cloud_config.write_text(yaml.safe_dump([dict(
-                ros_topic_name=cloud_topic, gz_topic_name=cloud_topic,
-                ros_type_name=ros_type, gz_type_name=gz_type,
-                direction='GZ_TO_ROS', lazy=True)]))
-            bridge_parameters['config_file'] = str(cloud_config)
+        # Per-stream lazy subscriptions preserve sensors for later activation.
+        # Standby robots have no image/depth consumers and therefore no transport.
+        lazy_entries=[]
+        for name in list(bridge_types):
+            if name.startswith('camera/') or name=='scan':
+                if name=='camera/points' and os.environ.get('EDGEAI_EAGER_POINT_CLOUD', 'false').lower()=='true':continue
+                ros_type,gz_type=bridge_types.pop(name)
+                lazy_entries.append(dict(ros_topic_name=topic(name),gz_topic_name=topic(name),
+                    ros_type_name=ros_type,gz_type_name=gz_type,direction='GZ_TO_ROS',lazy=True))
+        if lazy_entries:
+            sensor_config=world_dir/(entity+'-sensor-bridge.yaml')
+            sensor_config.write_text(yaml.safe_dump(lazy_entries))
+            actions.append(Node(package='ros_gz_bridge',executable='parameter_bridge',namespace=ns,
+                name='sensor_bridge',parameters=[{'use_sim_time':True,'config_file':str(sensor_config)}],output='screen'))
         arguments = [f'{topic(name)}@{ros}[{gz}' for name, (ros, gz) in bridge_types.items()]
         arguments.append(f'{topic("cmd_vel")}@geometry_msgs/msg/Twist]gz.msgs.Twist')
         remaps = ([(topic('odom'), topic('wheel/odom'))] if fuse_gyro
@@ -195,6 +210,7 @@ def setup(context):
                 '-p', 'world_file:='+str(world_path),
                 '-p', 'targets_file:='+LaunchConfiguration('targets_file').perform(context),
                 '-p', 'entity:='+entity, '-p', 'frame_prefix:='+(prefix or "''"),
+                '-p', 'fleet_index:='+str(names.index(ns)),
                 '-p', 'primary_alias:='+str(robot is fleet[0]).lower(),
                 '-p', 'shared_map:='+'true',
                 '-p', 'reference_frame:='+('map' if navigation_test or os.environ.get('EDGEAI_JOINT_MAPPING')=='true' or LaunchConfiguration('slam').perform(context).lower() == 'true' else 'odom'),
@@ -205,14 +221,16 @@ def setup(context):
             params = support.load_yaml(Path(get_package_share_directory('edgeai_mapping')) / 'config/slam_toolbox.yaml')['slam_toolbox']['ros__parameters']
             params.update(use_sim_time=True, map_frame='map', odom_frame=prefix + 'odom',
                           base_frame=prefix + 'base_footprint', scan_topic=topic('scan'))
-            if count==2:
+            if count>1:
                 nav_share=Path(get_package_share_directory('edgeai_navigation'))
                 filtered=support.load_yaml(nav_share/'config/fleet_scan_filter.yaml')
                 filtered.pop('localization',None)
                 filtered['root_odom_frame']=prefix+'odom'
                 from edgeai_nav.geometry import relative
-                start, peer = (robot['pose'] for robot in fleet)
+                start, peer = (robot['pose'] for robot in fleet[:2])
                 filtered['relative_pose'] = relative([*start[:2], start[5]], [*peer[:2], peer[5]])
+                filtered['additional_priors']=json.dumps({
+                    r['name']:relative([*start[:2],start[5]],[*r['pose'][:2],r['pose'][5]]) for r in fleet[2:]})
                 args=['python3','-u',str(nav_share/'scripts/fleet_scan_filter.py'),'--ros-args','-p','use_sim_time:=true']
                 args.extend(['-r','odom:='+topic('odom'),
                              '-r','scan:='+topic('scan'),
@@ -236,10 +254,10 @@ def setup(context):
             rviz_text = rviz_text.replace('  X: 1920', '  X: 40').replace('  Width: 1920', '  Width: 1280').replace('  Height: 1043', '  Height: 720')
             fixed = prefix + ('map' if LaunchConfiguration('slam').perform(context).lower() == 'true' else 'odom')
             rviz_text = rviz_text.replace('Fixed Frame: odom', 'Fixed Frame: ' + fixed)
-            if multi:
+            if ns:
                 rviz_text = rviz_text.replace('Value: /truth/markers', 'Value: '+topic('truth/markers'))
                 rviz_text = rviz_text.replace('Target Frame: base_link', 'Target Frame: ' + prefix + 'base_link')
-                for name in sorted(['robot_description', 'map', 'map_updates', 'initialpose', 'goal_pose', 'clicked_point'] + list(bridge_types), key=len, reverse=True):
+                for name in sorted(['robot_description', 'map', 'map_updates', 'initialpose', 'goal_pose', 'clicked_point'] + list(bridge_types) + [entry['ros_topic_name'].removeprefix('/'+ns+'/') for entry in lazy_entries], key=len, reverse=True):
                     if name != 'tf':
                         rviz_text = rviz_text.replace('Value: /' + name + '\n', 'Value: ' + topic(name) + '\n')
             rviz_path = world_dir / (entity + '.rviz')
@@ -253,7 +271,6 @@ def setup(context):
 def generate_launch_description():
     share = Path(get_package_share_directory('edgeai_simulation'))
     return LaunchDescription([
-        DeclareLaunchArgument('multi_robot', default_value='false'),
         DeclareLaunchArgument('robot_count', default_value='1'),
         DeclareLaunchArgument('robots_file', default_value=str(share / 'config/robots_midterm.yaml')),
         DeclareLaunchArgument('use_robot_pose', default_value='true'),
@@ -261,6 +278,7 @@ def generate_launch_description():
         DeclareLaunchArgument('world_file', default_value=str(share / 'worlds/midterm.sdf')),
         DeclareLaunchArgument('imu_file', default_value=str(share / 'config/imu.yaml')),
         DeclareLaunchArgument('gui', default_value='true'),
+        DeclareLaunchArgument('headless_rendering', default_value='false'),
         DeclareLaunchArgument('depth_obstacles', default_value='false'),
         DeclareLaunchArgument('rviz', default_value='false'),
         DeclareLaunchArgument('slam', default_value='false'),

@@ -35,6 +35,9 @@ class Suspects(Node):
         for key,value in defaults.items():
             self.declare_parameter(key,value)
         self.p={k:self.get_parameter(k).value for k in defaults}
+        if not self.p['enabled']:
+            self.get_logger().info('SUSPECT_DISABLED: no sensor subscriptions created; exiting')
+            return
         if self.p['processing_hz']<=0 or self.p['panel_size_m']<=0:
             raise ValueError('Invalid suspect detector parameters')
         if self.p['confirmation_frames']<2 or self.p['fusion_window']<self.p['confirmation_frames'] or self.p['max_candidates']<1:
@@ -265,6 +268,9 @@ class Suspects(Node):
 
 def main():
     rclpy.init();executor=SingleThreadedExecutor();node=Suspects()
+    if not node.p['enabled']:
+        executor.shutdown();node.destroy_node();rclpy.shutdown()
+        return
     executor.add_node(node)
     try:
         executor.spin()

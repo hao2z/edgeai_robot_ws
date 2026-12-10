@@ -10,6 +10,20 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'src/edgeai_mission/sc
 from rescue_success_log import success_evidence
 
 
+class HeadingOptionalAudit(unittest.TestCase):
+    def test_stationary_rescue_passes_without_facing_target(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            rows = [dict(status='ok', sample_time=float(i), robot_world=[.4, 0., 0.],
+                         targets_world=[dict(id=1, pose=[0., 0., 0.])]) for i in range(5)]
+            (directory/'truth.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))
+            result, messages = success_evidence(directory, 'single_rescue', 1, [0., 0., 0.],
+                [[.4, 0., 0.]], [.4], [math.pi], .5, .2, 2., 3.5, heading_required=False)
+            self.assertEqual(result['truth_verification']['status'], 'passed')
+            self.assertFalse(result['heading_required'])
+            self.assertIn('朝向不作为救援条件', '\n'.join(messages))
+
+
 class TruthEvidence(unittest.TestCase):
     def test_parking_tolerance_uses_offset_from_truth_marker(self):
         with tempfile.TemporaryDirectory() as temporary:

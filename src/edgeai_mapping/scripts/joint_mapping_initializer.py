@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """One-shot scan-only initial odom alignment; never broadcasts TF.
 
-API: optional config_file YAML joint_mapping.initializer supplies ROS parameter
-defaults; top-level initialization (the joint_mapping.yaml layout) and
-joint_mapping.initial_relative_pose are also supported. Explicit ROS
-parameters win. The prior relates the initial base frames, sampled at the first
+API: optional config_file YAML initialization supplies ROS parameter defaults.
+Explicit ROS parameters win. The prior relates the initial base frames, sampled at the first
 usable scan pair (robots should remain still until initialization completes).
 global_odom can be anchored by the consumer to robot1/odom with identity.
 
@@ -34,7 +32,7 @@ from edgeai_mapping.relative_registration import (
 
 
 DEFAULTS = dict(
-    initial_relative_pose=[0., -.6, 0.], processing_hz=2., timeout_s=45.,
+    initial_relative_pose=[0., 0., 0.], processing_hz=2., timeout_s=45.,
     output_directory='', scan1_topic='/robot1/scan', scan2_topic='/robot2/scan',
     odom1_frame='robot1/odom', odom2_frame='robot2/odom',
     base1_frame='robot1/base_footprint', base2_frame='robot2/base_footprint',
@@ -50,11 +48,9 @@ def config_defaults(filename):
     import yaml
     with open(filename, encoding='utf-8') as stream:
         doc = yaml.safe_load(stream) or {}
-    settings = doc.get('joint_mapping', {})
-    result = dict(doc.get('initialization', {}))
-    result.update(settings.get('initializer', {}))
-    if 'initial_relative_pose' in settings:
-        result.setdefault('initial_relative_pose', settings['initial_relative_pose'])
+    if not isinstance(doc,dict) or 'initialization' not in doc:
+        raise ValueError('Expected initialization settings')
+    result = dict(doc['initialization'])
     unknown = set(result)-set(DEFAULTS)-set(RegistrationConfig.__dataclass_fields__)
     if unknown:
         raise ValueError('Unknown initializer settings: '+', '.join(sorted(unknown)))
@@ -104,15 +100,27 @@ class JointMappingInitializer(Node):
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                          durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.publisher = self.create_publisher(String, '/joint_mapping/alignment', qos)
-        self.create_subscription(LaserScan, self.p['scan1_topic'],
-                                 lambda msg: self.receive('primary', msg), qos_profile_sensor_data)
-        self.create_subscription(LaserScan, self.p['scan2_topic'],
-                                 lambda msg: self.receive('secondary', msg), qos_profile_sensor_data)
+        self.scan_subscriptions = [
+            self.create_subscription(LaserScan, self.p['scan1_topic'],
+                                     lambda msg: self.receive('primary', msg), qos_profile_sensor_data),
+            self.create_subscription(LaserScan, self.p['scan2_topic'],
+                                     lambda msg: self.receive('secondary', msg), qos_profile_sensor_data)]
         self.report_path = (Path(self.p['output_directory'])/'joint-initialization.json'
                             if self.p['output_directory'] else None)
         self.publish(dict(accepted=False, state='waiting', reason='waiting_for_scans',
                           odom1_from_odom2=None))
-        self.create_timer(1./self.p['processing_hz'], self.process)
+        self.processing_timer = self.create_timer(1./self.p['processing_hz'], self.process)
+
+    def finish(self):
+        """Retain the latched result while releasing high-rate sensor inputs."""
+        self.done = True
+        self.processing_timer.cancel()
+        for subscription in self.scan_subscriptions:
+            self.destroy_subscription(subscription)
+        self.scan_subscriptions.clear()
+        self.listener.unregister()
+        self.latest.clear()
+        self.buffer.clear()
 
     def receive(self, key, msg):
         stamp = Time.from_msg(msg.header.stamp).nanoseconds
@@ -121,7 +129,8 @@ class JointMappingInitializer(Node):
             self.latest[key] = msg
 
     def publish(self, record):
-        record = dict(record, schema_version=1, primary='robot1', secondary='robot2',
+        record = dict(record, schema_version=1, primary=self.p['odom1_frame'].split('/')[0],
+                      secondary=self.p['odom2_frame'].split('/')[0],
                       global_odom_from_odom1=[0., 0., 0.],
                       elapsed_s=time.monotonic()-self.started,
                       initial_relative_pose=list(self.p['initial_relative_pose']))
@@ -175,7 +184,7 @@ class JointMappingInitializer(Node):
         if self.done:
             return
         if time.monotonic()-self.started >= self.p['timeout_s']:
-            self.done = True
+            self.finish()
             self.publish(dict(self.last_record, accepted=False, state='failed', reason='deadline',
                               last_reason=self.last_record['reason'], odom1_from_odom2=None))
             return
@@ -215,7 +224,7 @@ class JointMappingInitializer(Node):
                                  self.p['peer_bounds'], self.p['peer_margin_m'])
             candidate = register_scans(target, source, self.prior, self.cfg)
             if time.monotonic()-self.started >= self.p['timeout_s']:
-                self.done = True
+                self.finish()
                 self.publish(dict(candidate, accepted=False, state='failed', reason='deadline',
                                   odom1_from_odom2=None, source_samples=[sample1, sample2]))
                 return
@@ -235,7 +244,7 @@ class JointMappingInitializer(Node):
             # Alias frame IDs must match the numeric coordinates actually used.
             self.publish(record)
             if confirmed:
-                self.done = True
+                self.finish()
                 self.get_logger().info('Joint mapping initial alignment confirmed and frozen')
         except (TransformException, ValueError) as exc:
             self.publish(dict(accepted=False, state='waiting', reason=str(exc),

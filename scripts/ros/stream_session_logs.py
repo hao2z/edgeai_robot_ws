@@ -14,13 +14,13 @@ from language import language, localize
 
 COOPERATIVE = dict(
     TEST_SETUP='准备独立地图与双车粗略起点', AMCL_ACTIVE='AMCL已激活',
+    LOCALIZER_ACTIVE='定位节点已激活', LOCALIZATION_GRAPH_SAVED='定位位姿图已保存',
     INITIAL_POSE_SENT='已下发粗略初始位姿', AUTHORITY_ACQUIRED='已取得导航控制权',
     LOCALIZATION_FAILED='双车定位未收敛',
     WAITING_S1='等待单目标救援完成', HANDOVER_REQUESTED='准备共享地图交接', HANDOVER='开始共享地图交接',
-    NAVIGATION_WAITING='等待导航组件激活', NAVIGATION_READY='双机导航已就绪',
-    LOCALIZING='正在校准双机定位', LOCALIZED='双机定位已通过',
+    NAVIGATION_WAITING='等待导航组件激活', NAVIGATION_READY='车队导航已就绪',
+    LOCALIZING='正在校准车队定位', LOCALIZED='车队定位已通过',
     PARKING_SELECTED='已选定双机停车点', PLAN_REJECTED='候选停车点不可达',
-    PARKING_SELECTED_WITHOUT_PREPLAN='预规划失败，交由导航行为树选路并恢复',
     PEER_OVERLAP_RECOVERY='双车车身重叠，尝试让对方短距脱困',
     PLAN_BLOCKED_BY_PARKED_PEER='候选路径被对方车身阻挡',
     JOINT_DWELL='开始检查双机救援停留', RESCUE_REPAIR='重新调整双机救援位姿',
@@ -39,8 +39,14 @@ def truth_level(message):
 
 
 def robot_for(source, node):
-    if node.startswith(('robot2.', '/robot2/')) or node == 'edgeai_navigation_diagnostics_robot2':
-        return 'robot2'
+    for robot in filter(None, os.environ.get('EDGEAI_ROBOT_NAMES', '').split(',')):
+        if (node.lstrip('/').startswith((robot+'.', robot+'/'))
+                or node in ('edgeai_navigation_diagnostics_'+robot, 'normal_rescue_'+robot)):
+            return robot
+    match = re.match(r'^/?(robot\d+)(?:[./]|$)', node) or re.match(
+        r'^(?:edgeai_navigation_diagnostics|normal_rescue)_(robot\d+)$', node)
+    if match:
+        return match[1]
     if source in ('nav', 'authority', 'explore') or node == 'edgeai_navigation_diagnostics':
         return 'robot1'
     if source == 'cooperative-nav' and node.startswith(('amcl', 'fleet_scan_filter')):
@@ -87,6 +93,7 @@ class EventReducer:
         self.last_feedback = None
         self.last_progress = self.clock()
         self.joint_status = None
+        self.fleet_status = {}
 
     def emit(self, source, level, description, evidence, **fields):
         match = ROS_LINE.search(evidence)
@@ -176,17 +183,17 @@ class EventReducer:
         if not final and self.mission and self.clock()-self.last_progress >= 20:
             description, line, data = self.mission
             joint = self.joint_status[1] if self.joint_status and self.clock()-self.joint_status[0] < 5 else {}
-            # Joint measurements are ordered [robot1, robot2] and valid only during the check.
             if data.get('unit') == 'check_rescue' and TASK_ALIASES.get(data.get('task'), data.get('task')) == 'cooperative_rescue' and joint:
                 distances = joint.get('distances_m', [])
-                if len(distances) == 2 and joint.get('valid'):
-                    description += f' · 机器人1 {distances[0]:.2f} m / 机器人2 {distances[1]:.2f} m'
+                robots = joint.get('robots', [])
+                if len(robots) == len(distances) == 2 and joint.get('valid'):
+                    description += ' · '+' / '.join(f'{r} {d:.2f} m' for r,d in zip(robots,distances))
                 description += f' · 连续满足 {joint.get("dwell_s", 0):.1f} s'
             self.emit('mission', 'INFO', '进度：'+description, line, event='MISSION_PROGRESS', data=data)
             self.last_progress = self.clock()
 
     def consume(self, source, line, stopping=False):
-        if source in ('fleet-exploration','target-search','rescue'):
+        if source in ('fleet-exploration','fleet-search','fleet-rescue','target-search','rescue'):
             try:
                 data = json.loads(line)
             except (ValueError, TypeError):
@@ -196,8 +203,14 @@ class EventReducer:
                 searching = event.startswith('FLEET_SEARCH_')
                 rescuing = event.startswith('FLEET_RESCUE_')
                 phase = event.removeprefix('FLEET_RESCUE_' if rescuing else 'FLEET_SEARCH_' if searching else 'FLEET_EXPLORATION_')
+                if phase in ('STARTED','CLOSED'):
+                    self.fleet_status.clear()
+                if phase == 'STATE':
+                    self.fleet_status.update(data.get('robots', {}))
+                if data.get('robot'):
+                    self.fleet_status[data['robot']] = 'last event: '+phase
                 names = dict(STARTED=('探索协调启动', 'Exploration coordination started'),
-                    ACQUIRED=('已取得双车控制权', 'Fleet navigation acquired'),
+                    ACQUIRED=('已取得车队导航控制权', 'Fleet navigation acquired'),
                     ASSIGNED=('前往分配前沿', 'Navigate to assigned frontier'),
                     ASSIGNMENT_CANCEL_REQUESTED=('取消已派发导航', 'Cancel dispatched navigation'),
                     FRONTIER_UPDATE_REQUESTED=('前沿已更新，取消旧导航', 'Frontier updated; cancel old navigation'),
@@ -210,17 +223,17 @@ class EventReducer:
                     YIELD_UNAVAILABLE=('未找到可行让路点', 'No feasible yielding pose'),
                     STATE=('探索分配状态', 'Exploration assignment state'),
                     FAILED=('探索任务失败', 'Exploration task failed'),
-                    COMPLETED=('双车探索完成', 'Fleet exploration completed'),
+                    COMPLETED=('车队探索完成', 'Fleet exploration completed'),
                     CLOSED=('探索协调结束', 'Exploration coordination closed'))
-                if searching:names.update(STARTED=('双车搜寻启动','Fleet target search started'),
+                if searching:names.update(STARTED=('车队搜寻启动','Fleet target search started'),
                     PARTIAL=('搜寻结束，交接已定位目标','Search ended; handing over localized targets'),
                     ASSIGNED=('前往观察候选点','Navigate to observation candidate'),
                     ARRIVED=('搜寻动作完成','Search action completed'),
                     SWEEP_STARTED=('转圈观察','Observation sweep started'),
                     NAV_FAILED=('搜寻动作失败','Search action failed'),
                     COMPLETED=('所需目标已找全','All required targets localized'),
-                    CLOSED=('双车搜寻结束','Fleet target search closed'),
-                    FAILED=('双车搜寻失败','Fleet target search failed'))
+                    CLOSED=('车队搜寻结束','Fleet target search closed'),
+                    FAILED=('车队搜寻失败','Fleet target search failed'))
                 if rescuing:names.update(STARTED=('单目标救援分配启动','Single-target rescue allocation started'),
                     SELECTED=('分配单目标救援停车点','Assign single-target rescue parking'),
                     ASSIGNED=('前往单目标救援停车点','Navigate to single-target rescue parking'),
@@ -399,7 +412,8 @@ def follow(directory):
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     directory = Path(directory)
     names = ('sim', 'nav', 'explore', 'rviz', 'rosout', 'watch', 'alignment', 'authority', 'perception', 'suspects',
-             'scan360', 'observation', 'target-search', 'rescue', 'cooperative', 'cooperative-nav', 'mission', 'localization', 'joint-mapping', 'fleet-exploration')
+             'scan360', 'observation', 'target-search', 'rescue', 'cooperative', 'cooperative-nav', 'mission', 'localization', 'joint-mapping', 'fleet-exploration','fleet-search','fleet-rescue',
+             'edge-session', 'edge-start', 'stage-manager', 'mission-stage', 'bridge')
     for name in names:
         (directory / f'{name}.log').touch(exist_ok=True)
     handles = {name: (directory / f'{name}.log').open(encoding='utf-8', errors='replace')
@@ -416,7 +430,7 @@ def follow(directory):
             nonlocal terminal_output
             description = localize(description)
             stamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
-            label = localize({'robot1':'机器人1', 'robot2':'机器人2'}.get(fields.get('robot'), ''))
+            label = fields.get('robot') or ''
             scope = f' [{label}]' if label else ''
             text = f'{stamp} [{level}]{scope} [{source}] {description}'
             events.write(text + '\n')
@@ -433,6 +447,8 @@ def follow(directory):
                     terminal_output = False
         reducer = EventReducer(emit, selected=language())
         reducer.frontier = (directory/'frontier-backend').exists()
+        fleet = tuple(filter(None, os.environ.get('EDGEAI_ROBOT_NAMES', '').split(',')))
+        next_fleet_report = time.monotonic() + 5.
         while True:
             for path in (directory / 'screenshots').glob('*.event'):
                 if path.name not in captured:
@@ -447,6 +463,9 @@ def follow(directory):
                     captured.add(path.name)
             for name, handle in handles.items():
                 try:
+                    if os.fstat(handle.fileno()).st_size < handle.tell():
+                        handle.seek(0)
+                        pending[name] = ''
                     pending[name] += handle.read()
                 except OSError as error:
                     # WSL's Windows drive can temporarily return ENODATA while
@@ -464,6 +483,13 @@ def follow(directory):
                         console.write(raw + '\n')
                     reducer.consume(name, line, (directory/'stopping').exists())
             reducer.flush()
+            now = time.monotonic()
+            if fleet and now >= next_fleet_report:
+                # Status is sourced from the latest fleet dispatcher report when present.
+                status = {robot: reducer.fleet_status.get(robot, 'no data') for robot in fleet}
+                emit('fleet', 'INFO', 'Fleet activity · '+', '.join(
+                    f'{robot}: {state}' for robot,state in status.items()), data=status)
+                next_fleet_report = now + 30.
             if (directory / 'stream.stop').exists():
                 reducer.flush(final=True)
                 summary = dict(goal_sends=reducer.sends, goal_changes=reducer.changes,
@@ -472,7 +498,8 @@ def follow(directory):
                     recoveries_verified=reducer.recoveries_verified,
                     repeated_goal_sends=reducer.sends-reducer.changes,
                     severity_counts=dict(reducer.level_counts),
-                    robots={robot:dict(counts) for robot,counts in reducer.robots.items()},
+                    robots={robot:dict(reducer.robots.get(robot, {}))
+                            for robot in dict.fromkeys((*fleet, *reducer.robots))},
                     event_counts={str(k):v for k,v in reducer.counts.items()})
                 (directory/'log-summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
                 emit('summary', 'INFO', f'目标下发 {reducer.managed_sends or reducer.sends} 次，变更 {reducer.changes} 次，'

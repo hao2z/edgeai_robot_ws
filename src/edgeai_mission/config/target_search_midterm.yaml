@@ -3,7 +3,7 @@ require_confirmation: false
 search_enabled: true  # 目标尚未定位时，在已知空闲区域补充相机观察。
 search_suspects:
   enabled: true
-  max_positions_per_suspect: 6  # 每个疑似候选独立预算，双车共享；优先法线与相反侧。
+  max_positions_per_suspect: 6  # 每个疑似候选独立预算，车队共享；优先法线与相反侧。
   standoff_m: 0.80
   min_standoff_m: 0.55
   max_standoff_m: 1.40
@@ -24,6 +24,7 @@ search_navigation_timeout_s: 16.0  # 单次观察位姿导航的仿真秒。
 search_spin_timeout_s: 8.0  # 每个位置连续转2π的仿真时间上限；转速在behavior_server配置。
 search_frustum:
   enabled: true
+  record_coverage: true
   candidate_pool_size: 24  # 评分池；实际访问仍受 search_max_positions 限制。
   yaw_samples: 8
   direction_bins: 4  # 同一区域从不同侧观察，分别记录覆盖收益。
@@ -34,4 +35,4 @@ search_frustum:
   heights_m: [0.20, 0.35, 0.50]  # 潜在目标高度采样；不是已知目标位置。
   travel_weight: 0.5
   turn_weight: 0.15
-wall_timeout_s: 600.0
+execution_timeout_s: 600.0

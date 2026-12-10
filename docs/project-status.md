@@ -4,7 +4,7 @@
 
 ## 联合建图接入
 
-新增可选集成入口 `Start-Autonomous-Mission.ps1 -JointMapping`，Linux 使用 `bash edgeai.sh mission --joint-mapping`。实现初始双边激光配准、独立来源扫描链、公共地图与双方 TF 联合修正、来源关键帧目标绑定和 C1 位姿交接。此前双车建图实测达到约 23.6 m²，完整救援未验证成功。现改由探索任务层协调节点分配双方独立计算的候选，并接入有限重试和空闲车让路；新架构 Gazebo 联合探索实测完成23.41 m²建图；真实ROS接口测试验证空闲车让路后重试及失败退出，完整救援仍待验证。mapping已独立为 `edgeai_mapping`，集成启动位于mission，前沿算法留在exploration。默认入口仍保留原基线。详见 [joint-mapping.md](joint-mapping.md) 和[任务层协调](fleet-task-coordination.md)。
+新增可选集成入口 `Start-Autonomous-Mission.ps1 -JointMapping`，Linux 使用 `bash edgeai.sh mission --joint-mapping`。实现初始双边激光配准、独立来源扫描链、公共地图与双方 TF 联合修正、来源关键帧目标绑定和 C1 位姿交接。此前双车建图实测达到约 23.6 m²，完整救援未验证成功。现改由探索任务层协调节点分配双方独立计算的候选，并接入有限重试和空闲车让路；新架构 Gazebo 联合探索实测完成23.41 m²建图；真实ROS接口测试验证空闲车让路后重试及失败退出，完整救援仍待验证。mapping已独立为 `edgeai_mapping`，集成启动位于mission，前沿算法留在exploration。默认入口仍保留原基线。详见 [joint-mapping.md](fleet-task-coordination.md) 和[任务层协调](fleet-task-coordination.md)。
 
 ## 联合建图前的版本基线
 

@@ -1,41 +1,11 @@
-# Cooperative rescue parking, motion recovery and dwell.
-navigation_timeout_s: 180.0  # 每次导航的墙钟预算
+# Cooperative rescue parking and completion checks; Nav2 owns navigation recovery.
+navigation_timeout_s: 180.0  # 每次导航的ROS时间预算
 navigation_retries: 2
-parking_recovery:
-  nearby_radius_m: 1.4  # 只在车身附近判断同伴阻挡
-  corridor_half_width_m: 0.55
-  busy_peer_wait_s: 4.0  # 墙钟；同伴仍忙时先保持空闲
-  self_yield_distance_m: 0.40
-preplan_recovery:  # 协作目标救援的预规划起点占据时调用；成功后必须重新验路。
-  enabled: true
-  speed_mps: 0.03
-  time_allowance_s: 10.0  # 单个Nav2行为的仿真秒上限。
-  action_timeout_s: 24.0  # 墙钟；避免低仿真倍率提前取消动作。
-  min_progress_m: 0.01
-  min_progress_rad: 0.05
-  motions:  # 全任务内按车保留尝试历史；每个候选最多一次，服务器检查碰撞。
-    - {kind: spin, angle_rad: 0.35}
-    - {kind: spin, angle_rad: -0.35}
-    - {kind: spin, angle_rad: 0.60}
-    - {kind: spin, angle_rad: -0.60}
-    - {kind: backup, distance_m: -0.05}
-    - {kind: forward, distance_m: 0.05}
-    - {kind: escape, distance_m: -0.05}
-    - {kind: escape, distance_m: 0.05}
-    - {kind: escape, distance_m: -0.02}
-    - {kind: escape, distance_m: 0.02}
-    - {kind: escape, distance_m: -0.10}
-    - {kind: escape, distance_m: 0.10}
-    - {kind: escape, distance_m: -0.15}
-    - {kind: escape, distance_m: 0.15}
-    - {kind: escape, distance_m: -0.20}
-    - {kind: escape, distance_m: 0.20}
-allow_navigation_without_preplan: true  # 预规划与让路失败时，合法停车点交给完整 Nav2 行为树处理。
-rescue_repair_rounds: 3  # 导航成功但救援距离或朝向不达标：重新停车的重试上限
+rescue_repair_rounds: 5  # 导航成功但救援距离或朝向不达标：重新停车的重试上限
 radius_m: 0.70
 dwell_s: 10.0  # 两机同时满足距离、朝向和停车条件的连续仿真时间
 dwell_data_grace_s: 2.0  # 短暂数据中断保留停留计时；新鲜样本通过后才确认成功
-dwell_check_timeout_s: 30.0  # 到位后停留检查的墙钟预算；单次修正另有动作超时。
+dwell_check_timeout_s: 30.0  # 到位后停留检查的ROS时间预算；单次修正另有动作超时。
 update_target_during_rescue: false  # 保留建图交接时的目标坐标。
 settle_margin_s: 1.0  # 额外连续停车时间，避开真值离散采样覆盖到停稳前的窗口。
 yaw_tolerance_rad: 0.25  # 按机器人到目标坐标的连线检查朝向；无需再次视觉发现。
@@ -47,5 +17,5 @@ alignment_max_actions: 40  # 两机合计；耗尽交回任务树重选停车点
 parking_radii_m: [0.50, 0.55, 0.60]  # 两停车点距目标的候选距离；仍受radius_m-position_margin_m约束
 position_margin_m: 0.15  # 停车点距圆边界的余量；覆盖0.10m导航容差并保留净余量
 min_separation_m: 0.20  # 两停车点间的最小距离；还需通过完整车身分离检查
-parked_peer_clearance_m: 0.02  # 进场路径上的车身与对方停车车身之间的净空
-wall_timeout_s: 600.0  # 单次协作目标任务的墙钟预算
+parked_peer_clearance_m: 0.02  # 协作停车车身之间的最小净空，用于停车点几何筛选
+execution_timeout_s: 600.0  # 单次协作目标任务的ROS时间预算

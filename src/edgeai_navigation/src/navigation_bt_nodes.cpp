@@ -3,6 +3,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <tuple>
 #include "behaviortree_cpp/bt_factory.h"
 #include "behaviortree_cpp/decorator_node.h"
 #include "geometry_msgs/msg/polygon_stamped.hpp"
@@ -15,6 +16,8 @@
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 #include "recovery_geometry.hpp"
 #include "recovery_history.hpp"
+#include "recovery_tf_timing.hpp"
+#include "optional_peer_action.hpp"
 #include "nav2_costmap_2d/footprint.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "nlohmann/json.hpp"
@@ -22,6 +25,35 @@
 
 namespace edgeai_navigation
 {
+// Unlike generic retry, stop as soon as the selector has no candidates left.
+class RetryRecovery : public BT::DecoratorNode
+{
+public:
+  RetryRecovery(const std::string & name, const BT::NodeConfig & config)
+  : BT::DecoratorNode(name, config) {}
+  static BT::PortsList providedPorts()
+  {return {BT::InputPort<int>("num_attempts", 30, "Maximum failed actions"),
+    BT::InputPort<bool>("exhausted", false, "Selector has no remaining candidates"),
+    BT::InputPort<bool>("made_progress", false, "Measured progress refreshes the failed-action budget")};}
+  BT::NodeStatus tick() override
+  {
+    if (status() == BT::NodeStatus::IDLE) {attempts_ = 0;}
+    setStatus(BT::NodeStatus::RUNNING);
+    const auto result = child_node_->executeTick();
+    if (result == BT::NodeStatus::RUNNING) {return result;}
+    const bool exhausted = getInput<bool>("exhausted").value();
+    resetChild();
+    if (result == BT::NodeStatus::SUCCESS) {return result;}
+    if (getInput<bool>("made_progress").value()) {attempts_ = 0;}
+    if (exhausted || ++attempts_ >= getInput<int>("num_attempts").value()) {
+      return BT::NodeStatus::FAILURE;
+    }
+    return BT::NodeStatus::RUNNING;
+  }
+private:
+  int attempts_ = 0;
+};
+
 class PublishActivePath : public BT::DecoratorNode
 {
   using Path = nav_msgs::msg::Path;
@@ -124,19 +156,85 @@ public:
   {auto error = getInput<uint16_t>("error_code"); return error && error.value() == 205 ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;}
 };
 
+// Native translation actions otherwise wait for their entire action allowance.
+// Reuse the navigator's TF buffer: no extra subscriptions or worker threads.
+class RecoveryMotionProgress : public BT::DecoratorNode
+{
+public:
+  RecoveryMotionProgress(const std::string & name, const BT::NodeConfig & config)
+  : BT::DecoratorNode(name, config), node_(config.blackboard->get<rclcpp::Node::SharedPtr>("node")),
+    tf_(config.blackboard->get<std::shared_ptr<tf2_ros::Buffer>>("tf_buffer")) {}
+  static BT::PortsList providedPorts()
+  {
+    return {BT::InputPort<std::string>("robot_frame"), BT::InputPort<std::string>("odom_frame"),
+      BT::InputPort<double>("timeout_s"), BT::InputPort<double>("distance_m")};
+  }
+  BT::NodeStatus tick() override
+  {
+    const double timeout = getInput<double>("timeout_s").value();
+    const double distance = getInput<double>("distance_m").value();
+    if (!std::isfinite(timeout) || timeout <= 0. || !std::isfinite(distance) || distance <= 0.) {
+      throw BT::RuntimeError("Invalid RecoveryMotionProgress settings");
+    }
+    const double now = node_->now().seconds();
+    if (status() == BT::NodeStatus::IDLE) {anchor_.reset(); last_progress_ = now;}
+    setStatus(BT::NodeStatus::RUNNING);
+    const auto result = child_node_->executeTick();
+    if (result != BT::NodeStatus::RUNNING) {resetChild(); return result;}
+    try {
+      const auto t = tf_->lookupTransform(getInput<std::string>("odom_frame").value(),
+        getInput<std::string>("robot_frame").value(), tf2::TimePointZero);
+      const RecoveryPose pose{t.transform.translation.x, t.transform.translation.y, 0.};
+      if (!anchor_ || now < last_progress_ ||
+        std::hypot(pose.x - anchor_->x, pose.y - anchor_->y) >= distance) {
+        anchor_ = pose; last_progress_ = now;
+      }
+    } catch (const tf2::TransformException &) {
+      // Action server owns TF availability checks; absence is not measured immobility.
+      anchor_.reset(); last_progress_ = now;
+    }
+    if (anchor_ && now - last_progress_ >= timeout) {
+      RCLCPP_WARN(node_->get_logger(), "RECOVERY_NO_PROGRESS: translation below %.3f m for %.2f ROS seconds; switching candidate",
+        distance, timeout);
+      resetChild(); return BT::NodeStatus::FAILURE;
+    }
+    return BT::NodeStatus::RUNNING;
+  }
+private:
+  rclcpp::Node::SharedPtr node_;
+  std::shared_ptr<tf2_ros::Buffer> tf_;
+  std::optional<RecoveryPose> anchor_;
+  double last_progress_ = 0.;
+};
+
 class SelectRecovery : public BT::StatefulActionNode
 {
+  struct AttemptState
+  {
+    std::optional<uint64_t> progress_epoch;
+    std::optional<geometry_msgs::msg::PoseStamped> goal;
+    RecoveryHistory history;
+    std::optional<RecoveryPose> progress_pose;
+  };
+
 public:
   SelectRecovery(const std::string & name, const BT::NodeConfig & config)
   : BT::StatefulActionNode(name, config), node_(config.blackboard->get<rclcpp::Node::SharedPtr>("node")),
     tf_(config.blackboard->get<std::shared_ptr<tf2_ros::Buffer>>("tf_buffer"))
   {
+    if (!node_->has_parameter("recovery_robot_names")) {
+      node_->declare_parameter("recovery_robot_names", std::vector<std::string>{});
+    }
+    if (!config.blackboard->get("recovery_attempt_state", attempts_)) {
+      attempts_ = std::make_shared<AttemptState>();
+      config.blackboard->set("recovery_attempt_state", attempts_);
+    }
     group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
     executor_.add_callback_group(group_, node_->get_node_base_interface());
     rclcpp::SubscriptionOptions options; options.callback_group = group_;
-    map_sub_ = node_->create_subscription<nav2_msgs::msg::Costmap>("local_costmap/costmap_raw", 1,
+    map_sub_ = node_->create_subscription<nav2_msgs::msg::Costmap>("recovery_costmap/costmap_raw", 1,
       [this](nav2_msgs::msg::Costmap::ConstSharedPtr msg) {map_ = msg;}, options);
-    footprint_sub_ = node_->create_subscription<geometry_msgs::msg::PolygonStamped>("local_costmap/published_footprint", 1,
+    footprint_sub_ = node_->create_subscription<geometry_msgs::msg::PolygonStamped>("recovery_costmap/published_footprint", 1,
       [this](geometry_msgs::msg::PolygonStamped::ConstSharedPtr msg) {footprint_ = msg;}, options);
     rpp_sub_ = node_->create_subscription<std_msgs::msg::String>("navigation/rpp_tracking", rclcpp::SensorDataQoS(),
       [this](std_msgs::msg::String::ConstSharedPtr msg) {
@@ -158,21 +256,25 @@ public:
   static BT::PortsList providedPorts()
   {
     return {BT::InputPort<std::string>("robot_frame", "base_footprint", "Axle frame"),
-      BT::InputPort<std::string>("distances", "0.05;0.10", "Short translations in metres"),
-      BT::InputPort<std::string>("angles", "0.20;0.35", "Short rotations in radians"),
+      BT::InputPort<std::string>("distances"),
+      BT::InputPort<std::string>("angles"),
+      BT::InputPort<double>("max_distance"), BT::InputPort<double>("max_angle"),
       BT::InputPort<uint16_t>("planner_error"),
-      BT::InputPort<std::string>("occupied_distances", "0.02;0.035;0.05;0.075;0.10;0.15;0.20",
-        "Forward and reverse candidates for occupied starts, in metres"),
-      BT::InputPort<std::string>("occupied_angles", "0.10;0.20;0.35;0.50;0.60",
-        "Rotation candidates for occupied starts when the local footprint is clear, in radians"),
+      BT::InputPort<double>("retry_progress_m", .03, "Measured displacement before retrying a motion at a new position"),
+      BT::InputPort<bool>("self_yield_only", false, "Select a translation away from the confirmed blocking peer"),
+      BT::InputPort<std::string>("occupied_distances"),
+      BT::InputPort<std::string>("occupied_angles"),
       BT::InputPort<double>("max_age", .35, "Maximum map/footprint/pose age"),
+      BT::InputPort<double>("tf_max_age", 2.0, "Maximum robot TF age in seconds"),
+      BT::InputPort<double>("tf_future_tolerance", .5, "Allowed robot TF timestamp lead in seconds"),
+      BT::InputPort<double>("tf_wait_timeout", 3.0, "Wall time allowed to await usable TF"),
       BT::InputPort<geometry_msgs::msg::PoseStamped>("goal"),
       BT::InputPort<std::string>("controller_id", "", "Expected RPP feedback source"),
       BT::InputPort<std::string>("actual_footprint", "[]", "Unpadded physical body from runtime config"),
-      BT::OutputPort<std::string>("kind"), BT::OutputPort<double>("distance"), BT::OutputPort<double>("angle")};
+      BT::OutputPort<bool>("made_progress"), BT::OutputPort<bool>("exhausted"), BT::OutputPort<std::string>("kind"), BT::OutputPort<double>("distance"), BT::OutputPort<double>("angle")};
   }
   BT::NodeStatus onStart() override
-  {started_ = std::chrono::steady_clock::now(); return onRunning();}
+  {setOutput("made_progress", false); setOutput("exhausted", false); started_ = std::chrono::steady_clock::now(); return onRunning();}
   BT::NodeStatus onRunning() override
   {
     executor_.spin_some();
@@ -188,7 +290,10 @@ public:
     try {
       const auto robot_frame = getInput<std::string>("robot_frame").value();
       const auto current = tf_->lookupTransform(map_->header.frame_id, robot_frame, tf2::TimePointZero);
-      if (!fresh(current.header.stamp)) {return waiting();}
+      RecoveryTfTiming timing;
+      timing.max_age = getInput<double>("tf_max_age").value();
+      timing.future_tolerance = getInput<double>("tf_future_tolerance").value();
+      if (!timing.fresh((node_->now() - rclcpp::Time(current.header.stamp)).seconds())) {return waiting(true);}
       const auto old = tf_->lookupTransform(footprint_->header.frame_id, robot_frame,
         rclcpp::Time(footprint_->header.stamp));
       const double yaw = tf2::getYaw(old.transform.rotation), c = std::cos(yaw), s = std::sin(yaw);
@@ -205,11 +310,24 @@ public:
         tf2::getYaw(current.transform.rotation)};
       geometry_msgs::msg::PoseStamped goal;
       getInput("goal", goal);
-      if (!has_goal_ || goal.header.frame_id != previous_goal_.header.frame_id ||
-        std::hypot(goal.pose.position.x - previous_goal_.pose.position.x, goal.pose.position.y - previous_goal_.pose.position.y) > .1 ||
-        std::abs(angles::shortest_angular_distance(tf2::getYaw(previous_goal_.pose.orientation), tf2::getYaw(goal.pose.orientation))) > .35)
+      const auto & previous = attempts_->goal;
+      auto & history = attempts_->history;
+      auto & progress_epoch = attempts_->progress_epoch;
+      if (!previous || goal.header.frame_id != previous->header.frame_id ||
+        std::hypot(goal.pose.position.x - previous->pose.position.x, goal.pose.position.y - previous->pose.position.y) > .1 ||
+        std::abs(angles::shortest_angular_distance(tf2::getYaw(previous->pose.orientation), tf2::getYaw(goal.pose.orientation))) > .35)
       {
-        history_.clear(); previous_goal_ = goal; has_goal_ = true; progress_epoch_.reset();
+        history.clear(); attempts_->goal = goal; progress_epoch.reset(); attempts_->progress_pose = pose;
+      }
+      const double retry_progress = getInput<double>("retry_progress_m").value();
+      if (!std::isfinite(retry_progress) || retry_progress <= 0.) {
+        throw std::runtime_error("retry_progress_m must be finite and positive");
+      }
+      if (!attempts_->progress_pose) {attempts_->progress_pose = pose;}
+      if (std::hypot(pose.x - attempts_->progress_pose->x,
+        pose.y - attempts_->progress_pose->y) >= retry_progress) {
+        setOutput("made_progress", true);
+        attempts_->progress_pose = pose;
       }
       const double rpp_age = node_->now().seconds() - rpp_.value("stamp", -100.);
       const bool rpp_current = rpp_.is_object() && rpp_age >= 0.0 && rpp_age <= 2.0 &&
@@ -220,14 +338,26 @@ public:
         rpp_.value("goal_y", -100.) - goal.pose.position.y) <= .15;
       if (rpp_current) {
         const auto epoch = rpp_.value<uint64_t>("progress_epoch", 0);
-        if (progress_epoch_ && epoch > *progress_epoch_) {
-          RCLCPP_INFO(node_->get_logger(), "RECOVERY_HISTORY_RESET: sustained measured RPP tracking; previous attempts %zu", history_.size());
-          history_.clear();
+        if (progress_epoch && epoch > *progress_epoch) {
+          RCLCPP_INFO(node_->get_logger(), "RECOVERY_HISTORY_RESET: sustained measured RPP tracking; previous attempts %zu", history.size());
+          history.clear();
         }
-        progress_epoch_ = epoch;
+        progress_epoch = epoch;
       }
       const bool reference = rpp_current && rpp_.value("frame", "") == map_->header.frame_id &&
         rpp_.contains("carrot_x") && rpp_.contains("carrot_y");
+      const bool self_yield = getInput<bool>("self_yield_only").value();
+      const auto peers = self_yield ? peerPoses(robot_frame, map_->header.frame_id, max_age) :
+        std::vector<RecoveryPose>{};
+      if (self_yield && peers.empty()) {return BT::NodeStatus::FAILURE;}
+      const auto nearest_peer = [&peers](const RecoveryPose & point) {
+          double distance = INFINITY;
+          for (const auto & peer : peers) {
+            distance = std::min(distance, std::hypot(point.x - peer.x, point.y - peer.y));
+          }
+          return distance;
+        };
+      const double initial_peer_clearance = nearest_peer(pose);
       const auto overlap = occupiedOverlap(grid, body, pose);
       const bool occupied = recoveryStartOccupied(grid, body, pose, overlap);
       if (occupied && actual_.size() < 3) {
@@ -239,53 +369,47 @@ public:
       std::vector<RecoveryMotion> candidates;
       for (const auto distance : BT::convertFromString<std::vector<double>>(
           getInput<std::string>(occupied_start ? "occupied_distances" : "distances").value())) {
-        if (distance <= 0.0 || distance > kMaxOccupiedEscapeDistance) {
-          throw std::runtime_error("Recovery translation must be in (0,0.2] m");
+        if (!std::isfinite(distance) || distance <= 0.0 || distance > getInput<double>("max_distance").value()) {
+          throw std::runtime_error("Recovery translation exceeds configured bounds");
         }
         candidates.push_back({"backup", distance}); candidates.push_back({"forward", distance});
       }
-      if (!occupied) {
+      if (!self_yield) {
         for (const auto angle : BT::convertFromString<std::vector<double>>(
             getInput<std::string>(occupied_start ? "occupied_angles" : "angles").value())) {
-          if (angle <= 0.0 || angle > .6) {throw std::runtime_error("Recovery rotation must be in (0,0.6] rad");}
+          if (!std::isfinite(angle) || angle <= 0.0 || angle > getInput<double>("max_angle").value()) {throw std::runtime_error("Recovery rotation exceeds configured bounds");}
           candidates.push_back({"spin", angle}); candidates.push_back({"spin", -angle});
         }
       }
-      std::optional<RecoveryMotion> best; double best_score = -INFINITY; bool best_connection = false;
+      std::optional<RecoveryMotion> best; double best_score = -INFINITY;
+      bool best_connection = false;
       for (const auto & motion : candidates) {
-        if (history_.tried(pose, motion)) {continue;}
+        if (history.tried(pose, motion, retry_progress)) {continue;}
+        const auto end = advanced(pose, motion, 1.0);
+        if (self_yield && nearest_peer(end) <= initial_peer_clearance) {continue;}
         if (occupied ? !occupiedEscapeFree(grid, actual_, body, pose, motion, overlap) :
           !motionFree(grid, body, pose, motion)) {continue;}
-        const auto end = advanced(pose, motion, 1.0);
         const bool connection = reference && rppConnectionFree(grid, body, end,
           rpp_["carrot_x"].get<double>(), rpp_["carrot_y"].get<double>(), rpp_.value("allow_reversing", false));
         const double score = footprintPreference(grid, body, end) + (motion.kind == "spin" ? 0.0 : .02) +
           (motion.kind == "backup" ? .01 : 0.0) + std::abs(motion.amount) * .01;
-        if (!best || (connection && !best_connection) || (connection == best_connection && score > best_score)) {
+        if (!best || std::make_tuple(connection, score) >
+          std::make_tuple(best_connection, best_score))
+        {
           best = motion; best_score = score; best_connection = connection;
         }
       }
-      bool simulated = false;
-      node_->get_parameter("use_sim_time", simulated);
-      if (!best && occupied_start && simulated) {
-        for (const auto & motion : candidates) {
-          if (motion.kind == "spin") {continue;}
-          const double signed_distance = motion.kind == "backup" ? -motion.amount : motion.amount;
-          const RecoveryMotion attempt{"unchecked", signed_distance};
-          if (history_.tried(pose, attempt)) {continue;}
-          history_.add(pose, attempt);
-          setOutput("kind", std::string("unchecked"));
-          setOutput("distance", signed_distance);
-          setOutput("angle", 0.0);
-          return BT::NodeStatus::SUCCESS;
-        }
-      }
       if (!best) {
+        setOutput("exhausted", true);
         RCLCPP_WARN(node_->get_logger(), "RECOVERY_NO_SAFE_MOTION: no untried swept-footprint candidate");
         return BT::NodeStatus::FAILURE;
       }
-      history_.add(pose, *best);
-      setOutput("kind", occupied ? std::string("occupied") : best->kind);
+      history.add(pose, *best);
+      if (self_yield) {
+        RCLCPP_INFO(node_->get_logger(), "RECOVERY_SELF_YIELD: %s %.3f m",
+          best->kind.c_str(), best->amount);
+      }
+      setOutput("kind", occupied ? std::string(best->kind == "spin" ? "occupied_spin" : "occupied") : best->kind);
       setOutput("distance", best->kind == "spin" ? 0.0 : (occupied && best->kind == "backup" ? -best->amount : best->amount));
       setOutput("angle", best->kind == "spin" ? best->amount : 0.0);
       nav_msgs::msg::Path path; path.header = map_->header; path.header.stamp = node_->now();
@@ -297,17 +421,38 @@ public:
       }
       path_pub_->publish(path);
       RCLCPP_INFO(node_->get_logger(), "RECOVERY_SELECTED: %s %s %.3f; history %zu; RPP short-arc %s; map age %.3f s",
-        occupied ? (poseFree(grid, actual_, pose) ? "padding_escape" : "body_overlap_escape") : "free", best->kind.c_str(), best->amount, history_.size(),
+        occupied ? (poseFree(grid, actual_, pose) ? "padding_escape" : "body_overlap_escape") : "free", best->kind.c_str(), best->amount, history.size(),
         !reference ? "unavailable" : best_connection ? "clear" : "blocked",
         (node_->now() - rclcpp::Time(map_->header.stamp)).seconds());
       return BT::NodeStatus::SUCCESS;
-    } catch (const tf2::TransformException &) {return waiting();}
+    } catch (const tf2::TransformException &) {return waiting(true);}
   }
   void onHalted() override {}
 private:
-  BT::NodeStatus waiting()
+  std::vector<RecoveryPose> peerPoses(const std::string & robot_frame,
+    const std::string & frame, double max_age)
   {
-    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count() < .6) {return BT::NodeStatus::RUNNING;}
+    std::vector<RecoveryPose> peers;
+    const auto robots = node_->get_parameter("recovery_robot_names").as_string_array();
+    for (const auto & robot : robots) {
+      const auto peer_frame = robot + "/base_footprint";
+      if (peer_frame == robot_frame) {continue;}
+      try {
+        const auto peer = tf_->lookupTransform(frame, peer_frame, tf2::TimePointZero);
+        const double age = (node_->now() - rclcpp::Time(peer.header.stamp)).seconds();
+        const auto & p = peer.transform.translation;
+        if (age >= 0.0 && age <= max_age) {peers.push_back({p.x, p.y, 0.0});}
+      } catch (const tf2::TransformException &) {
+        // A late-joining vehicle need not have a map transform yet.
+      }
+    }
+    return peers;
+  }
+
+  BT::NodeStatus waiting(bool tf = false)
+  {
+    const double timeout = tf ? getInput<double>("tf_wait_timeout").value() : .6;
+    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count() < timeout) {return BT::NodeStatus::RUNNING;}
     RCLCPP_WARN(node_->get_logger(), "RECOVERY_NO_SAFE_MOTION: fresh local map, footprint or paired TF unavailable");
     return BT::NodeStatus::FAILURE;
   }
@@ -324,18 +469,18 @@ private:
   geometry_msgs::msg::PolygonStamped::ConstSharedPtr footprint_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
   std::chrono::steady_clock::time_point started_;
-  std::optional<uint64_t> progress_epoch_;
-  bool has_goal_ = false;
-  geometry_msgs::msg::PoseStamped previous_goal_;
-  RecoveryHistory history_;
+  std::shared_ptr<AttemptState> attempts_;
 };
 }  // namespace edgeai_navigation
 
 BT_REGISTER_NODES(factory)
 {
+  factory.registerNodeType<edgeai_navigation::RetryRecovery>("RetryRecovery");
+  factory.registerNodeType<edgeai_navigation::OptionalPeerAction>("OptionalPeerAction");
   factory.registerNodeType<edgeai_navigation::InvalidatePath>("InvalidatePath");
   factory.registerNodeType<edgeai_navigation::PublishActivePath>("PublishActivePath");
   factory.registerNodeType<edgeai_navigation::PathNearRobot>("PathNearRobot");
   factory.registerNodeType<edgeai_navigation::PlannerStartOccupied>("PlannerStartOccupied");
   factory.registerNodeType<edgeai_navigation::SelectRecovery>("SelectRecovery");
+  factory.registerNodeType<edgeai_navigation::RecoveryMotionProgress>("RecoveryMotionProgress");
 }

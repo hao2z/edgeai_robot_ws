@@ -8,7 +8,10 @@ export EDGEAI_ROS_BACKEND=${EDGEAI_ROS_BACKEND:-$(cat "$PROJECT_ROOT/runtime/ros
 if [[ $EDGEAI_ROS_BACKEND == native ]]; then
     export EDGEAI_BUILD_ROOT=${EDGEAI_BUILD_ROOT:-$HOME/.cache/edgeai-native-build}
     export EDGEAI_RUNTIME_CACHE=${EDGEAI_NATIVE_CACHE:-$HOME/.cache/edgeai-native}
-    export EDGEAI_GZ_GUI_CONFIG=/usr/share/gz/gz-sim8/gui/gui.config
+    export EDGEAI_GZ_GUI_CONFIG=${EDGEAI_GZ_GUI_CONFIG:-/usr/share/gz/gz-sim8/gui/gui.config}
+    if [[ ! -f $EDGEAI_GZ_GUI_CONFIG && -f /opt/ros/jazzy/opt/gz_sim_vendor/share/gz/gz-sim8/gui/gui.config ]]; then
+        export EDGEAI_GZ_GUI_CONFIG=/opt/ros/jazzy/opt/gz_sim_vendor/share/gz/gz-sim8/gui/gui.config
+    fi
 elif [[ $EDGEAI_ROS_BACKEND == pixi ]]; then
     export EDGEAI_BUILD_ROOT=${EDGEAI_BUILD_ROOT:-$HOME/.cache/edgeai-robot-build}
     export EDGEAI_RUNTIME_CACHE=${EDGEAI_NAV_CACHE:-$HOME/.cache/edgeai-open-source}

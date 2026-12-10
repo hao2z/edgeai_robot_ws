@@ -17,7 +17,11 @@
 
 长U形绕W2往返：增加 `-PointScenario u_wall`。窄U形绕O2/W1/W1b往返：增加 `-PointScenario narrow_u`。每个绕墙段只下发一个目标，不插入中间导航点。窄U形世界坐标为准备点(1.50,2.78)、墙另一侧(0.48,3.87)，再返回准备点。普通探索启动也可指定 `-Controller rpp`，仍使用SLAM，不向导航注入仿真真值。默认控制器仍为DWB。
 
-参数集中在 `src/edgeai_navigation/config/rpp_controller.yaml`。启动时由 `navigation_config.py` 组合公共 `nav2_common.yaml`、`navigation_profiles.yaml` 的场景差异和独立控制器；实际配置保存到会话 `nav2-runtime.yaml`。DWB和MPPI也通过同一入口加载各自的控制器文件。
+工作区通过 `src/vendor/nav2_regulated_pure_pursuit_controller` 覆盖 Nav2 1.3.13 的 RPP 包，
+修复稀疏路径和短搜索窗口下的路径裁剪迭代器越界。构建时同时选择该包和
+`edgeai_navigation`，运行前加载工作区安装环境；补丁不改变导航参数。
+
+参数集中在 `src/edgeai_navigation/config/rpp_controller.yaml`。启动时由 `navigation_config.py` 组合公共 `nav2_common.yaml`和独立控制器；实际配置保存到会话 `nav2-runtime.yaml`。DWB和MPPI也通过同一入口加载各自的控制器文件。
 
 初始调参采用0.3 m/s、固定前瞻0.35 m、最近路径点沿路径搜索上限0.6 m、曲率减速半径0.5 m、转弯最低调节速度0.05 m/s、接近最低速度0.04 m/s；旋转速度0.5 rad/s、角加速度0.8 rad/s²。保留RPP预测碰撞检查；不额外启用膨胀代价减速，避免窄通道中重复减速，但实际车身碰撞检查和下游碰撞监视仍生效。地图窗口与前瞻距离分开配置，本轮使用实际1.5×1.5 m窗口、5 cm分辨率。
 

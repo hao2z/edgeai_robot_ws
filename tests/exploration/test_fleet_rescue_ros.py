@@ -27,11 +27,12 @@ ROOT=Path(__file__).resolve().parents[2]
 
 class FleetRescueROS(unittest.TestCase):
     def exercise(self, fail_first=False, correction=False, fail_all=False, target_update=False, start_occupied=False,
-                 multiple=False, partial=False, missing=False, update_fallback=False, selected_only=False):
+                 multiple=False, partial=False, missing=False, update_fallback=False, selected_only=False,
+                 dynamic=False):
         # Separate participants and action/service discovery between cases.
         domain=205+sorted(unittest.defaultTestLoader.getTestCaseNames(type(self))).index(self._testMethodName)
         rclpy.init(domain_id=domain)
-        peers={r:FakeNavigation(r) for r in ('robot1','robot2')}
+        peers={r:FakeNavigation(r) for r in (('robot1','robot2','robot3') if dynamic else ('robot1','robot2'))}
         for r,n in peers.items():
             n.mode='STOPPED'
             n.follow_goal=True
@@ -44,7 +45,19 @@ class FleetRescueROS(unittest.TestCase):
                 cancel_callback=lambda _:CancelResponse.ACCEPT)
         if fail_first:
             peers['robot2'].errors=[208]*10
-        if start_occupied:peers['robot2'].plan_errors=[205]
+        if dynamic:
+            peers['robot3'].transform.transform.translation.x=2.
+            def wait_for_withdrawal(handle, arrival):
+                node=peers['robot2'];node.calls.append((time.monotonic(),handle.request.pose))
+                deadline=time.monotonic()+8.
+                while not handle.is_cancel_requested and time.monotonic()<deadline:time.sleep(.02)
+                if handle.is_cancel_requested:
+                    node.mode='STOPPED';node.sequence+=1
+                    handle.canceled()
+                else:handle.abort()
+                return NavigateToPose.Result()
+            peers['robot2'].navigate=wait_for_withdrawal
+        if start_occupied:peers['robot2'].errors=[205]
         if fail_all:
             for n in peers.values():n.errors=[208]*10
         if partial:
@@ -84,8 +97,8 @@ class FleetRescueROS(unittest.TestCase):
                     # This tests assignment/recovery, not subsecond sensor deadlines.
                     # Leave scheduling headroom while Gazebo may be running elsewhere.
                     max_data_age_s=2.,retry_tf_max_age_s=.8,
-                    wall_timeout_s=35.,alignment_enabled=correction,update_target_during_rescue=target_update,
-                    approach_selection=dict(enabled=True,angles_deg=[0],max_candidates=4,planning_timeout_s=3.))
+                    execution_timeout_s=35.,alignment_enabled=correction,update_target_during_rescue=target_update,
+                    approach_selection=dict(enabled=True,angles_deg=[0],max_candidates=4))
                 (d/'rescue-config.yaml').write_text(yaml.safe_dump(settings))
                 targets = [dict(id=1,type='normal',x=3.,y=2.,yaw=math.pi,spread_m=.01)]
                 if multiple:
@@ -94,12 +107,30 @@ class FleetRescueROS(unittest.TestCase):
                 if target_update:peers['robot2'].update_file=d/'targets.json'
                 geometry=dict(footprint=json.dumps([[-.2,-.15],[.2,-.15],[.2,.15],[-.2,.15]]),footprint_padding=.01)
                 (d/'nav2-runtime.yaml').write_text(yaml.safe_dump(dict(global_costmap=dict(global_costmap=dict(ros__parameters=geometry)))))
-                c=dict(directory=str(d),project_root=str(ROOT),joint_mapping=True,wall_timeout_s=40.,
-                    task_wall_timeout_s=dict(single_rescue=38.),task_attempts=dict(single_rescue=1),task_navigation_attempts=dict(single_rescue=3),
+                c=dict(directory=str(d),project_root=str(ROOT),joint_mapping=True,use_sim_time=False,
+                    unit_response_timeout_s=settings['unit_response_timeout_s'],execution_timeout_s=40.,
+                    task_timeout_s=dict(single_rescue=38.),task_attempts=dict(single_rescue=1),task_navigation_attempts=dict(single_rescue=3),
                     unit_worker_script=str(ROOT/'src/edgeai_mission/scripts/task_units.py'),
                     task_trees=dict(single_rescue=str(ROOT/'src/edgeai_mission/config/tasks/fleet_rescue.xml')),
                     single_rescue_assignment=dict(max_navigation_attempts=1,max_retry_rounds=1,
                         reservation_radius_m=.15,failure_cooldown_s=10.))
+                from edgeai_tasks.mission_fleet import fleet_layout
+                c['fleet']=fleet_layout(False,{'robot1':[0.,0.,0.],'robot2':[0.,-.6,0.]},list({'robot1':[0.,0.,0.],'robot2':[0.,-.6,0.]})[:2])
+                if dynamic:
+                    c['fleet']=fleet_layout(False,{r:[0.,i*.6,0.] for i,r in enumerate(peers)},list({r:[0.,i*.6,0.] for i,r in enumerate(peers)})[:2],
+                                           ['robot1','robot2'])
+                from std_msgs.msg import String
+                from rclpy.qos import QoSProfile, DurabilityPolicy
+                runtime=first.create_publisher(String,'/mission/stages/state',
+                    QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
+                enabled=set(peers)-({'robot3'} if dynamic else set())
+                def publish_membership():
+                    if dynamic and peers['robot2'].calls and 'robot2' in enabled:
+                        enabled.remove('robot2');enabled.add('robot3')
+                    runtime.publish(String(data=json.dumps(dict(session_id=d.name,
+                        robots={r:dict(enabled=r in enabled,phase='ACTIVE' if r in enabled else 'STANDBY') for r in peers}))))
+                publish_membership()
+                timer=first.create_timer(.1,publish_membership)
                 if multiple:
                     c['required_targets'] = [dict(id=t['id'], type=t['type']) for t in targets]
                     settings['dwell_s'] = .8
@@ -119,7 +150,7 @@ class FleetRescueROS(unittest.TestCase):
                         '-p','task_name:=single_rescue','-r','/mission/tasks/single_rescue/execute:='+action],stdout=log,stderr=log,
                         env=dict(os.environ,ROS_DOMAIN_ID=str(domain)))
                     client=ActionClient(first,ExecuteTask,action)
-                    self.assertTrue(client.wait_for_server(timeout_sec=8.))
+                    self.assertTrue(client.wait_for_server(timeout_sec=8.), (d/'executor.log').read_text())
                     def wait(future):
                         end=time.monotonic()+42.
                         while not future.done() and time.monotonic()<end:time.sleep(.02)
@@ -161,7 +192,7 @@ class FleetRescueROS(unittest.TestCase):
                             self.assertLess(abs(peers['robot1'].calls[0][0]-peers['robot2'].calls[0][0]), .8)
                     else:
                         result=json.loads((d/'rescue-result.json').read_text())
-                        robot='robot1' if fail_first or update_fallback else 'robot2'
+                        robot='robot3' if dynamic else 'robot1' if fail_first or update_fallback else 'robot2'
                         self.assertEqual(result['robot'],robot,evidence)
                         self.assertEqual(result['success_evidence']['robots'][0]['robot'],robot)
                         self.assertEqual(len(history['failures']),1 if fail_first or update_fallback else 0,evidence)
@@ -176,7 +207,11 @@ class FleetRescueROS(unittest.TestCase):
                             self.assertAlmostEqual(old_goal.x, 3.0 - offset)
                             self.assertAlmostEqual(new_goal.x, 2.7 - offset)
                             self.assertAlmostEqual(new_goal.y, 2.0)
-                        if start_occupied:self.assertIn('RESCUE_APPROACH_START_OCCUPIED',evidence)
+                        if start_occupied:self.assertIn('error=205',evidence)
+                        if dynamic:
+                            self.assertEqual({a['robot'] for a in history['assignments']},{'robot2','robot3'})
+                            self.assertEqual(len(history['failures']),0)
+                            self.assertIn('robot_disabled',evidence)
         finally:
             if process and process.poll() is None:process.terminate();process.wait(timeout=20.)
             executor.shutdown();thread.join(timeout=5.)
@@ -184,13 +219,14 @@ class FleetRescueROS(unittest.TestCase):
             rclpy.shutdown()
 
     def test_nearer_robot2_rescues_and_uses_its_own_pose(self):self.exercise()
+    def test_withdraw_robot2_enable_robot3_during_navigation(self):self.exercise(dynamic=True)
     def test_failed_robot2_falls_back_to_robot1(self):self.exercise(fail_first=True)
     def test_robot2_uses_existing_s1_final_heading_correction(self):self.exercise(correction=True)
     def test_both_fail_without_false_success_or_unbounded_retry(self):self.exercise(fail_all=True)
     def test_target_update_reassigns_without_charging_failure(self):self.exercise(target_update=True)
     def test_target_update_allows_fallback_when_assigned_robot_stays_busy(self):
         self.exercise(target_update=True, update_fallback=True)
-    def test_preplan_start_occupied_still_dispatches_nav2_recovery(self):self.exercise(start_occupied=True)
+    def test_start_occupied_still_dispatches_nav2_recovery(self):self.exercise(start_occupied=True)
     def test_distinct_targets_dispatched_to_both_robots(self):self.exercise(multiple=True)
     def test_only_requested_target_is_dispatched(self):self.exercise(multiple=True,selected_only=True)
     def test_unreachable_target_does_not_prevent_cooperative_handoff(self):self.exercise(multiple=True, partial=True)

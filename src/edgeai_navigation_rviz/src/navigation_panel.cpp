@@ -21,6 +21,7 @@
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include "simulation_rate.hpp"
 
 namespace edgeai_navigation_rviz
 {
@@ -36,6 +37,11 @@ public:
       if (!families.empty()) {setFont(QFont(families.first(), 10));}
     }
     auto *layout = new QVBoxLayout(this);
+    simulation_rate_ = new QLabel(this);
+    simulation_rate_->setStyleSheet("font-weight:bold;");
+    simulation_rate_->setText(displayText("仿真倍率 · 等待时钟", "Simulation speed · waiting for clock"));
+    simulation_rate_->hide();  // Not shown in real-robot sessions.
+    layout->addWidget(simulation_rate_);
     layout->addWidget(new QLabel(displayText("机器人 1 控制", "Robot 1 control"), this));
     auto *controls = new QHBoxLayout();
     auto *manual = new QPushButton(displayText("手动接管", "Manual control"), this);
@@ -89,6 +95,7 @@ public:
     layout->addWidget(legend_);
     timer_ = new QTimer(this);
     connect(timer_, &QTimer::timeout, this, [this]() {
+      updateSimulationRate();
       heading_toggle_->setEnabled(heading_client_ && heading_client_->service_is_ready());
       // Keep Qt/OGRE producing damage while stationary under WSLg/Xwayland.
       // This never raises, moves or restores a hidden/minimized window.
@@ -140,6 +147,7 @@ public:
     });
     auto abstraction = getDisplayContext()->getRosNodeAbstraction().lock();
     if (!abstraction) {status_->setText("RViz ROS node unavailable"); return;}
+    simulation_clock_ = abstraction->get_raw_node()->get_clock();
     mode_client_ = abstraction->get_raw_node()->create_client<std_srvs::srv::SetBool>(
       "/robot1/navigation_authority/set_manual");
     stop_client_ = abstraction->get_raw_node()->create_client<std_srvs::srv::Trigger>(
@@ -157,11 +165,40 @@ public:
   }
 
 private:
+  void updateSimulationRate()
+  {
+    if (!simulation_clock_) {return;}
+    const bool simulated = simulation_clock_->get_clock_type() == RCL_ROS_TIME &&
+      simulation_clock_->ros_time_is_active();
+    simulation_rate_->setVisible(simulated);
+    if (!simulated) {rate_estimator_ = SimulationRate{}; return;}
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (wall-last_rate_sample_ < 1.) {return;}
+    last_rate_sample_ = wall;
+    const double sim = simulation_clock_->now().seconds();
+    if (sim != last_sim_time_) {last_clock_advance_ = wall; last_sim_time_ = sim;}
+    const auto rate = rate_estimator_.sample(wall, sim);
+    QString text = displayText("仿真倍率 · 正在采样", "Simulation speed · collecting samples");
+    if (rate) {
+      text = displayText("仿真倍率 · %1x", "Simulation speed · %1x").arg(*rate, 0, 'f', 2);
+      text += wall-last_clock_advance_ > 2. ?
+        displayText(" · 已暂停或时钟未更新", " · paused or clock not updating") :
+        displayText(" · 近10秒平均", " · ~10 s average");
+    } else if (sim == 0.) {
+      text = displayText("仿真倍率 · 等待时钟", "Simulation speed · waiting for clock");
+    }
+    simulation_rate_->setText(text);
+  }
+
   static QString displayText(const char *chinese, const char *english)
   {
     return QString::fromUtf8(qgetenv("EDGEAI_LANGUAGE") == "en" ? english : chinese);
   }
   QLabel *status_;
+  QLabel *simulation_rate_;
+  rclcpp::Clock::SharedPtr simulation_clock_;
+  SimulationRate rate_estimator_;
+  double last_rate_sample_ = 0., last_clock_advance_ = 0., last_sim_time_ = 0.;
   QTextBrowser *view_;
   QTextBrowser *details_;
   QTextBrowser *legend_;

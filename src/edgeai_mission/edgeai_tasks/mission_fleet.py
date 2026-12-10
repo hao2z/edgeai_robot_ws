@@ -3,22 +3,30 @@ import math
 from edgeai_tasks.cooperative_policy import compose,relative
 
 
-def fleet_layout(joint_mapping,cooperative,relative_pose):
-    robots={'robot1':dict(namespace='robot1',base_frame='robot1/base_footprint',odom_frame='robot1/odom',initial_relative_pose=[0.,0.,0.]),
-            'robot2':dict(namespace='robot2',base_frame='robot2/base_footprint',odom_frame='robot2/odom',
-                          initial_relative_pose=list(relative_pose))}
-    localized=['robot1','robot2'] if joint_mapping or cooperative else ['robot1']
-    mappers=['robot1','robot2'] if joint_mapping else ['robot1']
-    return dict(robots=robots,mapping_robots=mappers,localization_robots=localized,
+def fleet_layout(cooperative, spawn_priors, mapping_robots, rescue_robots=None, search_robots=None):
+    """Membership and rough starts come from the selected robot manifest."""
+    localized=list(spawn_priors)
+    if not localized or not isinstance(mapping_robots,list):
+        raise ValueError('mapping_robots must explicitly list robot names')
+    robots={r:dict(namespace=r,base_frame=r+'/base_footprint',odom_frame=r+'/odom',
+                   initial_relative_pose=list(prior)) for r,prior in spawn_priors.items()}
+    mappers=list(mapping_robots)
+    searchers=list(mappers if search_robots is None else search_robots)
+    rescuers=list(localized if rescue_robots is None else rescue_robots)
+    if not rescuers or len(set(rescuers))!=len(rescuers) or not set(rescuers)<=set(localized):
+        raise ValueError('rescue_robots must be a nonempty unique subset of the configured fleet')
+    if not searchers or len(set(searchers))!=len(searchers) or not set(searchers)<=set(localized):
+        raise ValueError('search_robots must be a nonempty unique subset of the configured fleet')
+    result=dict(robots=robots,mapping_robots=mappers,search_robots=searchers,localization_robots=localized,
+                rescue_robots=rescuers,
                 running_navigation_robots=list(mappers),
-                task_robots=dict(single_rescue=list(localized),cooperative_rescue=['robot1','robot2'] if cooperative else []))
+                task_robots=dict(find_targets=searchers,single_rescue=list(rescuers),cooperative_rescue=list(rescuers) if cooperative else []))
+    validate_fleet(result)
+    return result
 
 
-def configured_fleet(mission,relative_pose):
-    """Normalize earlier runtime snapshots at the configuration boundary only."""
-    fleet=mission.get('fleet')
-    if fleet is None:
-        fleet=fleet_layout(mission.get('joint_mapping',False),mission.get('cooperative',False),relative_pose)
+def configured_fleet(mission):
+    fleet=mission['fleet']
     validate_fleet(fleet)
     return fleet
 
@@ -32,8 +40,9 @@ def validate_fleet(fleet):
         raise ValueError('Running navigation robots must participate in localization')
     if any(not set(group)<=set(localized) for group in fleet['task_robots'].values()):
         raise ValueError('Task robot is not included in localization')
-    if len(fleet['task_robots'].get('cooperative_rescue',[])) not in (0,2):
-        raise ValueError('Cooperative rescue requires two localized robots')
+    cooperative=fleet['task_robots'].get('cooperative_rescue',[])
+    if cooperative and (len(set(cooperative)) != len(cooperative) or len(cooperative)<2):
+        raise ValueError('Cooperative rescue requires at least two eligible localized robots')
     for robot in localized:
         pose=robots[robot]['initial_relative_pose']
         if len(pose)!=3 or not all(math.isfinite(v) for v in pose):raise ValueError('Invalid relative pose')
@@ -49,8 +58,6 @@ def localization_priors(fleet,map_poses,odom_poses,reference=None):
         else:
             if reference is None:raise ValueError('Initial fleet reference missing for '+robot)
             initial_odom=reference.get('initial_odoms',{}).get(robot)
-            # Read previously recorded two-robot sessions too.
-            if initial_odom is None and robot=='robot2':initial_odom=reference.get('initial_odom2')
             if initial_odom is None:raise ValueError('Initial odometry reference missing for '+robot)
             poses[robot]=compose(compose(reference['mapping_start_pose'],
                 fleet['robots'][robot]['initial_relative_pose']),relative(initial_odom,odom_poses[robot]))

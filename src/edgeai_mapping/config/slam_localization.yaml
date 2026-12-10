@@ -1,0 +1,20 @@
+mode: localization
+use_lifecycle_manager: true
+use_map_saver: false
+enable_interactive_mode: false
+solver_plugin: solver_plugins::CeresSolver
+ceres_linear_solver: SPARSE_NORMAL_CHOLESKY
+ceres_preconditioner: SCHUR_JACOBI
+use_scan_matching: true
+do_loop_closing: false
+max_laser_range: 12.0
+minimum_time_interval: 0.2
+minimum_travel_distance: 0.05
+minimum_travel_heading: 0.05
+check_min_dist_and_heading_precisely: true
+scan_buffer_size: 5
+scan_buffer_maximum_scan_distance: 2.0
+transform_publish_period: 0.05
+transform_timeout: 0.2
+restamp_tf: false
+map_update_interval: 1.0  # Bounds lifecycle thread join time. Private grid is lazy.

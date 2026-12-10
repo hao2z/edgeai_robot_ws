@@ -222,7 +222,9 @@ class NavigationAuthority(Node):
     def set_manual(self, request, response):
         # Task coordinators and manual tests share the same execution gate.
         self.change_mode('MANUAL' if request.data else 'STOPPED')
-        response.success, response.message = True, 'Mode requested; inspect '+self.get_namespace().rstrip('/')+'/navigation_authority/state for completion'
+        response.success, response.message = True, json.dumps(dict(
+            command_sequence=self.command_sequence, mode=self.policy.mode,
+            phase=self.policy.phase))
         return response
 
     def stop(self, request, response):

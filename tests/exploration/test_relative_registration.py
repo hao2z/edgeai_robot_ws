@@ -206,6 +206,7 @@ class NodeLifecycleTests(unittest.TestCase):
         n.latest = {}
         n.publisher = Mock()
         n.report_path = None
+        n.processing_timer=Mock();n.scan_subscriptions=[];n.listener=Mock();n.buffer=Mock()
         n.get_clock = lambda: types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=10**10))
         n.get_logger = Mock()
         n.publish(dict(accepted=False, reason='waiting_for_scans', state='waiting'))
@@ -277,13 +278,14 @@ class NodeLifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'stale'):
             n.sample(scan, 1)
 
-    def test_config_file_accepts_integrated_and_nested_layouts(self):
+    def test_config_file_accepts_current_layout_and_rejects_obsolete_layout(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'config.yaml'
             path.write_text('initialization:\n  processing_hz: 1.0\n  initial_relative_pose: [0.0, -0.6, 0.0]\n')
             self.assertEqual(self.module.config_defaults(path)['processing_hz'], 1.)
             path.write_text('joint_mapping:\n  initial_relative_pose: [0.0, -0.6, 0.0]\n  initializer:\n    timeout_s: 12.0\n')
-            self.assertEqual(self.module.config_defaults(path)['timeout_s'], 12.)
+            with self.assertRaisesRegex(ValueError,'Expected initialization'):
+                self.module.config_defaults(path)
             path.write_text('initialization:\n  processing_typo: 1.0\n')
             with self.assertRaisesRegex(ValueError, 'Unknown'):
                 self.module.config_defaults(path)

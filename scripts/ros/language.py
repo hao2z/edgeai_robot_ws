@@ -9,7 +9,6 @@ ALIASES = {'zh': 'zh', 'zh-cn': 'zh', 'zh-hans': 'zh', 'en': 'en', 'en-us': 'en'
 TEXT = {
     '机器人1': 'Robot 1', '机器人2': 'Robot 2',
     '开始任务：': 'Starting task: ', '开始阶段：': 'Starting stage: ',
-    '预规划失败，交由导航行为树选路并恢复': 'Preplanning failed. Nav2 will plan and recover during navigation.',
     '双车车身重叠，尝试让对方短距脱困': 'Robot footprints overlap. Trying a short escape with the peer.',
     ' 秒后重试：': ' s before retry: ', '任务暂停，等待人工处理：': 'Mission paused for operator: ',
     '成功': 'Succeeded', '失败': 'Failed', '成功：': 'Succeeded: ', '失败：': 'Failed: ',
@@ -47,6 +46,8 @@ TEXT = {
 # Translate only the operator-facing projection. Raw logs and JSON evidence
 # retain their original strings, event identifiers, coordinates and timestamps.
 TEXT.update({
+    '定位节点已激活': 'Localization node active',
+    '定位位姿图已保存': 'Localization pose graph saved',
     '汇总双方导航结果': 'Collect navigation results', '检查让路进展': 'Check yielding progress',
     '检查前沿更新': 'Check frontier updates',
     '分配救援机器人及停车点': 'Assign rescue robot and parking',
@@ -54,7 +55,7 @@ TEXT.update({
     '诊断空闲车阻挡': 'Diagnose idle peer obstruction', '选择让路位置': 'Select yielding pose',
     '派发让路导航': 'Dispatch yielding navigation', '分配前沿目标': 'Assign frontier goals',
     '检查探索完成条件': 'Check exploration completion',
-    '双机协同探索': 'Cooperative exploration', '搜寻全部救援目标': 'Find all rescue targets', '单目标救援': 'Single-target rescue',
+    '双机协同探索': 'Cooperative exploration', '车队协同探索': 'Cooperative exploration', '搜寻全部救援目标': 'Find all rescue targets', '单目标救援': 'Single-target rescue',
     '协作目标救援': 'Cooperative-target rescue', '取得导航控制权': 'Acquire navigation control',
     '已结束，未定位目标': 'Finished with unlocalized targets', '记录搜寻结果': 'Record search result',
     '检查已定位目标': 'Check localized target', '搜寻缺失目标': 'Search for missing target',
@@ -83,6 +84,8 @@ TEXT.update({
     '等待单目标救援完成': 'Waiting for single-target rescue', '准备共享地图交接': 'Preparing shared-map handover',
     '开始共享地图交接': 'Starting shared-map handover', '等待导航组件激活': 'Waiting for navigation activation',
     '双机导航已就绪': 'Both robots ready for navigation', '正在校准双机定位': 'Calibrating localization',
+    '车队导航已就绪': 'Fleet ready for navigation', '正在校准车队定位': 'Calibrating fleet localization',
+    '车队定位已通过': 'Fleet localization verified',
     '双机定位已通过': 'Both robots localized', '已选定双机停车点': 'Parking poses selected',
     '候选停车点不可达': 'Candidate parking pose unreachable', '候选路径被对方车身阻挡': 'Candidate path blocked by peer footprint',
     '开始检查双机救援停留': 'Checking cooperative rescue dwell', '重新调整双机救援位姿': 'Repairing cooperative rescue poses',

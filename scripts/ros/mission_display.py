@@ -2,7 +2,7 @@
 from language import localize
 
 TASK_ALIASES = {'s1': 'single_rescue', 'c1': 'cooperative_rescue'}
-TASKS = dict(explore='双机协同探索', find_targets='搜寻全部救援目标', single_rescue='单目标救援', cooperative_rescue='协作目标救援', fleet_rescue='联合救援调度')
+TASKS = dict(explore='车队协同探索', find_targets='搜寻全部救援目标', single_rescue='单目标救援', cooperative_rescue='协作目标救援', fleet_rescue='联合救援调度')
 UNITS = dict(
     poll='汇总双方导航结果', refresh_frontier_goals='检查前沿更新',
     poll_yield='检查让路进展', diagnose_blockage='诊断空闲车阻挡',
@@ -15,8 +15,7 @@ UNITS = dict(
     inside_rescue_region='核对救援范围', check_rescue='检查救援条件与停留时间',
     correct='微调救援位姿', handover='切换共享地图', wait_navigation_ready='等待双机导航就绪',
     localize='激光定位', activate_localization='启动共享地图与双车定位', reset_localization='重置失败的定位启动',
-    prepare_target='核对协作目标位置', select_parking='选择双机停车点',
-    select_parking_locked='重新选择未到位车辆的停车点', record_success='记录任务成功',
+    record_success='记录任务成功',
     quiesce='结束探索动作', save_map='保存地图', mapping_supplement='补充建图',
     cancel_navigation='取消导航', cancel_all_navigation='取消双机导航', record_search_result='记录搜寻结果')
 PHASES = dict(

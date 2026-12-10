@@ -1,8 +1,8 @@
 # 普通手动点/换位；参数覆盖公共控制器、规划器和到点检查器。
 require_heading: false
-allow_reverse: true
-# RPP 起步偏差超过约 90° 时对齐行进方向；false 直接跟踪路径。到点只检查位置。
-align_start_with_shim: true
-controller: {}  # 可用 angular_dist_threshold 覆盖起步阈值，单位 rad
+controller: {}
 planner: {}
+shim:
+  rotate_to_goal_heading: false
+  use_path_orientations: false
 goal_checker: {}

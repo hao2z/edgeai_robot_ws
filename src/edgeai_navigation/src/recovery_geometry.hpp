@@ -15,7 +15,6 @@ namespace edgeai_navigation
 struct RecoveryPose {double x, y, yaw;};
 using Polygon = std::vector<geometry_msgs::msg::Point>;
 struct RecoveryMotion {std::string kind; double amount;};
-inline constexpr double kMaxOccupiedEscapeDistance = .20;
 
 inline Polygon transformed(const Polygon & body, RecoveryPose pose)
 {
@@ -170,12 +169,12 @@ inline bool occupiedEscapeFree(nav2_costmap_2d::Costmap2D & map,
   const RecoveryMotion & motion, const OccupancyOverlap & allowed,
   const OccupancyOverlap * original_actual = nullptr)
 {
-  if (motion.kind == "spin" || actual.size() < 3 || !allowed.valid) {return false;}
+  if (actual.size() < 3 || !allowed.valid) {return false;}
   const auto actual_allowed = original_actual ? *original_actual : occupiedOverlap(map, actual, pose);
   if (!actual_allowed.valid) {return false;}
   // The escape is bounded by its commanded distance. Allow occupied cells
   // along the sweep and judge the improvement at the endpoint.
-  const int steps = std::max(1, static_cast<int>(std::ceil(motion.amount / .005)));
+  const int steps = std::max(1, static_cast<int>(std::ceil(std::abs(motion.amount) / (motion.kind == "spin" ? .025 : .005))));
   for (int i = 0; i <= steps; ++i) {
     const auto sample = advanced(pose, motion, static_cast<double>(i) / steps);
     const auto physical = occupiedOverlap(map, actual, sample);

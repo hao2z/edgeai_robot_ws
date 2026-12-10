@@ -65,6 +65,7 @@ case "${1:-status}" in
         nohup "$server" --model "$weights" --alias edgeai-qwen3 \
             --host "$listen_address" --port "$port" --ctx-size 16384 --parallel 1 "${auth[@]}" \
             --n-gpu-layers 99 --flash-attn on --threads 4 --reasoning-budget -1 \
+            --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0 \
             </dev/null >"$log" 2>&1 9>&- &
         pid=$!
         ticks=$(awk '{print $22}' "/proc/$pid/stat")

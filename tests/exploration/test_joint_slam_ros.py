@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import time
@@ -17,11 +18,14 @@ import unittest
 import rclpy
 from ament_index_python.packages import get_package_prefix
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
-from lifecycle_msgs.msg import Transition
-from lifecycle_msgs.srv import ChangeState
+from lifecycle_msgs.msg import State, Transition
+from lifecycle_msgs.srv import ChangeState, GetState
 from nav_msgs.msg import OccupancyGrid
+from nav2_msgs.srv import ManageLifecycleNodes
+from rosgraph_msgs.msg import Clock
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
+from slam_toolbox.srv import SerializePoseGraph
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_msgs.msg import TFMessage
@@ -58,6 +62,12 @@ class JointSlamROS(unittest.TestCase):
         log_path = Path(self.directory.name) / 'backend.log'
         self.log = log_path.open('w+')
         self.addCleanup(self.log.close)
+        three = self._testMethodName in ('test_three_scanners_share_one_graph',
+                                         'test_three_robot_graph_handover')
+        if three:
+            self.mounts=(*self.mounts,(.16,.0,0.))
+            self.local=(*self.local,(-1.,.6,.1))
+        robots=tuple(f'robot{i+1}' for i in range(len(self.local)))
         params = {
             'use_sim_time': False, 'use_lifecycle_manager': False,
             'transform_publish_period': 0.0, 'enable_interactive_mode': False,
@@ -73,9 +83,9 @@ class JointSlamROS(unittest.TestCase):
             'joint_tf_publish_period_s': 0.02, 'joint_scan_max_age_s': 3.0,
             'joint_tf_wait_s': 0.2, 'joint_scan_queue_size': 3,
             'max_laser_range': 12.0, 'resolution': 0.05,
-            'do_loop_closing': True,
+            'do_loop_closing': True, 'mapping_robot_count':len(robots),
         }
-        for robot in ('robot1', 'robot2'):
+        for robot in robots:
             params.update({f'{robot}_base_frame': f'{robot}/base_footprint',
                            f'{robot}_odom_frame': f'{robot}/odom',
                            f'{robot}_sensor_frame': f'{robot}/lidar_link',
@@ -94,11 +104,11 @@ class JointSlamROS(unittest.TestCase):
         self.node.create_subscription(String, '/slam_toolbox/anchor_graph', self.on_graph, latched)
         self.node.create_subscription(OccupancyGrid, '/map', lambda m: setattr(self, 'grid', m), latched)
         self.node.create_subscription(TFMessage, '/tf', self.on_tf, 100)
-        for robot in ('robot1', 'robot2'):
+        for robot in robots:
             self.node.create_subscription(PoseWithCovarianceStamped, f'/{robot}/slam_pose',
                 lambda m, robot=robot: self.poses.__setitem__(robot, m), 5)
         self.scans = [self.node.create_publisher(LaserScan, f'/robot{i}/scan_slam', qos_profile_sensor_data)
-                      for i in (1, 2)]
+                      for i in range(1,len(robots)+1)]
         self.align_pub = self.node.create_publisher(String, '/joint_mapping/alignment', latched)
         self.static = StaticTransformBroadcaster(self.node)
         self.dynamic = TransformBroadcaster(self.node)
@@ -107,6 +117,10 @@ class JointSlamROS(unittest.TestCase):
         # Deliberately publish alignment BEFORE configure: test transient latch.
         self.align_pub.publish(String(data=json.dumps(
             {'accepted': True, 'odom1_from_odom2': self.alignment})))
+        if three:
+            self.third_align_pub=self.node.create_publisher(String,'/joint_mapping/alignment/robot3',latched)
+            self.third_align_pub.publish(String(data=json.dumps(
+                {'accepted':True,'odom1_from_odom2':self.alignment})))
         self.process = subprocess.Popen([str(executable), '--ros-args', '--params-file', str(parameter_path)],
                                         stdout=self.log, stderr=subprocess.STDOUT)
         self.addCleanup(self.stop_backend)
@@ -216,6 +230,153 @@ class JointSlamROS(unittest.TestCase):
         self.assertAlmostEqual(actual[1], expected[1], places=places)
         self.assertAlmostEqual(math.atan2(math.sin(actual[2]-expected[2]),
                                         math.cos(actual[2]-expected[2])), 0., places=places)
+
+    def test_frozen_joint_graph_handover(self):
+        self.check_frozen_graph_handover(mapping_robots=2)
+
+    def test_second_robot_can_localize_on_single_robot_graph(self):
+        self.check_frozen_graph_handover(mapping_robots=1)
+
+    def test_three_robot_graph_handover(self):
+        self.check_frozen_graph_handover(mapping_robots=3)
+
+    def check_frozen_graph_handover(self, mapping_robots):
+        directory = Path(self.directory.name)
+        seeds = {f'robot{index+1}': (pose if index==0 else compose(self.alignment,pose))
+                 for index,pose in enumerate(self.local)}
+        for index in range(mapping_robots):
+            x,y,heading = self.local[index]
+            for dx in (0., .18, .38, .60):
+                self.send_accepted(index,local=(x+dx,y,heading))
+        if mapping_robots>1:
+            future = self.finalize.call_async(Trigger.Request())
+            self.wait(future.done,'freeze mapping')
+            self.assertTrue(future.result().success,future.result().message)
+        self.wait(lambda:self.grid is not None and self.grid.info.width>0,'nonempty mapping grid')
+        save = self.node.create_client(SerializePoseGraph,'/slam_toolbox/serialize_map')
+        self.wait(save.service_is_ready,'graph serialization service')
+        future = save.call_async(SerializePoseGraph.Request(filename=str(directory/'localization-graph')))
+        self.wait(future.done,'graph serialization')
+        self.assertEqual(future.result().result,SerializePoseGraph.Response.RESULT_SUCCESS)
+        result = subprocess.run(['ros2','run','nav2_map_server','map_saver_cli','-f',
+            str(directory/'cooperative-map'),'--ros-args','-p','save_map_timeout:=6.0'],
+            capture_output=True,text=True,timeout=12)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.transition(Transition.TRANSITION_DEACTIVATE)
+        self.transition(Transition.TRANSITION_CLEANUP)
+        self.transforms.clear()
+        self.grid = None
+
+        (directory/'slam-localization-seeds.json').write_text(json.dumps(seeds))
+        for robot in seeds:
+            folder = directory if robot=='robot1' else directory/robot
+            folder.mkdir(exist_ok=True)
+            (folder/'nav2-runtime.yaml').write_text(yaml.safe_dump({'amcl':{'ros__parameters':{
+                'odom_frame_id':f'{robot}/odom','base_frame_id':f'{robot}/base_footprint',
+                'scan_topic':'scan'}}}))
+        self.scans = [self.node.create_publisher(LaserScan,f'/{robot}/scan',qos_profile_sensor_data)
+                      for robot in seeds]
+        clock = self.node.create_publisher(Clock,'/clock',10)
+        estimates = {}
+        def listen(robot):
+            return self.node.create_subscription(PoseWithCovarianceStamped,f'/{robot}/localization_pose',
+                lambda m: estimates.__setitem__(robot,m.pose),
+                QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        listeners = [listen(robot) for robot in seeds]
+        with (directory/'localization.log').open('w+') as log:
+            launch = subprocess.Popen(['ros2','launch','edgeai_navigation','fleet_localization.launch.py',
+                'directory:='+str(directory),'localization_backend:=slam',
+                'robots:='+','.join(seeds),'reused_navigation:='+','.join(seeds)],
+                stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+            try:
+                # Keep supplying clock, laser and wheel TF while the real managers start.
+                active_by = time.monotonic()+14
+                while time.monotonic()<active_by:
+                    clock.publish(Clock(clock=self.node.get_clock().now().to_msg()))
+                    for index in range(len(seeds)):self.sample(index)
+                    self.spin(.08)
+                    if len(estimates)==len(seeds) and self.grid is not None and len(self.map_transforms())>=len(seeds):
+                        break
+                self.assertEqual(set(estimates),set(seeds))
+                for robot, p in estimates.items():
+                    x,y,heading = seeds[robot]
+                    self.assertLess(math.hypot(p.pose.position.x-x,p.pose.position.y-y),.15)
+                    self.assertLess(abs(yaw(p.pose.orientation)-heading),.15)
+                self.assertIsNotNone(self.grid)
+                self.assertEqual(self.grid.header.frame_id,'map')
+                self.assertEqual({tf.child_frame_id for tf in self.map_transforms()},
+                                 {f'{robot}/odom' for robot in seeds})
+                for sub in listeners:self.node.destroy_subscription(sub)
+                estimates.clear()
+                for robot in seeds:listen(robot)
+                self.wait(lambda:len(estimates)==len(seeds),'cached localization poses for late rescue subscribers')
+                self.spin(5.)
+                log.seek(0)
+                evidence = log.read()
+                self.assertEqual(evidence.count('Server slam_localization connected with bond'),len(seeds),evidence)
+                self.assertNotIn('Failed to bring up',evidence)
+                self.assertNotIn('process has died',evidence)
+                publishers = self.node.get_publishers_info_by_topic('/map')
+                self.assertEqual([p.node_name for p in publishers], ['map_server'])
+                # A failed startup is retried through RESET/STARTUP by the mission.
+                managers = {robot:self.node.create_client(ManageLifecycleNodes,
+                    f'/{robot}/localization_manager/manage_nodes') for robot in seeds}
+                def finish_transition(future,description):
+                    deadline = time.monotonic() + 8
+                    while not future.done() and time.monotonic() < deadline:
+                        clock.publish(Clock(clock=self.node.get_clock().now().to_msg()))
+                        for index in range(len(seeds)):
+                            self.sample(index)
+                        self.spin(.08)
+                    self.assertTrue(future.done(),description)
+                    self.assertTrue(future.result().success,description)
+
+                for command in (ManageLifecycleNodes.Request.RESET,
+                                ManageLifecycleNodes.Request.STARTUP):
+                    for robot,manager in managers.items():
+                        self.wait(manager.service_is_ready, 'restart lifecycle manager')
+                        future = manager.call_async(ManageLifecycleNodes.Request(command=command))
+                        finish_transition(future,f'{robot} lifecycle command {command}')
+                    if command==ManageLifecycleNodes.Request.RESET:
+                        estimates.clear()
+                active_by = time.monotonic()+10
+                while len(estimates)<len(seeds) and time.monotonic()<active_by:
+                    clock.publish(Clock(clock=self.node.get_clock().now().to_msg()))
+                    for index in range(len(seeds)):self.sample(index)
+                    self.spin(.08)
+                self.assertEqual(set(estimates),set(seeds))
+                for robot in reversed(seeds):
+                    manager = managers[robot]
+                    self.wait(manager.service_is_ready,'localization lifecycle manager')
+                    future = manager.call_async(ManageLifecycleNodes.Request(
+                        command=ManageLifecycleNodes.Request.SHUTDOWN))
+                    finish_transition(future,f'{robot} lifecycle shutdown')
+                    state = self.node.create_client(GetState,f'/{robot}/slam_localization/get_state')
+                    self.wait(state.service_is_ready,'localizer lifecycle state')
+                    future = state.call_async(GetState.Request())
+                    self.wait(future.done,'localizer finalized state')
+                    self.assertEqual(future.result().current_state.id,State.PRIMARY_STATE_FINALIZED)
+            except Exception:
+                log.seek(0)
+                print(log.read())
+                raise
+            finally:
+                launch.send_signal(signal.SIGINT)
+                launch.wait(timeout=12)
+
+    def test_three_scanners_share_one_graph(self):
+        self.wait(lambda: all(p.get_subscription_count() for p in self.scans), 'three scan subscriptions')
+        for index in (0,1,2,0,1,2):
+            self.send_accepted(index)
+        robots={'robot1','robot2','robot3'}
+        self.wait(lambda: {node['robot_id'] for node in self.graph['nodes']}==robots,
+                  'three scan chains in the common graph')
+        self.wait(lambda: {tf.child_frame_id for tf in self.map_transforms()}=={r+'/odom' for r in robots},
+                  'three independent map-to-odom transforms')
+        self.assertGreater(self.status['cross_robot_edges'],0)
+        result=self.finalize.call_async(Trigger.Request())
+        self.wait(result.done,'three-mapper finalization')
+        self.assertTrue(result.result().success)
 
     def test_joint_graph_transforms_finalize_and_lifecycle(self):
         self.assertEqual(self.status['nodes'], 0)

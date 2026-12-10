@@ -196,6 +196,8 @@ class JointInitializerROS(unittest.TestCase):
         report_mtime = self.report_path.stat().st_mtime_ns
         # Make saved packets stale, then repeatedly replay their original stamps.
         self.spin(1.8)
+        self.wait(lambda: all(p.get_subscription_count() == 0 for p in self.scans),
+                  'initializer releases scan inputs after confirmation', 5.)
         record_count = len(self.records)
         for _ in range(10):
             for publisher, scan in zip(self.scans, self.last_scans):

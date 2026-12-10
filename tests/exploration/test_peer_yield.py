@@ -5,12 +5,28 @@ import sys
 import time
 from types import SimpleNamespace as S
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'src/edgeai_navigation'))
 from edgeai_nav.peer_yield import PeerYieldUnit
 
 
 class PeerYieldTests(unittest.TestCase):
+    def test_unknown_corridor_does_not_hide_peer_blockage(self):
+        unit, node, _, _ = self.make_unit()
+        # A frontier endpoint and the corridor are still unknown, not occupied.
+        node.map.data = [-1 if 18 <= y <= 22 else value
+                         for y in range(40) for value in node.map.data[y*50:(y+1)*50]]
+        unit.diagnose([dict(robot='robot1', goal=[4.45, 2.05, 0.])])
+        self.assertEqual(unit.context['peer'], 'robot2')
+        node.c['yielding']['yield_allow_unknown'] = False
+        with self.assertRaisesRegex(RuntimeError, 'No confirmed'):
+            unit.diagnose([dict(robot='robot1', goal=[4.45, 2.05, 0.])])
+        node.c['yielding']['yield_allow_unknown'] = True
+        node.map.data[20*50+44] = 100
+        with self.assertRaisesRegex(RuntimeError, 'No confirmed'):
+            unit.diagnose([dict(robot='robot1', goal=[4.45, 2.05, 0.])])
+
     def make_unit(self):
         grid = S(info=S(resolution=.1,width=50,height=40,
             origin=S(position=S(x=0.,y=0.),orientation=S(x=0.,y=0.,z=0.,w=1.))),
@@ -23,7 +39,7 @@ class PeerYieldTests(unittest.TestCase):
         twist=S(linear=S(x=0.,y=0.),angular=S(z=0.))
         odom=S(header=S(stamp=S(sec=1,nanosec=0)),twist=S(twist=twist))
         events=[]
-        n=S(c=dict(yielding=settings,max_data_age_s=.5),map=grid,odom={r:odom for r in poses},
+        n=S(robots=tuple(poses),c=dict(yielding=settings,max_data_age_s=.5),map=grid,odom={r:odom for r in poses},
             states={r:dict(phase='IDLE') for r in poses},handles=[],footprint=[[-.1,-.1],[.1,-.1],[.1,.1],[-.1,.1]])
         n.now=lambda:1.;n.check_owner=lambda:None;n.begin_yield=lambda peer:None
         n.tf_pose=lambda frame:list(poses['robot2' if frame.startswith('robot2/') else 'robot1'])
@@ -48,7 +64,9 @@ class PeerYieldTests(unittest.TestCase):
 
     def test_active_peer_cannot_be_ordered_to_yield(self):
         u,n,_,_=self.make_unit();n.states['robot2']['phase']='NAVIGATING'
-        with self.assertRaisesRegex(RuntimeError,'No confirmed'):u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
+        u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
+        self.assertEqual(u.context['peer'],'robot2')
+        with self.assertRaisesRegex(RuntimeError,'idle peer'):u.select()
 
     def test_stopped_active_requester_can_request_idle_peer_yield(self):
         u,n,_,_=self.make_unit();n.states['robot1']['phase']='ACTIVE'
@@ -103,9 +121,18 @@ class PeerYieldTests(unittest.TestCase):
         self.assertEqual(n.handles,[handle])
         self.assertEqual(len(requests),1)
 
+    def test_paused_ros_time_keeps_yield_navigation_active(self):
+        u,n,poses,_=self.make_unit()
+        u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
+        u.context['deadline']=n.now()+90.
+        handle=S(cancel_goal_async=lambda:self.fail('Premature wall-clock cancellation'))
+        u.pending['robot2']=(handle,Future(),[1.,1.,0.])
+        with patch('edgeai_nav.peer_yield.time.monotonic',return_value=100000.):
+            self.assertFalse(u.poll()['complete'])
+
     def test_timeout_requires_confirmed_terminal_before_retry(self):
         u,n,poses,_=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
-        u.context['deadline']=time.monotonic()-1
+        u.context['deadline']=n.now()-1
         result=Future();cancel=Future();cancel.set_result(S())
         def cancel_goal():
             result.set_result(S(status=5));return cancel
@@ -118,7 +145,7 @@ class PeerYieldTests(unittest.TestCase):
 
     def test_unknown_timeout_terminal_is_fatal_and_keeps_handle_for_cleanup(self):
         u,n,poses,_=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
-        u.context['deadline']=time.monotonic()-1
+        u.context['deadline']=n.now()-1
         result=Future();handle=S(cancel_goal_async=lambda:Future())
         u.pending['robot2']=(handle,result,[1.,1.,0.]);n.handles.append(handle)
         def timeout(*args):raise RuntimeError('terminal unavailable')

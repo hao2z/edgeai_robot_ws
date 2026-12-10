@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Shared navigation recovery: ask a confirmed idle peer to release a route.
 
-NavigateToPose is the transport for /[robot2/]navigation/yield_peer. Its pose
-is obstruction context (the REQUESTER destination), never a requested rescue
-parking point. Success means measured peer movement released that route.
+The navigation tree checks blockage before requesting a yield from the same
+diagnosis. Both actions carry the requester's destination. A yield succeeds
+when measured peer movement releases that route.
 """
 import json
 import math
+import os
 from pathlib import Path
 import threading
 import time
@@ -32,6 +33,17 @@ from edgeai_nav.peer_yield import PeerYieldUnit
 def topic(robot,name):return '/'+(robot+'/' if robot else '')+name
 
 
+class RecoveryTransformListener(TransformListener):
+    """Keep DDS entities stable; skip dynamic TF insertion while recovery is idle."""
+    def __init__(self, buffer, node):
+        self.owner = node
+        super().__init__(buffer, node)
+
+    def callback(self, data):
+        if self.owner.motion_inputs_active:
+            super().callback(data)
+
+
 class PeerYieldServer(Node):
     def __init__(self, settings=None):
         super().__init__('peer_yield')
@@ -39,61 +51,80 @@ class PeerYieldServer(Node):
         self.group=ReentrantCallbackGroup()
         self.lock=threading.Lock();self.busy=False;self.fault=None
         self.requesters={};self.current=None;self.sequences={};self.epoch=None
+        self.diagnoses={}
         self.states={};self.received={};self.odom={};self.map=None
         self.handles=[];self.pending={};self.plan={};self.yielding_peer=None
         self.lightweight = self.c.get('lightweight', False)
         self.buffer = self.listener = None
         self.odom_subscriptions = []
+        self.motion_inputs_active = not self.lightweight
         self.unit=PeerYieldUnit(self,self.pending)
         self.events=self.create_publisher(String,'/navigation/peer_yield/state',
             QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.servers=[]
-        for robot in ('robot1','robot2'):
+        default_robots=[f'robot{i+1}' for i in range(int(os.environ.get('EDGEAI_MISSION_ROBOT_COUNT','2')))]
+        if os.environ.get('EDGEAI_ROBOT_NAMES'):
+            default_robots=os.environ['EDGEAI_ROBOT_NAMES'].split(',')
+        self.robots=tuple(self.declare_parameter('robots',default_robots).value)
+        for robot in self.robots:
             self.create_subscription(String,topic(robot,'navigation_authority/state'),
                 lambda msg,r=robot:self.receive_state(r,msg),
                 QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
             self.plan[robot]=ActionClient(self,ComputePathToPose,
                 topic(robot,'navigation_backend/compute_path_to_pose'),callback_group=self.group)
-            self.servers.append(ActionServer(self,NavigateToPose,topic(robot,'navigation/yield_peer'),
-                execute_callback=self.execute,goal_callback=lambda request,r=robot:self.admit(r,request),
-                cancel_callback=self.cancel_request,callback_group=self.group))
+            for operation in ('check_peer_blockage', 'yield_checked_peer', 'yield_peer'):
+                self.servers.append(ActionServer(
+                    self, NavigateToPose, topic(robot, 'navigation/'+operation), execute_callback=self.execute,
+                    goal_callback=lambda request, r=robot, op=operation:self.admit(r,request,op),
+                    cancel_callback=self.cancel_request, callback_group=self.group))
         self.create_subscription(OccupancyGrid,'/map',lambda msg:setattr(self,'map',msg),
             QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
-        if not self.lightweight:
-            self.start_motion_inputs()
-
-    def start_motion_inputs(self):
+        # Created once for the session. Destroying waitables from an action
+        # callback races the executor's wait set (rclpy InvalidHandle).
         self.buffer = Buffer()
-        self.listener = TransformListener(self.buffer, self)
-        odom = self.odom = {}
-        for robot in ('robot1', 'robot2'):
+        self.listener = RecoveryTransformListener(self.buffer, self)
+        for robot in self.robots:
             subscription = self.create_subscription(
                 Odometry, topic(robot, 'odom'),
-                lambda msg, r=robot: odom.update({r: msg}), qos_profile_sensor_data)
+                lambda msg, r=robot: self.receive_motion(r, msg), qos_profile_sensor_data)
             self.odom_subscriptions.append(subscription)
 
-    def stop_motion_inputs(self):
-        for subscription in self.odom_subscriptions:
-            self.destroy_subscription(subscription)
-        self.odom_subscriptions.clear()
-        if self.listener is not None:
-            self.listener.unregister()
-        self.listener = self.buffer = None
-        self.odom = {}
+    def receive_motion(self, robot, message):
+        if self.motion_inputs_active:
+            self.odom[robot] = message
 
-    def motion_inputs_ready(self):
-        if self.map is None or len(self.odom) != 2:
+    def start_motion_inputs(self):
+        self.motion_inputs_active = True
+
+    def stop_motion_inputs(self):
+        # Quiesce processing, not the ROS entities. Static TF is retained;
+        # fresh dynamic TF and odometry are required by the next request.
+        self.motion_inputs_active = False
+        self.odom.clear()
+
+    def motion_input_ready(self, robot):
+        if robot not in self.odom:
             return False
-        for robot, odom in self.odom.items():
-            stamp = Time.from_msg(odom.header.stamp).nanoseconds / 1e9
-            if not 0 <= self.now() - stamp <= self.c['max_data_age_s']:
-                return False
-            try:
-                self.tf_pose(robot+'/base_footprint')
-            except (RuntimeError, TransformException):
-                return False
+        stamp = Time.from_msg(self.odom[robot].header.stamp).nanoseconds / 1e9
+        if not 0 <= self.now() - stamp <= self.c['max_data_age_s']:
+            return False
+        try:
+            self.unit.pose(robot)
+        except (RuntimeError, TransformException):
+            return False
         return True
+
+    def wait_motion_inputs(self, peers):
+        timeout=self.c.get('input_timeout_s',2.)
+        # Give late TF callbacks time to arrive without tying recovery to every vehicle.
+        partial_after=time.monotonic()+min(.25,timeout/2.)
+        def ready():
+            if self.map is None or not self.motion_input_ready(self.requester):
+                return False
+            available=sum(self.motion_input_ready(peer) for peer in peers)
+            return available==len(peers) or (available>0 and time.monotonic()>=partial_after)
+        self.wait(ready,timeout,True)
 
     def receive_state(self,robot,msg):
         try:state=json.loads(msg.data)
@@ -106,14 +137,14 @@ class PeerYieldServer(Node):
         self.events.publish(String(data=json.dumps(dict(phase=phase,sim_time=self.now(),**data))))
         self.get_logger().info('PEER_'+phase+': '+json.dumps(data))
 
-    def admit(self,robot,request):
+    def admit(self,robot,request,operation):
         p=request.pose.pose.position
         if (request.pose.header.frame_id!='map' or request.behavior_tree or
                 not all(math.isfinite(v) for v in (p.x,p.y))):return GoalResponse.REJECT
         with self.lock:
             # Includes recursive calls from the yielding peer's own navigation tree.
             if self.busy or self.fault:return GoalResponse.REJECT
-            self.busy=True;self.requesters[id(request)]=robot
+            self.busy=True;self.requesters[id(request)]=(robot,operation)
         return GoalResponse.ACCEPT
 
     def check_owner(self):
@@ -181,25 +212,87 @@ class PeerYieldServer(Node):
             self.pending.pop(peer)
             if handle in self.handles:self.handles.remove(handle)
 
+    def yield_blockers(self, failure, sequences, attempted):
+        requester=failure['robot']
+        last_error='No confirmed idle peer can yield'
+        while self.unit.context is not None:
+            context=self.unit.context
+            for peer in context['candidates']:
+                if peer in attempted or not self.unit.idle(peer):
+                    continue
+                if self.states.get(peer,{}).get('command_sequence') != sequences.get(peer):
+                    continue
+                try:
+                    self.sequences={r:sequences[r] for r in (requester,peer)}
+                    self.check_owner()
+                    # The cached diagnosis can survive arbitrary unrelated authority updates.
+                    parked=self.unit.pose(peer)
+                    if math.dist(parked[:2],context['peers'][peer][:2]) > .12:
+                        raise RuntimeError('Peer moved since blockage diagnosis')
+                    attempted.append(peer)
+                    self.unit.context=dict(context,peer=peer,parked=parked)
+                    self.unit.select()
+                    self.unit.dispatch()
+                    while True:
+                        outcome=self.unit.poll(allow_remaining_blockage=True)
+                        if outcome['complete']:
+                            break
+                        time.sleep(.05)
+                    if outcome['route_released']:
+                        return
+                except (RuntimeError, TransformException) as error:
+                    if getattr(error,'category','')=='fatal' or self.pending:
+                        raise
+                    last_error=str(error)
+                    self.event('YIELD_PEER_SKIPPED',requester=requester,peer=peer,reason=last_error)
+                    continue
+                finally:
+                    if not self.pending:
+                        with self.lock:
+                            self.yielding_peer=None
+                        self.sequences={requester:sequences[requester]}
+                # The first maneuver completed. Recheck the route before moving anyone else.
+                self.check_owner()
+                self.unit.diagnose([failure])
+                break
+            else:
+                raise RuntimeError(last_error)
+        raise RuntimeError(last_error)
+
     def execute(self,handle):
-        robot=self.requesters.pop(id(handle.request));peer='robot2' if robot=='robot1' else 'robot1'
+        robot,operation=self.requesters.pop(id(handle.request))
         self.current=handle;self.requester=robot
-        result=NavigateToPose.Result();reason='';fatal=False
+        result=NavigateToPose.Result();reason='';fatal=False;attempted=[]
         try:
-            self.sequences={r:self.states.get(r,{}).get('command_sequence') for r in (robot,peer)}
+            if len(self.robots)<2:
+                raise RuntimeError('No fleet peers')
+            sequences={r:self.states.get(r,{}).get('command_sequence') for r in self.robots}
+            self.sequences={robot:sequences[robot]}
             self.check_owner()
+            p=handle.request.pose.pose.position
+            failure=dict(robot=robot,goal=[p.x,p.y,0.])
+            key=(p.x,p.y,sequences[robot])
+            cached=self.diagnoses.pop(robot,None)
+            peers=tuple(r for r in self.robots if r != robot)
+            if operation=='yield_checked_peer':
+                if cached is None or cached[0]!=key or time.monotonic()-cached[1]>2.0:
+                    raise RuntimeError('No current blockage diagnosis for this goal')
+                self.unit.context=cached[2]
+                sequences=cached[3]
+                # Only a vehicle implicated by this diagnosis can release it.
+                peers=self.unit.context['candidates']
             if self.lightweight:
                 self.start_motion_inputs()
-                self.wait(self.motion_inputs_ready, self.c.get('input_timeout_s', 2.0), True)
-            if self.states.get(peer,{}).get('mode')!='MANUAL':
-                raise RuntimeError('Peer is not task-controlled and idle')
-            epoch=tuple(sorted(self.sequences.items()))
-            if epoch!=self.epoch:self.unit.attempts.clear();self.epoch=epoch
-            p=handle.request.pose.pose.position
-            self.unit.diagnose([dict(robot=robot,goal=[p.x,p.y,0.])])
-            self.unit.select();self.unit.dispatch()
-            while not self.unit.poll()['complete']:
-                time.sleep(.05)
+                self.wait_motion_inputs(peers)
+            if operation!='yield_checked_peer':
+                self.unit.diagnose([failure])
+            if operation=='check_peer_blockage':
+                self.check_owner()
+                self.diagnoses[robot]=(key,time.monotonic(),self.unit.context,sequences)
+            else:
+                epoch=tuple(sorted(sequences.items()))
+                if epoch!=self.epoch:self.unit.attempts.clear();self.epoch=epoch
+                self.yield_blockers(failure,sequences,attempted)
         except Exception as error:
             reason=str(error);fatal=getattr(error,'category','')=='fatal'
         try:self.cleanup_motion()
@@ -210,13 +303,16 @@ class PeerYieldServer(Node):
         if fatal:self.fault=reason
         result.error_code=902 if fatal else 901 if reason else 0
         result.error_msg=reason
-        self.event('YIELD_FINISHED',requester=robot or 'robot1',peer=peer or 'robot1',
-                   success=not reason,reason=reason,fatal=fatal)
-        if handle.is_cancel_requested:handle.canceled()
-        elif reason:handle.abort()
-        else:handle.succeed()
-        self.current=None;self.sequences={}
-        with self.lock:self.yielding_peer=None;self.busy=False
+        if operation!='check_peer_blockage':
+            self.event('YIELD_FINISHED',requester=robot,peers=attempted,
+                       success=not reason,reason=reason,fatal=fatal)
+        try:
+            if handle.is_cancel_requested:handle.canceled()
+            elif reason:handle.abort()
+            else:handle.succeed()
+        finally:
+            self.current=None;self.sequences={}
+            with self.lock:self.yielding_peer=None;self.busy=False
         return result
 
 

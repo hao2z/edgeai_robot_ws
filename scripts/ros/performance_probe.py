@@ -41,8 +41,12 @@ def snapshot(domain):
 
 
 def latest_alignment(directory):
+    # Performance mode skips navigation diagnostics but retains truth timestamps.
+    path = directory/'alignment.jsonl'
+    if not path.exists():
+        path = directory/'truth.jsonl'
     try:
-        with (directory/'alignment.jsonl').open('rb') as stream:
+        with path.open('rb') as stream:
             stream.seek(0, 2)
             stream.seek(max(0, stream.tell()-65536))
             lines = stream.read().splitlines()

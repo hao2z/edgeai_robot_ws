@@ -11,6 +11,19 @@ from export_handover import export
 
 
 class RescueTests(unittest.TestCase):
+    def test_heading_optional_but_motion_still_resets_dwell(self):
+        config = dict(heading_required=False, yaw_tolerance_rad=.2, dwell_s=2.,
+                      position_tolerance_m=.5, stopped_linear_mps=.02,
+                      stopped_angular_rps=.05, max_data_age_s=.5)
+        d = Dwell(config)
+        for i in range(20):
+            self.assertFalse(d.update(i*.1, .4, 3., 0., 0.))
+        self.assertTrue(d.update(2., .4, 3., 0., 0.))
+        self.assertFalse(d.update(2.1, .4, 3., .1, 0.))
+        strict = Dwell(dict(config, heading_required=True))
+        self.assertFalse(strict.update(0., .4, 3., 0., 0.))
+        self.assertIsNone(strict.since)
+
     def test_rescue_circle_accepts_navigation_point_error_above_tolerance(self):
         config=dict(goal_source='detected_target',target_radius_m=.5,normal_offset_m=.35,
                     position_tolerance_m=.1,yaw_tolerance_rad=.25,dwell_s=.2,
@@ -28,8 +41,8 @@ class RescueTests(unittest.TestCase):
     def setUp(self):
         root = Path(__file__).resolve().parents[2]/'src'
         self.c = yaml.safe_load((root/'edgeai_mission/config/single_rescue.yaml').read_text())
-        arena = yaml.safe_load((root/'edgeai_simulation/config/targets.yaml').read_text())
-        self.c.update(arena['rescue_rules']['normal'])
+        # Geometry/timing unit fixture; arena rule changes are tested separately.
+        self.c.update(normal_offset_m=.7, dwell_s=3., alignment_enabled=False)
 
     def test_localized_normal_without_confirmation(self):
         rows = [dict(id=10, type='cooperative', confirmed=True, yaw=0., x=1., y=2., spread_m=.01),

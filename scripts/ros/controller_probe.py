@@ -80,7 +80,7 @@ def main():
     parser.add_argument('--duration',type=float,default=20.)
     parser.add_argument('--hz',type=float,default=10.)
     parser.add_argument('--session',type=Path)
-    parser.add_argument('--robot',choices=('robot1','robot2'),default='robot1')
+    parser.add_argument('--robot',default='robot1')
     args=parser.parse_args()
     def robot_topic(name):return '/'+args.robot+'/'+name.lstrip('/')
     if not (1<=args.duration<=120 and 1<=args.hz<=20):parser.error('duration 1..120, hz 1..20')

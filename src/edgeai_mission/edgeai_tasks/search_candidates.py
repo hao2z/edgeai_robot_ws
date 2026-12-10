@@ -58,14 +58,15 @@ def make_candidates(node,grid,robot):
             camera=camera_model(node)
             points=observation_positions(*common,config['candidate_pool_size'])
             started=time.perf_counter()
-            planner=FrustumPlanner(*common[:5],points,camera,config)
+            planner=FrustumPlanner(*common[:5],points,camera,config,
+                                   rank_sweeps=getattr(node,'rank_sweeps',False))
             if not planner.has_views:
                 raise ValueError('No candidate has visible samples in the configured height/range band')
             node.event('SEARCH_FRUSTUM_READY',json.dumps(dict(candidate_positions=len(points),
                 yaw_samples=config['yaw_samples'],samples=len(planner.cells),
                 height_samples_m=config['heights_m'],range_m=[config['near_m'],config['far_m']],
                 prepare_ms=(time.perf_counter()-started)*1000,
-                coverage='geometric completed-sweep proxy; not detection completeness')))
+                coverage='geometric visibility from camera poses')))
             return planner
         except (ValueError,TransformException) as exc:
             node.event('SEARCH_FRUSTUM_FALLBACK',str(exc)+'; 使用原有空间分散候选点')

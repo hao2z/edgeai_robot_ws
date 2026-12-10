@@ -12,8 +12,6 @@ def prepared(controller='rpp'):
     control=config['controller_server']['ros__parameters']
     for name in ('heading_goal_checker','rescue_goal_checker'):
         control[name]=dict(control['general_goal_checker'])
-    control['FollowPath']['allow_reversing']=True
-    config['planner_server']['ros__parameters']['GridBased']['allow_reverse_expansion']=True
     configure_controllers(config)
     return config
 
@@ -34,9 +32,6 @@ class MotionLimits(unittest.TestCase):
             self.assertEqual(follow['primary_controller'],'edgeai_navigation::MatchedRPP')
             self.assertEqual(follow['motion_angular_limit'],.9)
             self.assertEqual(follow['motion_reverse_limit'],.25)
-        self.assertTrue(control['FollowPath']['allow_reversing'])
-        self.assertTrue(control['FollowPathHeading']['allow_reversing'])
-        self.assertTrue(control['FollowPathRescue']['allow_reversing'])
         self.assertTrue(config['velocity_smoother']['ros__parameters']['scale_velocities'])
 
     def test_changing_actuator_envelope_derives_every_rpp_instance_and_warns(self):

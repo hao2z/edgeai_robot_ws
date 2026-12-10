@@ -1,0 +1,111 @@
+﻿param(
+    [Parameter(Position=0)][ValidateSet('Provision','Deploy','Build','Start','Stop','Status','Logs','Stage','Runtime','SubmissionBegin','SubmissionEnd','SubmissionDownload')][string]$Action = 'Status',
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$')][string]$Session = 'default',
+    [ValidateRange(0,232)][int]$Domain = 199,
+    [string]$SnapshotDirectory,
+    [string]$OutputDirectory,
+    [ValidateSet('status','mapping','target_search','rescue','task2b')][string]$Stage = 'status',
+    [ValidateSet('status','start_mapping','stop_mapping','start_localization','stop_localization','activate_search','activate_rescue','export_targets','quiesce','resume_exploration','save_map','supplement_mapping','enable','disable','restart_navigation')][string]$RuntimeOperation = 'status',
+    [string[]]$Robots = @(),
+    [string]$ServiceUrl = 'http://130.237.11.123:18989',
+    [ValidateRange(1,3)][int]$CompetitionStage = 1,
+    [string]$Reason = 'Operator ended stage'
+)
+$ErrorActionPreference = 'Stop'
+$options = @('-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=10')
+$remote = '/home/ypfree/edgeai-coordinator'
+function Remote([string]$Command) {
+    & ssh @options r1 $Command
+    if ($LASTEXITCODE -ne 0) { throw "Coordinator SSH failed ($LASTEXITCODE)." }
+}
+function Copy-Remote([string[]]$Files, [string]$Destination) {
+    & scp @options @Files "r1:$Destination"
+    if ($LASTEXITCODE -ne 0) { throw 'Coordinator upload failed.' }
+}
+if ($Action -in @('Provision','Deploy')) {
+    Remote "mkdir -p $remote/scripts $remote/run"
+    $files = @('coordinator_service.py','coordinator_ctl.py','provision-coordinator.sh','bridge_config.py') |
+        ForEach-Object { Join-Path $PSScriptRoot "scripts/remote/$_" }
+    Copy-Remote $files "$remote/scripts/"
+    $archive = Join-Path $PSScriptRoot 'runtime/coordinator-project.tar.gz'
+    New-Item -ItemType Directory -Force (Split-Path $archive) | Out-Null
+    # Include dirty canonical sources; never package a WSL source tree or runtime credentials.
+    & tar --exclude=__pycache__ --exclude='*.pyc' -czf $archive -C $PSScriptRoot src scripts pixi.toml edgeai.sh
+    if ($LASTEXITCODE -ne 0) { throw 'Project archive failed.' }
+    Copy-Remote @($archive) "$remote/project.tar.gz"
+    $mode = $Action.ToLowerInvariant()
+    & ssh -tt @options r1 "sudo bash $remote/scripts/provision-coordinator.sh $mode"
+    if ($LASTEXITCODE -ne 0) { throw 'Coordinator provisioning failed.' }
+} elseif ($Action -eq 'Logs') {
+    if (-not $OutputDirectory) { throw 'Logs requires -OutputDirectory.' }
+    # The SSH client writes decoded tar bytes directly; PowerShell text pipelines corrupt binary data.
+    Remote "python3 $remote/scripts/coordinator_ctl.py logs --session $Session --output $remote/run/logs/$Session"
+    New-Item -ItemType Directory -Force $OutputDirectory | Out-Null
+    & scp -r @options "r1:$remote/run/logs/$Session/." $OutputDirectory
+    if ($LASTEXITCODE -ne 0) { throw 'Log download failed.' }
+} elseif ($Action -in @('Stage','Runtime','SubmissionBegin','SubmissionEnd','SubmissionDownload')) {
+    if ($Session -eq 'default') {
+        $latest = (Get-Content (Join-Path $PSScriptRoot 'runtime/latest-session.txt') -Raw).Trim()
+        $Session = ($latest -replace '\\','/').TrimEnd('/').Split('/')[-1]
+    }
+    Add-Type -AssemblyName System.Net.Http
+    $handler = [Net.Http.HttpClientHandler]::new()
+    $handler.UseProxy = $false
+    $client = [Net.Http.HttpClient]::new($handler)
+    try {
+        $token = (Get-Content (Join-Path $PSScriptRoot 'runtime/r1-bridge.key') -Raw).Trim()
+        $client.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $token)
+        if ($Action -eq 'SubmissionDownload') {
+            $url = $ServiceUrl.TrimEnd('/')+'/submission?session='+[uri]::EscapeDataString($Session)+"&stage=$CompetitionStage"
+            $response = $client.GetAsync($url).GetAwaiter().GetResult()
+            if (-not $response.IsSuccessStatusCode) {
+                throw $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            }
+            if (-not $OutputDirectory) { $OutputDirectory = Join-Path $PSScriptRoot "tests/results/runs/$Session/submission" }
+            [void](New-Item -ItemType Directory -Force $OutputDirectory)
+            $destination = Join-Path $OutputDirectory "stage$CompetitionStage.zip"
+            [IO.File]::WriteAllBytes($destination, $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult())
+            Write-Output $destination
+        } else {
+            $payload = @{session=$Session; operation='stage_status'}
+            if ($Action -eq 'Stage' -and $Stage -ne 'status') { $payload.operation='start_stage'; $payload.stage=$Stage }
+            if ($Action -eq 'Runtime') {
+                $payload.operation='runtime'; $payload.command=$RuntimeOperation
+                $payload.robots=@($Robots); $payload.job_id=[guid]::NewGuid().ToString('N')
+            }
+            if ($Action -eq 'SubmissionBegin') { $payload.operation='submission_begin'; $payload.stage=$CompetitionStage }
+            if ($Action -eq 'SubmissionEnd') { $payload.operation='submission_end'; $payload.stage=$CompetitionStage; $payload.reason=$Reason }
+            $body = [Net.Http.StringContent]::new(($payload | ConvertTo-Json -Compress), [Text.Encoding]::UTF8, 'application/json')
+            $response = $client.PostAsync($ServiceUrl.TrimEnd('/')+'/commands', $body).GetAwaiter().GetResult()
+            $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            if (-not $response.IsSuccessStatusCode) { throw "R1 command failed ($([int]$response.StatusCode)): $text" }
+            if ($Action -eq 'Runtime') {
+                $job = $text | ConvertFrom-Json
+                Write-Output "R1 lifecycle request: $($job.job_id)"
+                while ($job.status -eq 'running') {
+                    Start-Sleep -Milliseconds 500
+                    $query = @{session=$Session; operation='runtime_status'; job_id=$job.job_id}
+                    $body = [Net.Http.StringContent]::new(($query | ConvertTo-Json -Compress), [Text.Encoding]::UTF8, 'application/json')
+                    $response = $client.PostAsync($ServiceUrl.TrimEnd('/')+'/commands', $body).GetAwaiter().GetResult()
+                    $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    if (-not $response.IsSuccessStatusCode) { throw "Lifecycle status failed: $text" }
+                    $job = $text | ConvertFrom-Json
+                }
+                if ($job.status -eq 'failed') { throw $job.error }
+            }
+            Write-Output $text
+        }
+    } finally { $client.Dispose() }
+} else {
+    if ($Action -eq 'Start' -and $SnapshotDirectory) {
+        $source = (Resolve-Path -LiteralPath $SnapshotDirectory).Path
+        $archive = Join-Path $PSScriptRoot "runtime/coordinator-$Session.tar.gz"
+        New-Item -ItemType Directory -Force (Split-Path $archive) | Out-Null
+        & tar -czf $archive -C $source .
+        if ($LASTEXITCODE -ne 0) { throw 'Session archive failed.' }
+        Copy-Remote @($archive) "$remote/run/snapshot-$Session.tar.gz"
+        Remote "python3 $remote/scripts/coordinator_ctl.py stage --session $Session --domain $Domain --snapshot $remote/run/snapshot-$Session.tar.gz"
+    }
+    $operation = $Action.ToLowerInvariant()
+    Remote "python3 $remote/scripts/coordinator_ctl.py $operation --session $Session --domain $Domain"
+}

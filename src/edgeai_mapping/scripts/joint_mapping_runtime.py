@@ -25,7 +25,7 @@ class JointMappingRuntime(Node):
     def __init__(self):
         super().__init__('joint_mapping_runtime')
         defaults=dict(max_age_s=.6,mask_margin_m=.05,bounds=[-.3125,.1125,-.165,.165],
-                      processing_hz=2.,directory='')
+                      processing_hz=2.,directory='',robots=['robot1'],obstacle_robots=['robot1'])
         for k,v in defaults.items():self.declare_parameter(k,v)
         self.p={k:self.get_parameter(k).value for k in defaults}
         for k in ('max_age_s','processing_hz'):
@@ -38,7 +38,7 @@ class JointMappingRuntime(Node):
         self.create_subscription(String,'/joint_mapping/alignment',self.alignment,self.fresh_qos)
         self.create_subscription(String,'/joint_mapping/status',self.slam_status,self.fresh_qos)
         self.pending={}
-        for robot in ('robot1','robot2'):
+        for robot in self.p['robots']:
             self.scan_pubs[robot]=self.create_publisher(LaserScan,f'/{robot}/scan_slam',qos_profile_sensor_data)
             self.create_subscription(LaserScan,f'/{robot}/scan',lambda m,r=robot:self.pending.update({r:(time.monotonic(),m)}),qos_profile_sensor_data)
         self.create_timer(.02,self.scan_tick)
@@ -53,17 +53,20 @@ class JointMappingRuntime(Node):
         self.slam=json.loads(msg.data)
 
     def scan_tick(self):
-        if not self.aligned or self.slam.get('finalized',False) or self.slam.get('frozen',False):return
+        if not self.aligned or not self.slam.get('alignment_accepted',False) or self.slam.get('finalized',False) or self.slam.get('frozen',False):return
         for robot,(received,scan) in list(self.pending.items()):
-            peer='robot2' if robot=='robot1' else 'robot1'
             stamp=Time.from_msg(scan.header.stamp)
             age=(self.get_clock().now()-stamp).nanoseconds/1e9
             if not 0<=age<=self.p['max_age_s']:
                 if time.monotonic()-received>self.p['max_age_s']:self.pending.pop(robot,None)
                 continue
             try:
-                tf=self.buffer.lookup_transform(peer+'/base_footprint',scan.header.frame_id,stamp).transform
-                filtered,removed=mask_scan(scan,planar(tf),self.p['bounds'],self.p['mask_margin_m'])
+                filtered,removed=scan,0
+                for peer in self.p['obstacle_robots']:
+                    if peer==robot:continue
+                    tf=self.buffer.lookup_transform(peer+'/base_footprint',scan.header.frame_id,stamp).transform
+                    filtered,count=mask_scan(filtered,planar(tf),self.p['bounds'],self.p['mask_margin_m'])
+                    removed+=count
             except TransformException:
                 self.mask_stats[robot]['tf_waits']+=1
                 # Never feed the peer into the persistent map while awaiting TF.

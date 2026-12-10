@@ -1,0 +1,24 @@
+# Stage limits shared by action client/server.
+# supplement_mapping/start_localization use ROS time; other operations and
+# connection, response-grace and shutdown limits use wall time.
+status_timeout_s: 5.0
+shutdown_timeout_s: 15.0
+# On-demand localizer resume, navigation startup and perception activation.
+robot_activation_timeout_s: 90.0
+connection_timeout_s: 15.0
+# Worker construction is separate from ROS operation execution (wall time).
+task_backend_startup_timeout_s: 120.0
+task_backend_startup_attempts: 2
+response_grace_s: 40.0
+operation_timeout_s:
+  start_mapping: 120.0
+  stop_mapping: 45.0
+  quiesce: 30.0
+  save_map: 90.0
+  export_targets: 30.0
+  activate_search: 420.0  # 按名单切换定位、导航及感知；墙钟预算覆盖逐车握手
+  activate_rescue: 420.0
+  supplement_mapping: 180.0
+  resume_exploration: 30.0
+  # start_localization is filled from fleet_localization.startup_timeout_s.
+  stop_localization: 35.0

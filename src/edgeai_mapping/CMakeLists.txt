@@ -24,5 +24,12 @@ ament_target_dependencies(joint_slam_toolbox slam_toolbox std_msgs std_srvs)
 target_link_libraries(joint_slam_toolbox nlohmann_json::nlohmann_json
   ${EDGEAI_SLAM_COMMON} ${EDGEAI_KARTO} Boost::serialization Boost::thread TBB::tbb)
 install(TARGETS joint_slam_toolbox DESTINATION lib/${PROJECT_NAME})
+find_library(EDGEAI_LOCALIZATION_SLAM localization_slam_toolbox REQUIRED)
+add_executable(fleet_slam_localizer src/fleet_slam_localizer.cpp)
+target_compile_features(fleet_slam_localizer PRIVATE cxx_std_17)
+ament_target_dependencies(fleet_slam_localizer slam_toolbox)
+target_link_libraries(fleet_slam_localizer ${EDGEAI_LOCALIZATION_SLAM}
+  ${EDGEAI_SLAM_COMMON} ${EDGEAI_KARTO} Boost::serialization Boost::thread TBB::tbb)
+install(TARGETS fleet_slam_localizer DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config launch scripts DESTINATION share/${PROJECT_NAME})
 ament_package()

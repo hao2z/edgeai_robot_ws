@@ -1,8 +1,10 @@
 # EdgeAI Robot Workspace
 
-ROS 2 Jazzy / Gazebo 多机器人探索与救援。工作目录为本仓库；单机作为一台活动机器人的特例，使用 `/robot1`，双机使用 `/robot1`、`/robot2`，共享 `/map` 和 TF。
+ROS 2 Jazzy / Gazebo 多机器人探索与救援。工作目录为本仓库。车队支持一至三台机器人，按顺序使用 `/robot1`、`/robot2`、`/robot3`，共享 `/map` 和 TF。
 
-默认流程：联合建图与寻找目标 → 保存地图、切换 AMCL 定位 → 单目标救援 → 协作目标救援。
+默认流程为建图与寻找目标 → 保存地图和位姿图 → 各车接管定位 → 调度单目标和协作目标救援。
+集成任务默认使用 SLAM Toolbox 的定位模式，每台车读取同一份冻结位姿图，导航共用保存的栅格地图。
+定位后端可在 `src/edgeai_mission/config/fleet_localization.yaml` 的 `backend` 切换，匹配参数在 `src/edgeai_mapping/config/slam_localization.yaml`。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Start-Autonomous-Mission.ps1
@@ -14,11 +16,18 @@ bash edgeai.sh mission --joint-mapping
 ```
 
 Windows启动参数在 `Start-Autonomous-Mission.ps1` 顶部；Linux入口运行 `bash edgeai.sh --help`。
+默认由 R1 执行任务协调，本机运行仿真、机器人节点及实时监控；推理服务独立启停。
+远端状态、手动阶段切换和比赛数据封存使用 `R1-Coordinator.ps1`，见[任务层协调](docs/fleet-task-coordination.md)；推理与指令窗口见[R1 Task 2B](docs/r1-task2b.md)。
 
-分级房间测试可用 `-Arena rooms_easy`、`-Arena rooms_medium`、`-Arena rooms_hard`。
-WSL 示例为 `bash edgeai.sh mission --joint-mapping --arena rooms_medium`。
-三个场地使用相同的两车起点和 3 个单目标、2 个协作目标，按 competition 规则救援。
-[房间布置](src/edgeai_simulation/config/room_arenas.yaml) · [目标与救援规则](src/edgeai_simulation/config/targets_rooms.yaml)
+房间场地使用 `-Arena rooms`。WSL 示例为 `bash edgeai.sh mission --joint-mapping --arena rooms`。
+场地有 3 个单目标和 2 个协作目标，按 competition 规则救援。
+[房间障碍布局](src/edgeai_simulation/config/obstacles_rooms.yaml) · [目标与救援规则](src/edgeai_simulation/config/targets_rooms.yaml)
+
+障碍房间场地使用 `-Arena obstacle_rooms`，或在 WSL 运行 `bash edgeai.sh mission --joint-mapping --arena obstacle_rooms`。
+场地净尺寸 7.2 × 6.4 m，提供三个起点，包含 3 个单目标和 2 个协作目标。
+[场地 SDF](src/edgeai_simulation/worlds/obstacle_rooms.sdf) · [起点](src/edgeai_simulation/config/robots_obstacle_rooms.yaml) · [目标与救援规则](src/edgeai_simulation/config/targets_obstacle_rooms.yaml)
+
+在场地的 `robots_*.yaml` 中，`robot_count` 设置车队总数，`mapping_robot_count` 设置参与建图的车数。错位隔间默认启用三车救援，`mapping_robot_count: auto` 仍由启动参数选择一台或两台建图。实验性三车联合建图可设置 `robot_count: 3` 和 `mapping_robot_count: 3`。协调器从整个已定位车队派发救援，每个协作目标使用两台车。
 
 手动导航使用 `Start-Navigation-Test.ps1`（如需确认实际专项入口，见[Windows入口](docs/windows-entrypoints.md)）或：
 

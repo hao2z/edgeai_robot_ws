@@ -1,5 +1,6 @@
 """Preparation adapters: stop exploration and export the shared map."""
 import argparse
+from edgeai_nav.clock_config import ros_time_argument
 import json
 import os
 from pathlib import Path
@@ -9,15 +10,16 @@ import sys
 import time
 
 
-def quiesce(c=None):
+def quiesce(c):
     import rclpy
     from rclpy.qos import QoSProfile, DurabilityPolicy
     from std_msgs.msg import String
     from std_srvs.srv import Trigger
-    rclpy.init(args=['--ros-args','-p','use_sim_time:=true'])
-    joint=bool((c or {}).get('joint_mapping',False)) or os.environ.get('EDGEAI_JOINT_MAPPING')=='true'
+    rclpy.init(args=['--ros-args','-p',ros_time_argument(c)])
+    mappers=c['fleet']['mapping_robots']
+    joint=len(mappers)>1
     node=rclpy.create_node('mission_quiesce');states={};received={}
-    prefixes=('/robot1/', '/robot2/') if joint else ('/robot1/',)
+    prefixes=[f'/{robot}/' for robot in mappers]
     def receive(prefix,message):
         states[prefix]=json.loads(message.data);received[prefix]=time.monotonic()
     subscriptions=[node.create_subscription(String,prefix+'navigation_authority/state',
@@ -36,7 +38,7 @@ def quiesce(c=None):
              for prefix,client in clients.items()))
         sequences={prefix:states[prefix]['command_sequence']+1 for prefix in prefixes}
         requested=time.monotonic()
-        # Request both stops before awaiting either acknowledgement.
+        # Request every stop before awaiting acknowledgements.
         futures={prefix:client.call_async(Trigger.Request()) for prefix,client in clients.items()}
         for prefix,future in futures.items():
             wait(future.done)
@@ -57,11 +59,11 @@ def quiesce(c=None):
         if rclpy.ok():rclpy.shutdown()
 
 
-def finalize_joint_map():
+def finalize_joint_map(c):
     """Freeze the shared map and target anchors before any rescue motion."""
     import rclpy
     from std_srvs.srv import Trigger
-    rclpy.init(args=['--ros-args','-p','use_sim_time:=true'])
+    rclpy.init(args=['--ros-args','-p',ros_time_argument(c)])
     node=rclpy.create_node('mission_finalize_map')
     client=node.create_client(Trigger,'/targets/finalize_map')
     try:
@@ -89,11 +91,19 @@ def run(step, c):
         from mapping_supplement import run as mapping_run
         mapping_run(step,c)
         return
+    if step=='export_targets':
+        from export_handover import export
+        registry=json.loads((directory/'targets.json').read_text())
+        if not registry.get('map_binding',{}).get('finalized'):
+            raise RuntimeError('Search target export requires a fixed map')
+        export(directory,Path(str(c['map_basename'])+'.yaml'))
+        (directory/'cooperative-targets.json').write_text(json.dumps(registry,indent=2))
+        return
     if step=='save_map':
-        if c.get('joint_mapping'):finalize_joint_map()
+        if c.get('joint_mapping'):finalize_joint_map(c)
         dest=Path(c['map_basename']);dest.parent.mkdir(parents=True,exist_ok=True)
-        subprocess.run(['ros2','run','nav2_map_server','map_saver_cli','-f',str(dest),
-                        '--ros-args','-p','use_sim_time:=true'],check=True,timeout=25.)
+        subprocess.run(['ros2','run','nav2_map_server','map_saver_cli','-f',str(dest),'--fmt','pgm',
+                        '--ros-args','-p',ros_time_argument(c)],check=True,timeout=25.)
         from export_handover import export
         export(directory,Path(str(dest)+'.yaml'))
         return
@@ -102,7 +112,7 @@ def run(step, c):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--step',choices=('quiesce','save_map','supplement_mapping','resume_exploration'),required=True)
+    p.add_argument('--step',choices=('export_targets','quiesce','save_map','supplement_mapping','resume_exploration'),required=True)
     p.add_argument('--config',type=Path,required=True)
     a=p.parse_args();c=json.loads(a.config.read_text())
     signal.signal(signal.SIGTERM,lambda *_:(_ for _ in ()).throw(KeyboardInterrupt()))

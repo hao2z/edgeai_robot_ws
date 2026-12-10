@@ -1,4 +1,4 @@
-// Central two-sensor Karto graph using the installed slam_toolbox/Ceres backend.
+// One Karto graph with independent scan sources using slam_toolbox/Ceres.
 // All ROS callbacks use the default mutually-exclusive group and a single-thread
 // executor. TF lookup never holds smapper_mutex_; that mutex protects Karto only.
 #include <algorithm>
@@ -8,6 +8,7 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -16,6 +17,7 @@
 #include <slam_toolbox/visualization_utils.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include "named_laser.hpp"
 
 namespace edgeai_mapping
 {
@@ -47,9 +49,9 @@ class JointSlam : public slam_toolbox::SlamToolbox
     std::string reason;
   };
   struct NodeInfo {size_t source; Pose local; int64_t stamp;};
-  std::array<Source, 2> sources_;
+  std::vector<Source> sources_;
   std::unordered_map<int, NodeInfo> node_info_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr alignment_sub_;
+  std::vector<rclcpp::Subscription<std_msgs::msg::String>::SharedPtr> alignment_subs_;
   rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::String>::SharedPtr graph_pub_, status_pub_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr finalize_;
   rclcpp::TimerBase::SharedPtr timer_;
@@ -58,7 +60,7 @@ class JointSlam : public slam_toolbox::SlamToolbox
   uint64_t epoch_ = 0, revision_ = 0;
   bool active_ = false, aligned_ = false, frozen_ = false, finalized_ = false;
   bool publish_poses_ = true;
-  tf2::Transform odom1_from_odom2_ = tf2::Transform::getIdentity();
+  std::vector<std::optional<tf2::Transform>> shared_from_odom_;
   size_t queue_size_ = 5;
   double max_age_ = 2., tf_wait_ = .5, future_tolerance_ = .1;
   double graph_period_ = .5, tf_period_ = .05, map_period_ = 5.;
@@ -97,17 +99,7 @@ class JointSlam : public slam_toolbox::SlamToolbox
     if (found != lasers_.end()) {return found->second.getLaser();}
     auto metadata = s.assistant->toLaserMetadata(*scan);
     std::unique_ptr<karto::LaserRangeFinder> calibrated(metadata.getLaser());
-    auto laser = std::unique_ptr<karto::LaserRangeFinder>(
-      karto::LaserRangeFinder::CreateLaserRangeFinder(karto::LaserRangeFinder_Custom,
-      karto::Name(s.sensor)));
-    laser->SetOffsetPose(calibrated->GetOffsetPose());
-    laser->SetMinimumRange(calibrated->GetMinimumRange());
-    laser->SetMaximumRange(calibrated->GetMaximumRange());
-    laser->SetMinimumAngle(calibrated->GetMinimumAngle());
-    laser->SetMaximumAngle(calibrated->GetMaximumAngle());
-    laser->SetAngularResolution(calibrated->GetAngularResolution());
-    laser->SetRangeThreshold(calibrated->GetRangeThreshold());
-    laser->SetIs360Laser(calibrated->GetIs360Laser());
+    auto laser = namedLaser(*calibrated, s.sensor);
     auto * result = laser.get();
     dataset_->Add(result);  // Dataset owns it from here; no override of sensor names.
     laser.release();
@@ -149,7 +141,7 @@ class JointSlam : public slam_toolbox::SlamToolbox
     s.pending.push_back({std::move(scan), std::chrono::steady_clock::now()});
   }
 
-  void alignment(const std_msgs::msg::String & message)
+  void alignment(size_t index, const std_msgs::msg::String & message)
   {
     try {
       const auto data = Json::parse(message.data);
@@ -158,16 +150,21 @@ class JointSlam : public slam_toolbox::SlamToolbox
       if (!a.is_array() || a.size() != 3) {throw std::invalid_argument("expected [x,y,yaw]");}
       const Pose p(a.at(0).get<double>(), a.at(1).get<double>(), a.at(2).get<double>());
       if (!finitePose(p)) {throw std::invalid_argument("nonfinite alignment");}
-      if (aligned_) {
-        const Pose old = pose(odom1_from_odom2_);
+      if (shared_from_odom_[index]) {
+        const Pose old = pose(*shared_from_odom_[index]);
         if (old.SquaredDistance(p) > 1.e-12 ||
           std::abs(karto::math::NormalizeAngle(old.GetHeading() - p.GetHeading())) > 1.e-6)
         {failure_ = "alignment_change_requires_cleanup_and_reconfigure"; publishStatus();}
         return;
       }
-      odom1_from_odom2_ = transform(p); aligned_ = true; failure_.clear();
-      sources_[0].map_from_odom.setIdentity();
-      sources_[1].map_from_odom = odom1_from_odom2_;
+      shared_from_odom_[index] = transform(p);
+      aligned_ = std::all_of(shared_from_odom_.begin(), shared_from_odom_.end(),
+        [](const auto & value) {return value.has_value();});
+      if (!aligned_) {return;}
+      failure_.clear();
+      for (size_t i = 0; i < sources_.size(); ++i) {
+        sources_[i].map_from_odom = *shared_from_odom_[i];
+      }
       // Bootstrap masking before the first scan, with current ROS timestamps.
       if (active_) {broadcast(); publishStatus();}
     } catch (const std::exception & e) {
@@ -185,10 +182,13 @@ class JointSlam : public slam_toolbox::SlamToolbox
         s.map_from_odom = transform(s.last->GetCorrectedPose()) * transform(s.last_local).inverse();
       }
     }
-    if (!sources_[0].last && sources_[1].last) {
-      sources_[0].map_from_odom = sources_[1].map_from_odom * odom1_from_odom2_.inverse();
-    } else if (sources_[0].last && !sources_[1].last) {
-      sources_[1].map_from_odom = sources_[0].map_from_odom * odom1_from_odom2_;
+    for (size_t anchor = 0; anchor < sources_.size(); ++anchor) {
+      if (!sources_[anchor].last) {continue;}
+      const auto map_from_shared = sources_[anchor].map_from_odom * shared_from_odom_[anchor]->inverse();
+      for (size_t i = 0; i < sources_.size(); ++i) {
+        if (!sources_[i].last) {sources_[i].map_from_odom = map_from_shared * *shared_from_odom_[i];}
+      }
+      break;
     }
     if (!count_edges) {return;}
     const auto * graph = smapper_->getMapper()->GetGraph();
@@ -249,7 +249,7 @@ class JointSlam : public slam_toolbox::SlamToolbox
       std::abs(laser->GetMaximumRange() - scan->range_max) > 1.e-4)
     {reject(s, "sensor_geometry_changed"); return true;}
 
-    Pose common = pose((index == 0 ? tf2::Transform::getIdentity() : odom1_from_odom2_) * local_tf);
+    Pose common = pose(*shared_from_odom_[index] * local_tf);
     boost::mutex::scoped_lock lock(smapper_mutex_);
     std::unique_ptr<karto::LocalizedRangeScan> range(getLocalizedRangeScan(laser, scan, common));
     karto::Matrix3 covariance; covariance.SetToIdentity();
@@ -456,8 +456,8 @@ class JointSlam : public slam_toolbox::SlamToolbox
     set_parameter(rclcpp::Parameter("paused_new_measurements", true));
     publishStatus();  // Runtime must stop peer publication before AMCL handover.
     try {
-      if (sources_[0].accepted == 0 || sources_[1].accepted == 0) {
-        failure_ = "finalize_requires_accepted_scans_from_both_robots";
+      if (std::any_of(sources_.begin(), sources_.end(), [](const auto & source) {return source.accepted == 0;})) {
+        failure_ = "finalize_requires_accepted_scans_from_all_robots";
       } else if (!publishMap()) {failure_ = "final_map_unavailable";}
       else {
         broadcast(); finalized_ = true; failure_.clear();
@@ -517,6 +517,11 @@ public:
     }
     if (queue_size_ == 0 || queue_size_ > 1000 || !std::isfinite(future_tolerance_) ||
       future_tolerance_ < 0.) {return CallbackReturn::FAILURE;}
+    const int count = param<int>("mapping_robot_count", 2);
+    if (count < 2 || count > 4) {return CallbackReturn::FAILURE;}
+    sources_.resize(count);
+    shared_from_odom_.assign(count, std::nullopt);
+    shared_from_odom_[0] = tf2::Transform::getIdentity();
     for (size_t i = 0; i < sources_.size(); ++i) {
       auto & s = sources_[i]; s = Source{}; s.robot = "robot" + std::to_string(i + 1);
       s.topic = param<std::string>(s.robot + "_scan_topic", "/" + s.robot + "/scan_slam");
@@ -530,10 +535,14 @@ public:
       if (s.base == s.odom || s.base == s.sensor || s.odom == s.sensor || s.topic.empty())
       {return CallbackReturn::FAILURE;}
     }
-    if (sources_[0].topic == sources_[1].topic) {return CallbackReturn::FAILURE;}
-    for (const auto & a : {sources_[0].base, sources_[0].odom, sources_[0].sensor}) {
-      for (const auto & b : {sources_[1].base, sources_[1].odom, sources_[1].sensor}) {
-        if (a == b) {return CallbackReturn::FAILURE;}
+    for (size_t i = 0; i < sources_.size(); ++i) {
+      for (size_t j = 0; j < i; ++j) {
+        if (sources_[i].topic == sources_[j].topic) {return CallbackReturn::FAILURE;}
+        for (const auto & a : {sources_[i].base, sources_[i].odom, sources_[i].sensor}) {
+          for (const auto & b : {sources_[j].base, sources_[j].odom, sources_[j].sensor}) {
+            if (a == b) {return CallbackReturn::FAILURE;}
+          }
+        }
       }
     }
     const auto result = SlamToolbox::on_configure(state);
@@ -567,10 +576,13 @@ public:
       "/slam_toolbox/anchor_graph", rclcpp::QoS(1).transient_local());
     status_pub_ = create_publisher<std_msgs::msg::String>(
       "/joint_mapping/status", rclcpp::QoS(1).transient_local());
-    alignment_sub_ = create_subscription<std_msgs::msg::String>(
-      param<std::string>("alignment_topic", "/joint_mapping/alignment"),
-      rclcpp::QoS(1).transient_local(),
-      [this](std_msgs::msg::String::ConstSharedPtr msg) {alignment(*msg);});
+    for (size_t i = 1; i < sources_.size(); ++i) {
+      const auto topic = i == 1 ? param<std::string>("alignment_topic", "/joint_mapping/alignment") :
+        "/joint_mapping/alignment/" + sources_[i].robot;
+      alignment_subs_.push_back(create_subscription<std_msgs::msg::String>(
+        topic, rclcpp::QoS(1).transient_local(),
+        [this, i](std_msgs::msg::String::ConstSharedPtr msg) {alignment(i, *msg);}));
+    }
     finalize_ = create_service<std_srvs::srv::Trigger>("/slam_toolbox/finalize_anchors",
       [this](std_srvs::srv::Trigger::Request::SharedPtr,
       std_srvs::srv::Trigger::Response::SharedPtr response) {finalize(*response);});
@@ -605,7 +617,7 @@ public:
   }
   CallbackReturn on_cleanup(const rclcpp_lifecycle::State & state) override
   {
-    active_ = false; timer_.reset(); alignment_sub_.reset(); finalize_.reset();
+    active_ = false; timer_.reset(); alignment_subs_.clear(); finalize_.reset();
     graph_pub_.reset(); status_pub_.reset();
     for (auto & s : sources_) {s = Source{};}
     node_info_.clear();

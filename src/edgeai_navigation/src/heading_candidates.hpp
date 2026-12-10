@@ -105,17 +105,17 @@ HeadingPlan chooseHeadingPlan(const std::vector<double> & headings, double budge
 // comparison score, not the native A* accumulated g-cost (not exposed by Jazzy).
 inline double headingPathCost(const nav_msgs::msg::Path & path,
   nav2_costmap_2d::Costmap2D & map, double cost_penalty, double rotation_penalty,
-  double reverse_penalty, bool allow_unknown)
+  double reverse_penalty)
 {
   if (path.poses.empty()) {return std::numeric_limits<double>::infinity();}
   double score=0.;
   for (size_t i=0;i<path.poses.size();++i) {
     const auto & pose=path.poses[i].pose;
     unsigned int x,y;
-    if (!map.worldToMap(pose.position.x,pose.position.y,x,y)) {return std::numeric_limits<double>::infinity();}
-    const auto value=map.getCost(x,y);
-    if (value==nav2_costmap_2d::LETHAL_OBSTACLE ||
-      (value==nav2_costmap_2d::NO_INFORMATION && !allow_unknown)) {return std::numeric_limits<double>::infinity();}
+    // Collision validity belongs to the native planner. Map samples only rank
+    // its accepted paths, including when the map changes after planning.
+    const auto value=map.worldToMap(pose.position.x,pose.position.y,x,y) ?
+      map.getCost(x,y) : nav2_costmap_2d::NO_INFORMATION;
     if (i==0) {continue;}
     const auto & previous=path.poses[i-1].pose;
     const double dx=pose.position.x-previous.position.x,dy=pose.position.y-previous.position.y;

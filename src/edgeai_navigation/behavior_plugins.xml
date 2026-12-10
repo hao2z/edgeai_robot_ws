@@ -1,5 +1,8 @@
 <library path="occupied_escape">
   <class type="edgeai_navigation::OccupiedEscape" base_class_type="nav2_core::Behavior">
-    <description>Bounded low-speed escape that monotonically removes known body and padding overlap.</description>
+    <description>Bounded low-speed escape that reduces endpoint body or padding overlap.</description>
+  </class>
+  <class type="edgeai_navigation::OccupiedSpin" base_class_type="nav2_core::Behavior">
+    <description>Bounded checked or simulation-only unchecked angular escape, sharing translation escape rules.</description>
   </class>
 </library>

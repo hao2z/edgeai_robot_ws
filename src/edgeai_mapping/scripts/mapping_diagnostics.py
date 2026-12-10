@@ -52,7 +52,7 @@ class MappingDiagnostics(Node):
     def tick(self):
         import math
         poses={}
-        for robot in ('robot1','robot2'):
+        for robot in self.slam.get('sources',{}):
             try:
                 tf=self.buffer.lookup_transform('map',robot+'/base_footprint',Time())
                 if not 0<=(self.get_clock().now()-Time.from_msg(tf.header.stamp)).nanoseconds/1e9<=.6:continue

@@ -23,7 +23,7 @@
 | 观察次数和时间 | search_max_positions、search_timeout_s、search_navigation_timeout_s、search_spin_timeout_s |
 | 末端小步修正 | alignment_* |
 | 距离、朝向、连续停留 | target_radius_m、yaw_tolerance_rad、dwell_s |
-| 任务/导航重试和预算 | rescue_max_retries、navigation_max_retries、wall_timeout_s |
+| 任务/导航重试和预算 | rescue_max_retries、navigation_max_retries、execution_timeout_s |
 
 第一任务将同一搜寻配置用于指定ID和类型；默认双机依次检查ID1/normal与ID2/cooperative，只补搜缺失项。所有目标共用find_targets任务墙钟预算，每个目标另受现有搜寻仿真时间和候选次数限制。单机救援和协作救援本身有独立预算，这尚不是比赛统一13分钟计时。
 

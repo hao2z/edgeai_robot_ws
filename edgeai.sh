@@ -22,7 +22,7 @@ Usage: bash edgeai.sh COMMAND [options]
   check         Check mission dependencies without launching/stopping tests
 Mission/navigation: --duration SEC --controller rpp|dwb|mppi --planner lattice|navfn
                     --domain ID --single-robot --depth-obstacles config|true|false --language zh|en
-                    --joint-mapping (integrated two-robot mapping/exploration)
+                    Task robot membership: selected arena config/robots*.yaml name lists
                     --targets ID:type,... --target-count N (default: selected arena)
                     --task2b-plan FILE (optional editable mission after Task 2A)
                     --runtime-profile debug|performance (default: debug)

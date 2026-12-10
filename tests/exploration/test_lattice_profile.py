@@ -13,6 +13,7 @@ class LatticeProfile(unittest.TestCase):
         resource=ROOT/'src/edgeai_navigation/config'
         config=load_navigation(resource)
         configure_lattice(config,resource,get_package_share_directory('nav2_smac_planner'))
+        configure_controllers(config)
         planners=config['planner_server']['ros__parameters']
         self.assertEqual(planners['GridBased']['plugin'],'edgeai_navigation::XYLatticePlanner')
         self.assertNotIn('heading_search_time',planners['GridBased'])
@@ -20,12 +21,14 @@ class LatticeProfile(unittest.TestCase):
         self.assertEqual(planners['GridBased']['goal_heading_mode'],'ALL_DIRECTION')
         self.assertEqual(planners['GridBased']['goal_heading_count'],4)
         self.assertNotIn('goal_heading_count',planners['GridBasedHeading'])
-        self.assertEqual(planners['GridBased']['heading_search_budget_s'],2.)
+        self.assertEqual(planners['GridBased']['heading_search_budget_s'],10.)
+        self.assertEqual(planners['GridBasedFrontier']['heading_search_budget_s'],10.)
+        self.assertNotIn('heading_search_budget_s',planners['GridBasedHeading'])
         self.assertNotIn('goal_heading_mode',planners['GridBasedHeading'])
         metadata=json.loads(Path(planners['GridBased']['lattice_filepath']).read_text())['lattice_metadata']
         self.assertEqual(metadata['motion_model'],'diff')
         self.assertEqual(metadata['grid_resolution'],.05)
-        self.assertTrue(planners['GridBased']['allow_reverse_expansion'])
+        self.assertFalse(planners['GridBased']['allow_reverse_expansion'])
         self.assertFalse(planners['GridBasedHeading']['allow_reverse_expansion'])
         local=config['local_costmap']['local_costmap']['ros__parameters']
         glob=config['global_costmap']['global_costmap']['ros__parameters']
@@ -39,7 +42,7 @@ class LatticeProfile(unittest.TestCase):
         config=load_navigation(ROOT/'src/edgeai_navigation/config')
         grid=config['global_costmap']['global_costmap']['ros__parameters']
         grid['footprint_padding']=.017
-        configure_peer_costmaps(config,'',{})
+        configure_peer_costmaps(config,'',{}, ('robot1','robot2'))
         settings={'parked_peer_clearance_m':.02}
         parking_geometry(config,settings)
         self.assertEqual(settings['footprint_padding_m'],.017)
@@ -55,7 +58,7 @@ class LatticeProfile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'resolution'):
             configure_lattice(config,resource,get_package_share_directory('nav2_smac_planner'))
 
-    def test_rpp_reverse_switches_agree_with_planner(self):
+    def test_rpp_and_lattice_reverse_switches_are_independent(self):
         resource=ROOT/'src/edgeai_navigation/config'
         for enabled in (True,False):
             config=load_navigation(resource,'rpp')
@@ -69,14 +72,16 @@ class LatticeProfile(unittest.TestCase):
                 shutil.copytree(resource/'navigation_tasks',profiles)
                 for name in ('position','frontier'):
                     p=profiles/(name+'.yaml');settings=yaml.safe_load(p.read_text())
-                    settings['allow_reverse']=enabled;p.write_text(yaml.safe_dump(settings))
+                    settings['planner']['allow_reverse_expansion']=enabled
+                    settings['controller']['allow_reversing']=not enabled
+                    p.write_text(yaml.safe_dump(settings))
                 configure_controllers(config,profiles)
             planners=config['planner_server']['ros__parameters']
             self.assertEqual(planners['GridBased']['allow_reverse_expansion'],enabled)
-            self.assertEqual(control['FollowPath']['allow_reversing'],enabled)
+            self.assertEqual(control['FollowPath']['allow_reversing'],not enabled)
             self.assertFalse(planners['GridBasedHeading']['allow_reverse_expansion'])
             for name in ('FollowPathHeading','FollowPathRescue'):
-                self.assertFalse(control[name]['allow_reversing'])
+                self.assertEqual(control[name]['allow_reversing'],name=='FollowPathRescue')
                 # Shim owns heading alignment; the nested RPP must not repeat it.
                 self.assertTrue(control[name]['rotate_to_goal_heading'])
                 self.assertFalse(control[name]['use_rotate_to_heading'])

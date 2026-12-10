@@ -1,0 +1,9 @@
+# 无最终朝向要求的到点导航：包装 smac_lattice.yaml 的原生规划器。
+# 普通点、前沿等统一继承；任务可在 navigation_tasks/*.yaml 的 planner 中覆盖。
+GridBased:
+  plugin: edgeai_navigation::XYLatticePlanner
+  # 比较候选路径的距离、代价、旋转和倒车，选评分最低者。
+  goal_heading_mode: ALL_DIRECTION  # 全周候选；BIDIRECTIONAL前后两向；DEFAULT输入方向。
+  goal_heading_count: 4  # 仅ALL_DIRECTION：均匀采样原语方向；0用全部（当前16），不自动扩增。
+  heading_search_budget_s: 10.0  # s；所有候选共享墙钟预算，单次搜索仍受原生 max_planning_time 限制。
+  heading_reuse: true  # 同目标优先复用成功朝向，失败再比较其他方向，减少路径抖动。

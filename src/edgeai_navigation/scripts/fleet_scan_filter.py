@@ -14,6 +14,7 @@ from rclpy.executors import ExternalShutdownException
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 from geometry_msgs.msg import PoseWithCovarianceStamped
+from std_srvs.srv import SetBool
 from tf2_ros import Buffer, TransformListener, TransformException
 from edgeai_nav.geometry import compose, relative
 from edgeai_mapping.scan_mask import mask_scan
@@ -36,11 +37,12 @@ def covariance_reliable(covariance,max_xy,max_yaw):
 
 
 class LocalizationScanFilter(Node):
-    """One direction, using only time-aligned estimated TF and AMCL covariance."""
+    """Mask peers using time-aligned estimated TF and localization covariance."""
     def __init__(self,**node_options):
         super().__init__('localization_scan_filter',**node_options)
         defaults=dict(other_base_frame='robot2/base_footprint',own_odom_frame='robot1/odom',
             other_odom_frame='robot2/odom',other_pose_topic='/robot2/amcl_pose',
+            own_pose_topic='amcl_pose',additional_peers='[]',
             bounds=[-.3125,.1125,-.165,.165],margin_m=.05,max_age_s=.5,max_wait_s=.1,
             max_std_xy_m=.15,max_std_yaw_rad=.20)
         for key,value in defaults.items():self.declare_parameter(key,value)
@@ -56,23 +58,37 @@ class LocalizationScanFilter(Node):
         self.covariances={};self.pending=deque();self.stats=Counter();self.last_log=0.
         self.pub=self.create_publisher(LaserScan,'scan_localization',qos_profile_sensor_data)
         pose_qos=rclpy.qos.QoSProfile(depth=1,durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL)
-        self.create_subscription(PoseWithCovarianceStamped,'amcl_pose',
+        self.create_subscription(PoseWithCovarianceStamped,self.p['own_pose_topic'],
             lambda m:self.covariances.update(own=m.pose.covariance),pose_qos)
-        self.create_subscription(PoseWithCovarianceStamped,self.p['other_pose_topic'],
-            lambda m:self.covariances.update(other=m.pose.covariance),pose_qos)
-        self.create_subscription(LaserScan,'scan',self.receive,qos_profile_sensor_data)
+        self.peers=[(self.p['other_base_frame'],self.p['other_odom_frame'],self.p['other_pose_topic'])]
+        self.peers.extend(json.loads(self.p['additional_peers']))
+        for base_frame,_,pose_topic in self.peers:
+            self.create_subscription(PoseWithCovarianceStamped,pose_topic,
+                lambda m,frame=base_frame:self.covariances.__setitem__(frame,m.pose.covariance),pose_qos)
+        self.scan_subscription=self.create_subscription(LaserScan,'scan',self.receive,qos_profile_sensor_data)
+        self.create_service(SetBool,'localization_scan_filter/set_enabled',self.set_enabled)
         self.create_timer(.02,self.process)
-        self.get_logger().info('LOCALIZATION_SCAN_READY: peer='+self.p['other_base_frame']+
+        self.get_logger().info('LOCALIZATION_SCAN_READY: peers='+','.join(peer[0] for peer in self.peers)+
             '; raw scan retained for navigation; uncertain/missing TF passes through')
+
+    def set_enabled(self,request,response):
+        if request.data and self.scan_subscription is None:
+            self.scan_subscription=self.create_subscription(LaserScan,'scan',self.receive,qos_profile_sensor_data)
+        elif not request.data and self.scan_subscription is not None:
+            self.destroy_subscription(self.scan_subscription);self.scan_subscription=None
+            self.pending.clear()
+        response.success=True
+        return response
 
     def receive(self,scan):
         if len(self.pending)>=10:
             _,old=self.pending.popleft();self.pub.publish(old);self.stats['queue_fallback']+=1
         self.pending.append((time.monotonic(),scan))
 
-    def transform(self,scan):
-        if (len(self.covariances)!=2 or not all(covariance_reliable(c,
-                self.p['max_std_xy_m'],self.p['max_std_yaw_rad']) for c in self.covariances.values())):
+    def transform(self,scan,peer):
+        base_frame,odom_frame,_=peer
+        if not all(key in self.covariances and covariance_reliable(self.covariances[key],
+                self.p['max_std_xy_m'],self.p['max_std_yaw_rad']) for key in ('own',base_frame)):
             raise ValueError('uncertain_localization')
         stamp=Time.from_msg(scan.header.stamp)
         age=(self.get_clock().now().nanoseconds-stamp.nanoseconds)/1e9
@@ -80,13 +96,13 @@ class LocalizationScanFilter(Node):
             raise ValueError('stale_scan')
         # A fresh wheel TF alone does not prove that either map->odom estimate is current.
         tf_ages=[]
-        for odom in (self.p['own_odom_frame'],self.p['other_odom_frame']):
+        for odom in (self.p['own_odom_frame'],odom_frame):
             latest=self.buffer.lookup_transform('map',odom,Time())
             tf_age=(self.get_clock().now().nanoseconds-Time.from_msg(latest.header.stamp).nanoseconds)/1e9
             tf_ages.append(tf_age);self.stats['last_tf_age_s']=round(max(tf_ages),3)
             if not -self.p['max_age_s']<=tf_age<=self.p['max_age_s']:
                 raise ValueError('stale_localization_tf')
-        tf=self.buffer.lookup_transform(self.p['other_base_frame'],scan.header.frame_id,stamp).transform
+        tf=self.buffer.lookup_transform(base_frame,scan.header.frame_id,stamp).transform
         q=tf.rotation
         yaw=math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z))
         return [tf.translation.x,tf.translation.y,yaw],age
@@ -94,16 +110,26 @@ class LocalizationScanFilter(Node):
     def process(self):
         while self.pending:
             received,scan=self.pending[0]
-            try:
-                relative_pose,age=self.transform(scan)
-                output,count=mask_scan(scan,relative_pose,self.p['bounds'],self.p['margin_m'])
-                self.stats['filtered_scans']+=1;self.stats['removed_points']+=count
+            matches=[]
+            failures=[]
+            for peer in self.peers:
+                try:
+                    matches.append(self.transform(scan,peer))
+                except TransformException:
+                    failures.append('missing_tf')
+                except ValueError as exc:
+                    failures.append(str(exc))
+            # Use any available peer without waiting for another robot to localize.
+            if not matches and 'missing_tf' in failures and time.monotonic()-received<self.p['max_wait_s']:
+                break
+            output=scan
+            for relative_pose,age in matches:
+                output,count=mask_scan(output,relative_pose,self.p['bounds'],self.p['margin_m'])
+                self.stats['removed_points']+=count
                 self.stats['last_scan_age_s']=round(age,3)
-            except (TransformException,ValueError) as exc:
-                # Allow a bounded interval for TF to catch up to the scan timestamp.
-                if isinstance(exc,TransformException) and time.monotonic()-received<self.p['max_wait_s']:
-                    break
-                output=scan;reason='missing_tf' if isinstance(exc,TransformException) else str(exc)
+            if matches:
+                self.stats['filtered_scans']+=1
+            for reason in failures:
                 self.stats['fallback_'+reason]+=1
             self.pending.popleft();self.pub.publish(output)
         if time.monotonic()-self.last_log>=5.:
@@ -114,17 +140,18 @@ class LocalizationScanFilter(Node):
 class FleetScanFilter(Node):
     def __init__(self):
         super().__init__('fleet_scan_filter')
-        for key,value in [('relative_pose',[0.,-.6,0.]),('root_odom_frame','odom'),
+        for key,value in [('relative_pose',[0.,-.6,0.]),('additional_priors','{}'),('root_odom_frame','odom'),
                           ('bounds',[-.3125,.1125,-.165,.165]),('margin_m',.15),('max_age_s',.5)]:
             self.declare_parameter(key,value)
         self.prior=self.get_parameter('relative_pose').value
+        self.priors={'other':self.prior,**json.loads(self.get_parameter('additional_priors').value)}
         self.frame=self.get_parameter('root_odom_frame').value
         self.bounds=self.get_parameter('bounds').value
         self.margin=self.get_parameter('margin_m').value;self.age=self.get_parameter('max_age_s').value
         self.initial={};self.odom={};self.pending=deque(maxlen=10)
         self.buffer=Buffer();self.listener=TransformListener(self.buffer,self)
         self.pub=self.create_publisher(LaserScan,'scan_slam',qos_profile_sensor_data)
-        for name,topic in [('root','odom'),('other','robot2/odom')]:
+        for name,topic in [('root','odom'),*( (r,'robot2/odom' if r=='other' else '/'+r+'/odom') for r in self.priors)]:
             self.create_subscription(Odometry,topic,lambda m,n=name:self.receive_odom(n,m),qos_profile_sensor_data)
         self.create_subscription(LaserScan,'scan',lambda m:self.pending.append((time.monotonic(),m)),qos_profile_sensor_data)
         self.create_timer(.02,self.process)
@@ -137,17 +164,19 @@ class FleetScanFilter(Node):
         while self.pending:
             received,scan=self.pending[0];stamp=Time.from_msg(scan.header.stamp)
             age=self.get_clock().now().nanoseconds/1e9-stamp.nanoseconds/1e9
-            ready=len(self.initial)==2 and 0<=age<=self.age
-            if ready:
-                other=self.odom['other'];other_stamp=Time.from_msg(other.header.stamp).nanoseconds/1e9
-                ready=abs(other_stamp-stamp.nanoseconds/1e9)<=self.age
+            ready=0<=age<=self.age and 'root' in self.initial and all(
+                r in self.odom and abs(Time.from_msg(self.odom[r].header.stamp).nanoseconds-stamp.nanoseconds)<=self.age*1e9
+                for r in self.priors)
             try:
                 if not ready:raise TransformException('Waiting for fresh follower odometry')
                 tf=self.buffer.lookup_transform(self.frame,scan.header.frame_id,stamp).transform
                 laser=[tf.translation.x,tf.translation.y,2*math.atan2(tf.rotation.z,tf.rotation.w)]
-                other_pose=compose(compose(self.initial['root'],self.prior),
-                    relative(self.initial['other'],planar(other.pose.pose)))
-                output,count=mask_scan(scan,relative(other_pose,laser),self.bounds,self.margin)
+                output,count=scan,0
+                for r,prior in self.priors.items():
+                    other_pose=compose(compose(self.initial['root'],prior),
+                        relative(self.initial[r],planar(self.odom[r].pose.pose)))
+                    output,removed=mask_scan(output,relative(other_pose,laser),self.bounds,self.margin)
+                    count+=removed
             except TransformException:
                 if time.monotonic()-received<self.age:return
                 self.pending.popleft();self.dropped+=1

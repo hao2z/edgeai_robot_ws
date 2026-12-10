@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import rclpy
 from rclpy.action import ActionClient,ActionServer,CancelResponse
@@ -31,10 +32,17 @@ class PeerYieldROS(unittest.TestCase):
             yield_max_cells=20000,yield_max_attempts=2,yield_sample_spacing_m=.2,
             yield_min_distance_m=1.,yield_max_distance_m=3.,yield_requester_clearance_m=1.,
             yield_route_clearance_m=.5,yield_max_candidates=20,yield_navigation_timeout_s=5.))
-        server=PeerYieldServer(settings);peer=rclpy.create_node('yield_fake_nav2')
+        three = case in ('third_only','both')
+        with patch.dict(os.environ,EDGEAI_MISSION_ROBOT_COUNT='3' if three else '2'):
+            server=PeerYieldServer(settings)
+        peer=rclpy.create_node('yield_fake_nav2')
         executor=MultiThreadedExecutor(num_threads=4);executor.add_node(server);executor.add_node(peer)
         thread=threading.Thread(target=executor.spin,daemon=True)
         poses={'robot1':[.55,2.05],'robot2':[2.55,2.05]}
+        if case=='third_only':
+            poses.update(robot2=[1.,1.],robot3=[2.55,2.05])
+        elif case=='both':
+            poses.update(robot2=[1.85,2.05],robot3=[3.25,2.05])
         states={r:dict(phase='ACTIVE' if r=='robot1' else 'IDLE',mode='MANUAL',command_sequence=1) for r in poses}
         if case=='busy_peer':states['robot2']['phase']='ACTIVE'
         if case=='no_blockage':poses['robot2']=[1.,1.]
@@ -65,20 +73,23 @@ class PeerYieldROS(unittest.TestCase):
             return result
         def cancel(h):
             canceled.set();gate.set_result(True);return CancelResponse.ACCEPT
-        async def navigate(h):
-            nav_calls.append(h.request);states['robot2']['phase']='ACTIVE';started.set()
-            if case=='cancel':
-                await gate
-                p=h.request.pose.pose.position;poses['robot2']=[p.x,p.y];h.succeed()
-            else:
-                p=h.request.pose.pose.position;poses['robot2']=[p.x,p.y];h.succeed()
-            states['robot2']['phase']='IDLE'
-            return NavigateToPose.Result()
-        planner=ActionServer(peer,ComputePathToPose,'/robot2/navigation_backend/compute_path_to_pose',plan,
-            callback_group=ReentrantCallbackGroup())
-        navigation=ActionServer(peer,NavigateToPose,'/robot2/navigation/yield_to_pose',navigate,
-            cancel_callback=cancel,callback_group=ReentrantCallbackGroup())
-        client=ActionClient(peer,NavigateToPose,'/robot1/navigation/yield_peer',callback_group=ReentrantCallbackGroup())
+        def navigate_for(robot):
+            async def navigate(h):
+                nav_calls.append(robot);states[robot]['phase']='ACTIVE';started.set()
+                if case=='cancel':
+                    await gate
+                p=h.request.pose.pose.position;poses[robot]=[p.x,p.y];h.succeed()
+                states[robot]['phase']='IDLE'
+                return NavigateToPose.Result()
+            return navigate
+        backends=[]
+        for robot in poses.keys()-{'robot1'}:
+            backends.append(ActionServer(peer,ComputePathToPose,f'/{robot}/navigation_backend/compute_path_to_pose',
+                plan,callback_group=ReentrantCallbackGroup()))
+            backends.append(ActionServer(peer,NavigateToPose,f'/{robot}/navigation/yield_to_pose',navigate_for(robot),
+                cancel_callback=cancel,callback_group=ReentrantCallbackGroup()))
+        check=ActionClient(peer,NavigateToPose,'/robot1/navigation/check_peer_blockage',callback_group=ReentrantCallbackGroup())
+        client=ActionClient(peer,NavigateToPose,'/robot1/navigation/yield_checked_peer',callback_group=ReentrantCallbackGroup())
         def wait(predicate,timeout=8.):
             end=time.monotonic()+timeout
             while not predicate() and time.monotonic()<end:time.sleep(.02)
@@ -86,10 +97,17 @@ class PeerYieldROS(unittest.TestCase):
         thread.start()
         try:
             wait(lambda:all(r in server.states for r in poses) and server.map is not None)
-            self.assertFalse(server.odom_subscriptions)
-            self.assertIsNone(server.listener)
+            self.assertEqual(len(server.odom_subscriptions),len(poses))
+            self.assertIsNotNone(server.listener)
+            self.assertFalse(server.motion_inputs_active)
             goal=NavigateToPose.Goal();goal.pose.header.frame_id='map';goal.pose.pose.position.x=4.45
             goal.pose.pose.position.y=2.05;goal.pose.pose.orientation.w=1.
+            self.assertTrue(check.wait_for_server(timeout_sec=3.))
+            sent=check.send_goal_async(goal);wait(sent.done);diagnosis=sent.result();self.assertTrue(diagnosis.accepted)
+            checked=diagnosis.get_result_async();wait(checked.done)
+            self.assertEqual(checked.result().status, 6 if case=='no_blockage' else 4)
+            self.assertFalse(plan_calls)
+            self.assertFalse(nav_calls)
             self.assertTrue(client.wait_for_server(timeout_sec=3.))
             sent=client.send_goal_async(goal);wait(sent.done);handle=sent.result();self.assertTrue(handle.accepted)
             result=handle.get_result_async()
@@ -107,19 +125,44 @@ class PeerYieldROS(unittest.TestCase):
                 self.assertFalse(canceled.is_set())
                 gate.set_result(True)
             wait(result.done)
-            self.assertEqual(result.result().status,4 if case in ('cancel','success') else 6)
+            self.assertEqual(result.result().status,4 if case in ('cancel','success','third_only','both') else 6,
+                             result.result().result.error_msg)
             self.assertFalse(server.pending)
             self.assertFalse(server.handles)
-            self.assertFalse(server.odom_subscriptions)
-            self.assertIsNone(server.listener)
+            self.assertEqual(len(server.odom_subscriptions),len(poses))
+            self.assertIsNotNone(server.listener)
+            self.assertFalse(server.motion_inputs_active)
+            self.assertEqual(sum(event['phase']=='BLOCKAGE_DIAGNOSIS' for event in events), 2 if case=='both' else 1)
             if case=='success':
                 self.assertEqual(plan_calls,['GridBased']);self.assertEqual(len(nav_calls),1)
                 self.assertTrue(any(e.get('route_released') for e in events))
             elif case=='cancel':self.assertFalse(canceled.is_set())
+            elif case=='third_only':self.assertEqual(nav_calls,['robot3'])
+            elif case=='both':self.assertEqual(nav_calls,['robot2','robot3'])
             else:self.assertFalse(nav_calls)
+            if case=='third_only':
+                # Repeated lifecycle transitions used to destroy subscriptions
+                # while the executor was inspecting their event handles.
+                subscriptions=tuple(server.odom_subscriptions)
+                listener=server.listener
+                for _ in range(12):
+                    sent=check.send_goal_async(goal);wait(sent.done)
+                    repeated=sent.result();self.assertTrue(repeated.accepted)
+                    done=repeated.get_result_async();wait(done.done)
+                    self.assertFalse(server.busy)
+                    self.assertFalse(server.motion_inputs_active)
+                    self.assertEqual(tuple(server.odom_subscriptions),subscriptions)
+                    self.assertIs(server.listener,listener)
+                    self.assertTrue(thread.is_alive())
+
         finally:
             executor.shutdown(timeout_sec=10.);thread.join(timeout=10.)
-            planner.destroy();navigation.destroy();server.destroy_node();peer.destroy_node();rclpy.shutdown()
+            for backend in backends:backend.destroy()
+            server.destroy_node();peer.destroy_node();rclpy.shutdown()
+
+    def test_selects_third_robot_when_it_blocks_the_route(self):self.exercise('third_only')
+
+    def test_moves_two_blocking_peers_in_sequence(self):self.exercise('both')
 
     def test_generated_tree_endpoints_are_available(self):
         # Exercise the installed entry and generated endpoints together: TF
@@ -145,16 +188,53 @@ class PeerYieldROS(unittest.TestCase):
                             'bt_navigator':{'ros__parameters':{'robot_base_frame':frame}}}))
                         paths=managed_trees(ROOT/'src/edgeai_navigation/config/behavior_trees/navigate_with_recovery.xml',tmp,namespace)
                         for path in paths.values():
-                            endpoint=ET.parse(path).find('.//NavigateToPose').get('server_name')
-                            client=ActionClient(node,NavigateToPose,endpoint)
-                            try:self.assertTrue(client.wait_for_server(timeout_sec=5.),endpoint+'\n'+log_path.read_text())
-                            finally:client.destroy()
+                            for action in ET.parse(path).findall('.//OptionalPeerAction'):
+                                endpoint=action.get('server_name')
+                                client=ActionClient(node,NavigateToPose,endpoint)
+                                try:self.assertTrue(client.wait_for_server(timeout_sec=5.),endpoint+'\n'+log_path.read_text())
+                                finally:client.destroy()
                     self.assertIsNone(process.poll(),log_path.read_text())
                 finally:
                     if process.poll() is None:process.send_signal(signal.SIGINT)
                     try:process.wait(timeout=5.)
                     except subprocess.TimeoutExpired:process.kill();process.wait()
                     node.destroy_node();rclpy.shutdown()
+
+    def test_only_first_configured_robot_owns_restartable_shared_service(self):
+        import importlib.util
+        import tempfile
+        from launch import LaunchContext
+        import yaml
+        spec=importlib.util.spec_from_file_location('managed_navigation_test',
+            ROOT/'src/edgeai_navigation/launch/managed_navigation.launch.py')
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'nav.yaml'
+            path.write_text(yaml.safe_dump({
+                'local_costmap':{'local_costmap':{'ros__parameters':{'plugins':[]}}},
+                'bt_navigator':{'ros__parameters':{'recovery_robot_names':['alpha','beta','gamma']}}}))
+            for robot in ('alpha','beta','gamma'):
+                context=LaunchContext()
+                context.launch_configurations.update(namespace=robot,params_file=str(path),
+                    use_sim_time='true',mppi_invert_linear='false')
+                with patch.object(module,'ExecuteProcess',wraps=module.ExecuteProcess) as processes:
+                    module.setup(context)
+                self.assertEqual(processes.call_count,1 if robot=='alpha' else 0)
+                if robot=='alpha':
+                    self.assertTrue(processes.call_args.kwargs['respawn'])
+                    self.assertEqual(processes.call_args.kwargs['respawn_delay'],2.0)
+                    self.assertIn('robots:=["alpha", "beta", "gamma"]',processes.call_args.kwargs['cmd'])
+
+            for enabled in ([], ['smoother_server', 'waypoint_follower']):
+                params = {'navigation_launch': {'ros__parameters': {'optional_servers': enabled}}}
+                with patch.object(module, 'Node', wraps=module.Node) as nodes:
+                    module.navigation_nodes(params, str(path), 'gamma')
+                launched = [call.kwargs['name'] for call in nodes.call_args_list[:-1]]
+                self.assertEqual(set(launched), set([
+                    'controller_server', 'planner_server', 'behavior_server', 'bt_navigator',
+                    'velocity_smoother', 'collision_monitor'] + enabled))
+                manager = nodes.call_args_list[-1].kwargs
+                self.assertEqual(manager['parameters'][0]['node_names'], launched)
 
     def test_active_stopped_requester_and_idle_peer(self):self.exercise('success')
     def test_busy_peer_is_never_dispatched(self):self.exercise('busy_peer')

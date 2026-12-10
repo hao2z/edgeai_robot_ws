@@ -6,8 +6,7 @@ approach_selection:
   enabled: true
   angles_deg: [0, 30, -30, 60, -60]
   max_candidates: 5
-  planning_timeout_s: 5.0
-update_target_during_rescue: false  # 救援期间沿用交接时的地图目标坐标。
+update_target_during_rescue: true  # 救援期间沿用交接时的地图目标坐标。
 target_update_distance_m: 0.10
 target_update_yaw_rad: 0.20
 target_update_interval_s: 1.0
@@ -17,10 +16,13 @@ dwell_s: 3.0  # 连续满足位姿及停车条件，使用仿真时间。
 stopped_linear_mps: 0.02
 stopped_angular_rps: 0.05
 max_data_age_s: 0.5
-navigation_timeout_s: 180.0  # 仿真时间；恢复动作仍由 Nav2 BT 执行。
+navigation_timeout_s: 180.0  # ROS时间；恢复动作仍由 Nav2 BT 执行。
 navigation_max_retries: 2  # ABORTED后最多额外重试2次；取消/控制权变化不重试。
 rescue_max_retries: 2  # 任务级失败后重检，并有界重试；总时间预算不重置。
-navigation_retry_delay_s: 1.0  # 墙钟秒。
+navigation_retry_delay_s: 1.0  # ROS秒。
 navigation_retry_wait_s: 5.0  # 等待空闲控制槽及新鲜TF的墙钟上限。
 retry_tf_max_age_s: 0.15  # 配对位姿的最大仿真时间年龄。
-wall_timeout_s: 6000.0  # 暂停/失联兜底，独立于建图 Duration。
+execution_timeout_s: 3600.0  # 任务执行的ROS时间预算，独立于建图 Duration。
+
+# ROS seconds for a rescue polling unit response; service discovery uses wall time.
+unit_response_timeout_s: 10.0

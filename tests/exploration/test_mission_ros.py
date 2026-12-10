@@ -19,7 +19,9 @@ from tf2_ros import StaticTransformBroadcaster
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'src/edgeai_mission/scripts'))
+sys.path.insert(0,str(ROOT/'src/edgeai_mission'))
 from prepare_mission import load_task2b_plan
+from edgeai_tasks.mission_fleet import fleet_layout
 
 COMPETITION_TARGETS=[dict(id=i,type='normal') for i in (1,2,3)] + [dict(id=10,type='cooperative')]
 WORKER='''import argparse,json,time,signal,subprocess
@@ -49,7 +51,7 @@ from std_srvs.srv import Trigger
 p=argparse.ArgumentParser();p.add_argument('--task');p.add_argument('--config');p.add_argument('--target-ids',type=int,nargs='+',default=[]);a=p.parse_args()
 c=json.loads(Path(a.config).read_text());d=Path(c['directory']);okay=False;first=True;counts={}
 attempt=0
-if c.get('scenario') in ('task2a_dwell_timeout','task2b_dwell_timeout') and a.task=='cooperative_rescue':
+if c.get('scenario') in ('task2a_dwell_timeout','task2b_dwell_timeout') and (a.task=='cooperative_rescue' or (a.task=='fleet_rescue' and 'instruction_options' in c and a.target_ids==[10])):
  attempts=d/'cooperative_rescue-attempts'
  attempt=int(attempts.read_text())+1 if attempts.exists() else 1
  attempts.write_text(str(attempt))
@@ -70,7 +72,13 @@ def handle(op,response):
  counts[op]=counts.get(op,0)+1
  data=dict(complete=True,needs_correction=False,category='failure',reason='fake failure')
  scenario=c.get('scenario')
+ if scenario=='task2b_interrupt' and a.task=='fleet_rescue' and 'instruction_options' in c:
+  update=d/'task2b-live-update.json'
+  if update.exists():
+   change=json.loads(update.read_text());a.target_ids=[t['target_id'] for t in change['tasks']]
+   (d/'live-worker-pid').write_text(str(__import__('os').getpid()))
  if a.task=='explore' and op=='check_complete' and scenario=='explore_incomplete':data['complete']=False
+ if scenario=='task2b_interrupt' and a.task=='fleet_rescue' and 'instruction_options' in c and a.target_ids==[1] and op=='check_complete':data['complete']=False
  if a.task=='single_rescue' and op=='check_complete' and scenario=='localization_runtime_died':data['complete']=False
  if a.task=='find_targets' and op=='poll' and (scenario or '').startswith('search_'):
   success=False
@@ -84,8 +92,8 @@ def handle(op,response):
  if scenario=='correction' and op=='check_rescue' and counts[op]==1:data.update(complete=False,needs_correction=True)
  if scenario in ('activation_retry','activation_exhausted') and a.task=='cooperative_rescue' and op=='wait_navigation_ready':
   success=counts[op]>({'activation_retry':1,'activation_exhausted':100}[scenario])
- if a.task=='cooperative_rescue' and op=='advance_rescues' and ((scenario=='task2a_dwell_timeout' and attempt==1) or
-                                          (scenario=='task2b_dwell_timeout' and 2<=attempt<=3)):
+ if op=='advance_rescues' and ((a.task=='cooperative_rescue' and scenario=='task2a_dwell_timeout' and attempt==1) or
+                              (a.task=='fleet_rescue' and scenario=='task2b_dwell_timeout' and 'instruction_options' in c and a.target_ids==[10] and attempt<=2)):
   success=False
   data.update(category='dwell_timeout',reason='robot2 outside rescue region')
  if op in ('record_success','record_search_result') and success:okay=True
@@ -103,8 +111,8 @@ finally:
  result=dict(success=okay,cleanup_ok=True)
  if a.task in ('single_rescue','cooperative_rescue','fleet_rescue') and okay:
   result['completed_target_ids']=[] if a.task=='single_rescue' and c.get('scenario')=='rescue_incomplete' else a.target_ids
-  if c.get('scenario') in ('task2b_partial','task2b_recovers') and a.target_ids==[1,3]:result['completed_target_ids']=[1]
-  if c.get('scenario')=='task2b_partial' and a.target_ids==[3]:result['completed_target_ids']=[]
+  if c.get('scenario') in ('task2b_partial','task2b_recovers') and a.target_ids==[4,1,3,2]:result['completed_target_ids']=[4,1]
+  if c.get('scenario')=='task2b_partial' and a.target_ids==[3,2]:result['completed_target_ids']=[]
  if a.task=='find_targets' and okay:
   missing_type={'search_normal_only':'cooperative','search_single_robot_partial':'normal',
                 'search_cooperative_only':'normal'}.get(c.get('scenario'))
@@ -132,9 +140,18 @@ def publish(**data):
 if scenario=='localization_start_failed' or scenario=='localization_start_retry' and n==1:
  publish(ready=False,phase='FAILED',reason='test AMCL startup failure');raise SystemExit(1)
 publish(ready=False,phase='STARTING')
-if scenario=='localization_state_unreadable':state.chmod(0)
-time.sleep(.6 if scenario=='localization_state_unreadable' else .4)
-if scenario=='localization_state_unreadable':state.chmod(0o600)
+if scenario=='localization_state_unreadable':
+ state.write_text('{')
+ # Repeat distinct parse errors until observed: feedback sent before action
+ # acceptance can arrive before the coordinator has registered its goal.
+ deadline=time.monotonic()+4.
+ events=d/'mission-events.jsonl'
+ fault=0
+ while time.monotonic()<deadline:
+  if events.exists() and 'LOCALIZATION_STATE_RETRY' in events.read_text():break
+  tmp=state.with_suffix('.tmp');tmp.write_text('{' if fault%2 else '!');tmp.replace(state)
+  fault+=1;time.sleep(.1)
+else:time.sleep(.4)
 publish(ready=True,phase='READY')
 signal.signal(signal.SIGTERM,lambda *_:exit(0))
 while True:
@@ -144,38 +161,116 @@ while True:
 
 
 class MissionROS(unittest.TestCase):
-    def exercise(self, *, cooperative=False, rescue=True, joint=False, localization=False, ready_delay=0., fail=None, block=None, timeout=5., complete=True, dead_process=False, omit_result=None, false_zero_exit=False, owned_navigation=False, scenario=None, kill_task_server=False, known_cells=100, grow_map=False, publish_map=True, task2b_plan=None):
+    def test_manual_stage_selection_reuses_registered_tree_and_checks_prerequisites(self):
+        rclpy.init()
+        peer=rclpy.create_node('manual_stage_test_peer')
+        process=None
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                directory=Path(temporary)
+                # A selected stage must recreate this tree, rather than a second
+                # hardcoded workflow with different readiness/recovery checks.
+                tree=directory/'tree.xml'
+                tree.write_text('<root BTCPP_format="4" main_tree_to_execute="Main">'
+                    '<BehaviorTree ID="Main"><Sequence>'
+                    '<MissionStageEnabled stage="target_search"/>'
+                    '<AlwaysFailure/></Sequence></BehaviorTree></root>')
+                config=directory/'config.json'
+                config.write_text(json.dumps(dict(directory=str(directory),
+                    remote_execution=True,cooperative=False,rescue_enabled=False,
+                    tree=str(tree),continue_on_task_failure=True,required_targets=[],
+                    stage_management=dict(status_timeout_s=60.),execution_timeout_s=60.,
+                    fleet=dict(localization_robots=['scout','helper','reserve']))))
+                executable=Path(get_package_prefix('edgeai_mission'))/'lib/edgeai_mission/mission_coordinator'
+                with (directory/'coordinator.log').open('w') as log:
+                    process=subprocess.Popen([str(executable),'--ros-args','-p',
+                        'config:='+str(config)],stdout=log,stderr=log)
+                    def call(name):
+                        client=peer.create_client(Trigger,name)
+                        try:
+                            self.assertTrue(client.wait_for_service(timeout_sec=8.))
+                            future=client.call_async(Trigger.Request())
+                            rclpy.spin_until_future_complete(peer,future,timeout_sec=8.)
+                            self.assertTrue(future.done())
+                            return future.result()
+                        finally:
+                            peer.destroy_client(client)
+                    status=json.loads(call('/mission/control/status').message)
+                    self.assertEqual(status['session'],directory.name)
+                    denied=call('/mission/start_stage/task2b')
+                    self.assertFalse(denied.success)
+                    self.assertIn('map',denied.message)
+                    accepted=call('/mission/start_stage/mapping')
+                    self.assertTrue(accepted.success,accepted.message)
+                    deadline=time.monotonic()+8.
+                    while time.monotonic()<deadline:
+                        status=json.loads(call('/mission/control/status').message)
+                        if status['stage']=='mapping' and not status['switching']:break
+                        time.sleep(.05)
+                    self.assertEqual(status['stage'],'mapping')
+                    self.assertEqual(status['error'],'')
+                    events=[json.loads(line) for line in
+                        (directory/'mission-events.jsonl').read_text().splitlines()]
+                    self.assertTrue(any(e['phase']=='STAGE_STARTED' for e in events))
+        finally:
+            if process and process.poll() is None:
+                process.terminate()
+                try:process.wait(timeout=8.)
+                except subprocess.TimeoutExpired:process.kill();process.wait()
+            peer.destroy_node()
+            rclpy.shutdown()
+
+    def exercise(self, *, cooperative=False, rescue=True, joint=False, localization=False, ready_delay=0., fail=None, block=None, timeout=5., complete=True, dead_process=False, omit_result=None, false_zero_exit=False, owned_navigation=False, scenario=None, kill_task_server=False, known_cells=100, grow_map=False, publish_map=True, task2b_plan=None, remote_execution=False, fleet_config=None):
         rclpy.init();peer=rclpy.create_node('mission_test_peer')
         publisher=peer.create_publisher(Empty,'/exploration_complete',QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
         maps=peer.create_publisher(OccupancyGrid,'/map',QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
         monitor=peer.create_publisher(Int32,'/explore/available_frontiers',1)
-        pub1=peer.create_publisher(Odometry,'/robot1/odom',10);pub2=peer.create_publisher(Odometry,'/robot2/odom',10)
+        fleet=fleet_config or fleet_layout(cooperative,(dict(robot1=[0.,0.,0.],robot2=[0.0, -0.6, 0.0]) if (joint) or (cooperative) else dict(robot1=[0.,0.,0.])),(list(dict(robot1=[0.,0.,0.],robot2=[0.0, -0.6, 0.0]) if (joint) or (cooperative) else dict(robot1=[0.,0.,0.]))[:2 if joint else 1]))
+        odometry={robot:peer.create_publisher(Odometry,f'/{robot}/odom',10)
+                  for robot in fleet['localization_robots']}
         broadcaster=StaticTransformBroadcaster(peer)
-        tf=TransformStamped();tf.header.frame_id='map';tf.child_frame_id='robot1/odom';tf.transform.rotation.w=1.
-        broadcaster.sendTransform(tf)
+        transforms=[]
+        for robot in fleet['mapping_robots']:
+            tf=TransformStamped();tf.header.frame_id='map';tf.child_frame_id=f'{robot}/odom'
+            tf.transform.rotation.w=1.
+            transforms.append(tf)
+        broadcaster.sendTransform(transforms)
         # The stop endpoint confirms that mission cancellation reaches robot authority.
         stops=[]
         def stop(_,response):stops.append(True);response.success=True;return response
-        peer.create_service(Trigger,'/robot1/navigation_authority/stop',stop)
-        if cooperative or joint:peer.create_service(Trigger,'/robot2/navigation_authority/stop',stop)
+        services=[peer.create_service(Trigger,f'/{robot}/navigation_authority/stop',stop)
+                  for robot in fleet['localization_robots']]
         process=None
         try:
             with tempfile.TemporaryDirectory() as temporary:
                 d=Path(temporary);worker=d/'worker.py';worker.write_text(WORKER)
                 units=d/'units.py';units.write_text(UNITS)
-                c=dict(directory=str(d),project_root=str(ROOT),cooperative=cooperative,rescue_enabled=rescue,
+                c=dict(directory=str(d),project_root=str(ROOT),cooperative=cooperative,rescue_enabled=rescue,use_sim_time=False,
+                    remote_execution=remote_execution,
                     joint_mapping=joint,initial_pose_seed=not joint,
                     backend='frontier',initial_relative_pose=[0.,-.6,0.],
                     required_targets=[dict(id=1,type='normal')]+([dict(id=2,type='cooperative')] if cooperative else []),
                     worker_script=str(worker),tree=str(ROOT/'src/edgeai_mission/config/integrated.xml'),
                     unit_worker_script=str(units),task_trees={t:str(ROOT/'src/edgeai_mission/config/tasks'/('fleet_rescue.xml' if t in ('single_rescue','cooperative_rescue') else f'{t}.xml')) for t in ('explore','find_targets','single_rescue','cooperative_rescue','fleet_rescue')},
-                    task_wall_timeout_s=dict(explore=timeout),
-                    exploration_timeout_s=timeout,wall_timeout_s=25.,fail_step=fail,
+                    task_timeout_s=dict(explore=timeout),
+                    exploration_timeout_s=timeout,execution_timeout_s=25.,fail_step=fail,
                     block_step=block or ('supplement_mapping' if scenario in ('frontier_during_supplement','monitor_missing') else None),
                     mapping=dict(min_known_area_m2=18.,supplement_attempts=3,reposition_timeout_s=60.),
                     omit_result=omit_result,false_zero_exit=false_zero_exit,owned_navigation=owned_navigation,scenario=scenario)
                 if scenario in ('mixed_rescue','mixed_task2b'):
                     c['fleet_rescue']=True
+                c['fleet']=fleet
+                if scenario=='task2b_interrupt':
+                    c.update(fleet_rescue=True,task2b_interactive=True,execution_timeout_s=65.,
+                             required_targets=COMPETITION_TARGETS)
+                    c['task_timeout_s'].update(single_rescue=30.,cooperative_rescue=30.,fleet_rescue=30.)
+                    # Test only live Task 2B updates; mapping/lifecycle launch is outside this contract.
+                    tree=d/'task2b.xml'
+                    tree.write_text('<root BTCPP_format="4"><BehaviorTree ID="Main"><Task2BPlan>'
+                        '<ExecuteTask stage="2B" task="{b_action}" target_ids="{b_targets}" '
+                        'request_id="{b_request}" task_options="{b_options}" outcome="{b_outcome}"/>'
+                        '</Task2BPlan></BehaviorTree></root>')
+                    c['tree']=str(tree)
                 if scenario=='mixed_task2b':
                     c['task2b_plan']=[
                         dict(id='single',target_id=1,kind='normal',requires_success=[]),
@@ -185,23 +280,24 @@ class MissionROS(unittest.TestCase):
                 if scenario=='search_single_robot_partial':
                     c['required_targets'].append(dict(id=3,type='normal'))
                 if scenario in ('task2b_full','task2b_partial','task2b_recovers'):
-                    c['wall_timeout_s']=45.
+                    c['execution_timeout_s']=45.
                     c['required_targets'] += [dict(id=i,type='normal') for i in (3,4)]
                     c['task2b_plan']=[dict(id=name,target_id=target,
                         kind='cooperative' if target==2 else 'normal',requires_success=deps)
                         for name,target,deps in [('first',4,[]),('left',1,['first']),
                                                 ('right',3,['first']),('joint',2,['left','right'])]]
                 if task2b_plan is not None:
-                    c['wall_timeout_s']=45.
+                    c['execution_timeout_s']=45.
                     c['required_targets']=COMPETITION_TARGETS
                     c['task2b_plan']=load_task2b_plan(task2b_plan,COMPETITION_TARGETS)
                 if scenario in ('task2b_interactive','task2b_dwell_timeout'):
-                    c.update(wall_timeout_s=45.,required_targets=COMPETITION_TARGETS,task2b_interactive=True)
-                    c['task_wall_timeout_s'].update(single_rescue=15.,cooperative_rescue=15.)
+                    c.update(execution_timeout_s=45.,required_targets=COMPETITION_TARGETS,task2b_interactive=True)
+                    c['task_timeout_s'].update(single_rescue=15.,cooperative_rescue=15.)
                 if scenario in ('task2a_dwell_timeout','task2b_dwell_timeout'):
                     c.update(continue_on_task_failure=True,task_retry_delay_s=.1,task_attempts=dict(cooperative_rescue=1))
-                    c['task_wall_timeout_s'].update(single_rescue=30.,cooperative_rescue=30.)
+                    c['task_timeout_s'].update(single_rescue=30.,cooperative_rescue=30.)
                 if scenario=='missing_mapping_reference':c['initial_pose_seed']=False
+                if c.get('task2b_plan') or c.get('task2b_interactive'):c['fleet_rescue']=True
                 config=d/'config.json';config.write_text(json.dumps(c))
                 if localization:
                     localization_worker=d/'localization.py';localization_worker.write_text(LOCALIZATION)
@@ -214,14 +310,28 @@ class MissionROS(unittest.TestCase):
                     pid=99999999 if dead_process else os.getpid(),start_ticks=identity))))
                 log=(d/'coordinator.log').open('w+')
                 executable=Path(get_package_prefix('edgeai_mission'))/'lib/edgeai_mission/mission_coordinator'
+                stage_manager=subprocess.Popen(['python3',str(ROOT/'src/edgeai_mission/scripts/stage_manager.py'),
+                    '--config',str(config),'--ros-args','-p','use_sim_time:=false'],stdout=log,stderr=log)
                 process=subprocess.Popen([str(executable),'--ros-args','-p','use_sim_time:=false','-p','config:='+str(config)],stdout=log,stderr=log)
-                began=time.monotonic();deadline=began+max(35.,c['wall_timeout_s']+10.);cancel_sent=None
+                began=time.monotonic();deadline=began+max(35.,c['execution_timeout_s']+10.);cancel_sent=None
                 while process.poll() is None and time.monotonic()<deadline:
                     rclpy.spin_once(peer,timeout_sec=.02)
                     odom=Odometry();odom.header.stamp=peer.get_clock().now().to_msg();odom.pose.pose.orientation.w=1.
-                    pub1.publish(odom);pub2.publish(odom)
+                    for publisher_odom in odometry.values():publisher_odom.publish(odom)
                     events=(d/'mission-events.jsonl').read_text() if (d/'mission-events.jsonl').exists() else ''
                     called=(d/'calls.jsonl').read_text() if (d/'calls.jsonl').exists() else ''
+                    if scenario=='task2b_interrupt':
+                        for number,target in ((1,1),(2,3)):
+                            folder=d/f'task2b-round-{number}'
+                            if number==2 and '"state":"running"' not in events:continue
+                            if number==2:folder.mkdir(exist_ok=True)
+                            if folder.exists() and not (folder/'task2b-submitted.json').exists():
+                                (folder/'task2b-update.json').write_text(json.dumps(dict(mode='replace',changed_target_ids=[target])))
+                                temporary_plan=folder/'submit.tmp'
+                                temporary_plan.write_text(json.dumps([dict(id=f'target_{target}',target_id=target,
+                                    kind='normal',operation='rescue',robots=['robot2'],requires_success=[])]))
+                                temporary_plan.replace(folder/'task2b-submitted.json')
+                        if (d/'task2b-round-3').exists():(d/'task2b-round-3/finish').touch()
                     if scenario in ('task2b_interactive','task2b_dwell_timeout'):
                         first_target=10 if scenario=='task2b_dwell_timeout' else 2
                         for round_number,target_id in ((1,first_target),(2,3)):
@@ -261,6 +371,7 @@ class MissionROS(unittest.TestCase):
                 if process.poll() is None:
                     process.terminate();process.wait(timeout=20.)
                     log.seek(0);self.fail('Coordinator timeout: '+log.read())
+                stage_manager.terminate();stage_manager.wait(timeout=40.)
                 log.seek(0);output=log.read();log.close()
                 self.assertTrue((d/'mission-result.json').exists(),output)
                 result=json.loads((d/'mission-result.json').read_text())
@@ -270,8 +381,17 @@ class MissionROS(unittest.TestCase):
                     events.extend(dict(phase='UNIT_CALL',**json.loads(line)) for line in (d/'unit-calls.jsonl').read_text().splitlines())
                 self.assertTrue(stops,'No authority stop at mission end')
                 if block:self.assertIsNotNone(cancel_sent)
-                if cooperative and c.get('initial_pose_seed',True):self.assertTrue((d/'mission-reference.json').exists())
-                if not c.get('initial_pose_seed',True):self.assertFalse((d/'mission-reference.json').exists())
+                if cooperative and c.get('initial_pose_seed',True) and scenario!='task2b_interrupt':self.assertTrue((d/'mission-reference.json').exists())
+                # Compass reference exists even when no synthetic robot TF is seeded.
+                if not c.get('initial_pose_seed',True) and publish_map:
+                    self.assertTrue((d/'mission-reference.json').exists())
+                references=[e for e in events if e['phase']=='INITIAL_REFERENCE']
+                if references:
+                    reference=json.loads((d/'mission-reference.json').read_text())
+                    self.assertEqual(len(references),1)
+                    self.assertEqual(set(reference['initial_odoms']),set(fleet['localization_robots']))
+                    self.assertEqual(references[0]['primary_start_map'],reference['mapping_start_pose'])
+                    self.assertEqual(references[0]['arena_in_map'],reference['arena_in_map'])
                 if owned_navigation:
                     pid=json.loads((d/'mission-owned-navigation.json').read_text())['pid']
                     path=Path('/proc')/str(pid)/'stat'
@@ -281,8 +401,126 @@ class MissionROS(unittest.TestCase):
                 return result,calls,events
         finally:
             if process and process.poll() is None:process.kill();process.wait()
+            if 'stage_manager' in locals() and stage_manager.poll() is None:
+                stage_manager.terminate();stage_manager.wait(timeout=40.)
             peer.destroy_node();rclpy.shutdown()
 
+
+    def test_task2b_live_update_retains_round_history(self):
+        result,_,events=self.exercise(cooperative=True,localization=True,scenario='task2b_interrupt')
+        self.assertTrue(result['success'],result)
+        outcomes=result['task2b_results']
+        self.assertEqual([(r['round'],r['state']) for r in outcomes],[(1,'canceled'),(2,'succeeded')])
+        self.assertTrue(any(e['phase']=='TASK2B_PLAN_UPDATED' and e['live'] for e in events))
+        self.assertTrue(any(e['phase']=='TASK2B_ROUND_FINISHED' and e['round']==1 for e in events))
+
+    def remote_state(self, fault=None):
+        """Exercise the remote contract without local stage files, odometry or TF."""
+        rclpy.init();peer=rclpy.create_node('remote_stage_test_peer')
+        publisher=peer.create_publisher(String,'/mission/stages/state',
+            QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        def stop(_,response):response.success=True;return response
+        services=[peer.create_service(Trigger,f'/{robot}/navigation_authority/stop',stop)
+                  for robot in ('scout','helper','reserve')]
+        process=None
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                d=Path(temporary)
+                tree=d/'tree.xml'
+                tree.write_text('<root BTCPP_format="4"><BehaviorTree ID="Main">'
+                                '<AwaitMappingReady/></BehaviorTree></root>')
+                config=d/'config.json'
+                config.write_text(json.dumps(dict(directory=str(d),remote_execution=True,
+                    cooperative=False,rescue_enabled=False,joint_mapping=False,tree=str(tree),
+                    execution_timeout_s=12.,fleet=dict(localization_robots=['scout','helper','reserve']),
+                    stage_management=dict(status_timeout_s=2.5))))
+                # Contradictory local files must have no effect on remote readiness/health.
+                (d/'ready').touch()
+                (d/'mission-processes.json').write_text('{invalid local process record')
+                for task in ('explore','find_targets','single_rescue','cooperative_rescue','fleet_rescue'):
+                    (d/f'task-{task}-worker-process.json').write_text('{invalid local process record')
+                reference=dict(mapping_start_pose=[1.,2.,.3],arena_in_map=[1.,2.,-1.2],
+                    initial_odoms={r:[0.,0.,0.] for r in ('scout','helper','reserve')},
+                    compass_convention='test reference preserved verbatim')
+                status=dict(session_id=d.name,mapping_ready=False,reference=reference,
+                    health=dict(healthy=True,reason=''),localization=dict(ready=False))
+                executable=Path(get_package_prefix('edgeai_mission'))/'lib/edgeai_mission/mission_coordinator'
+                with (d/'coordinator.log').open('w+') as log:
+                    process=subprocess.Popen([str(executable),'--ros-args','-p','use_sim_time:=false',
+                        '-p','config:='+str(config)],stdout=log,stderr=log)
+                    began=time.monotonic();seen=False;graph=None;events=[]
+                    while process.poll() is None and time.monotonic()-began<15.:
+                        rclpy.spin_once(peer,timeout_sec=.03)
+                        events_path=d/'mission-events.jsonl'
+                        events=[json.loads(line) for line in events_path.read_text().splitlines()] if events_path.exists() else []
+                        seen=seen or any(e['phase']=='INITIAL_REFERENCE' for e in events)
+                        if fault=='missing':continue
+                        if fault=='expired' and seen:continue
+                        if fault=='unhealthy':status['health']=dict(healthy=False,reason='local mapping process exited')
+                        if fault=='missing_health':status.pop('health',None)
+                        if fault=='foreign_session':status['session_id']='another-session'
+                        if fault=='malformed_reference':status['reference']={'mapping_start_pose':[1.]}
+                        if fault is None and seen and not status['mapping_ready']:
+                            self.assertNotIn('MAPPING_READY',{e['phase'] for e in events})
+                            graph=(peer.get_publisher_names_and_types_by_node('mission_coordinator','/'),
+                                   peer.get_subscriber_names_and_types_by_node('mission_coordinator','/'))
+                            status['mapping_ready']=True
+                            (d/'ready').unlink(missing_ok=True)
+                        publisher.publish(String(data=json.dumps(status)))
+                    if process.poll() is None:
+                        process.terminate();process.wait(timeout=15.)
+                        log.seek(0);self.fail('Remote coordinator timeout: '+log.read())
+                    log.seek(0);output=log.read()
+                self.assertTrue((d/'mission-result.json').exists(),output)
+                result=json.loads((d/'mission-result.json').read_text())
+                events=[json.loads(line) for line in (d/'mission-events.jsonl').read_text().splitlines()]
+                references=[e for e in events if e['phase']=='INITIAL_REFERENCE']
+                if seen:
+                    self.assertEqual(json.loads((d/'mission-reference.json').read_text()),reference)
+                    self.assertEqual(len(references),1)
+                else:
+                    self.assertFalse((d/'mission-reference.json').exists())
+                    self.assertEqual(references,[])
+                if graph:
+                    publishers,subscribers=graph
+                    self.assertFalse({'/tf','/tf_static'} & {name for name,_ in publishers})
+                    self.assertFalse(any(name.endswith('/odom') for name,_ in subscribers))
+                if fault is None:self.assertIsNotNone(graph,'Coordinator graph was not observed')
+                return result,events
+        finally:
+            if process and process.poll() is None:
+                process.terminate()
+                try:process.wait(timeout=15.)
+                except subprocess.TimeoutExpired:process.kill();process.wait()
+            peer.destroy_node();rclpy.shutdown()
+
+    def test_remote_stage_state_owns_readiness_reference_and_health(self):
+        result,events=self.remote_state()
+        self.assertTrue(result['success'],result)
+        self.assertIn('MAPPING_READY',{e['phase'] for e in events})
+
+    def test_remote_stage_faults_block_mapping_without_local_pid_reads(self):
+        for fault,reason in [('unhealthy','local mapping process exited'),
+                             ('missing_health','health unavailable'),
+                             ('missing','status unavailable'),('expired','status expired'),
+                             ('foreign_session','status unavailable'),
+                             ('malformed_reference','wall budget exhausted')]:
+            with self.subTest(fault=fault):
+                result,events=self.remote_state(fault)
+                self.assertFalse(result['success'],result)
+                self.assertIn(reason,result['reason'])
+                self.assertNotIn('MAPPING_READY',{e['phase'] for e in events})
+
+    def test_remote_localization_loss_blocks_rescue(self):
+        result,_,_=self.exercise(localization=True,remote_execution=True,scenario='localization_runtime_died')
+        self.assertFalse(result['success'],result)
+        self.assertIn('localization runtime exited or lost readiness',result['reason'])
+
+    def test_local_stage_reference_covers_configured_fleet(self):
+        fleet=fleet_layout(False,dict(scout=[0.0, 0.0, 0.0], helper=[0.0, -0.6, 0.0], reserve=[0.0, 0.6, 0.0]),list(dict(scout=[0.0, 0.0, 0.0], helper=[0.0, -0.6, 0.0], reserve=[0.0, 0.6, 0.0]))[:2])
+        result,_,events=self.exercise(joint=True,rescue=False,fleet_config=fleet)
+        self.assertTrue(result['success'],result)
+        self.assertEqual(len([e for e in events if e['phase']=='INITIAL_REFERENCE']),1)
 
     def test_localization_precedes_s1_and_is_reused_by_c1(self):
         result,calls,events=self.exercise(cooperative=True,localization=True)
@@ -295,7 +533,7 @@ class MissionROS(unittest.TestCase):
         self.assertEqual([(r['target_ids'],r['completed_target_ids']) for r in result['rescue_results']],
                          [([1],[1]),([2],[2])])
         c1_units=[e.get('unit') for e in events if e.get('task')=='cooperative_rescue' and e['phase']=='UNIT_CALL']
-        self.assertIn('wait_navigation_ready',c1_units)
+        self.assertIn('dispatch_rescues',c1_units)
         self.assertNotIn('localize',c1_units)
 
     def test_transient_localization_state_read_failure_does_not_abort_handover(self):
@@ -315,9 +553,9 @@ class MissionROS(unittest.TestCase):
 
     def test_task2b_batches_parallel_targets_and_respects_success_dependencies(self):
         for scenario,expected in (
-            ('task2b_full',[[4],[1,3],[2]]),
-            ('task2b_partial',[[4],[1,3],[3]]),
-            ('task2b_recovers',[[4],[1,3],[3],[2]]),
+            ('task2b_full',[[4,1,3,2]]),
+            ('task2b_partial',[[4,1,3,2],[3,2]]),
+            ('task2b_recovers',[[4,1,3,2],[3,2]]),
         ):
             with self.subTest(scenario=scenario):
                 result,_,events=self.exercise(cooperative=True,localization=True,scenario=scenario)
@@ -361,9 +599,9 @@ class MissionROS(unittest.TestCase):
     def test_task2b_competition_plans(self):
         plans=Path(os.environ.get('EDGEAI_TASK2B_TEST_PLANS',
                                  ROOT/'src/edgeai_mission/config/task2b'))
-        for name,expected in [('competition_dependencies',[[2],[1,3],[10]]),
-                              ('competition_parallel_then_t2',[[1,3],[2]]),
-                              ('competition_cooperative_first',[[10],[2]])]:
+        for name,expected in [('competition_dependencies',[[1,2,3,10]]),
+                              ('competition_parallel_then_t2',[[1,2,3]]),
+                              ('competition_cooperative_first',[[2,10]])]:
             with self.subTest(plan=name):
                 result,_,events=self.exercise(cooperative=True,localization=True,
                                               task2b_plan=plans/f'{name}.yaml')

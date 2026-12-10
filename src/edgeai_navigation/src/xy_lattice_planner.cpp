@@ -12,13 +12,12 @@
 #include "tf2/utils.h"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 #include "nlohmann/json.hpp"
-#include "lattice_heading_order.hpp"
 #include "heading_candidates.hpp"
 
 namespace edgeai_navigation
 {
 // Jazzy compatibility for upstream ALL_DIRECTION / BIDIRECTIONAL goal headings.
-// Compare native, footprint-checked paths rather than returning the first yaw.
+// Compare paths accepted by the native planner rather than returning the first yaw.
 class XYLatticePlanner : public nav2_core::GlobalPlanner
 {
 public:
@@ -33,7 +32,7 @@ public:
       };
     parameter("goal_heading_mode",std::string("ALL_DIRECTION"));
     parameter("goal_heading_count",4);
-    parameter("heading_search_budget_s",2.0);
+    parameter("heading_search_budget_s",10.0);
     parameter("heading_reuse",true);
     node_->get_parameter(name+".goal_heading_mode",mode_);
     node_->get_parameter(name+".goal_heading_count",heading_count_);
@@ -43,7 +42,6 @@ public:
       heading_count_<0 || !std::isfinite(budget_) || budget_<=0) {throw std::runtime_error("Invalid goal heading search configuration");}
     lattice_ = loader_.createSharedInstance("nav2_smac_planner::SmacPlannerLattice");
     lattice_->configure(parent, name, tf, costmap);
-    node_->get_parameter(name + ".allow_unknown", allow_unknown_);
     node_->get_parameter(name+".cost_penalty",cost_penalty_);
     node_->get_parameter(name+".rotation_penalty",rotation_penalty_);
     node_->get_parameter(name+".reverse_penalty",reverse_penalty_);
@@ -82,19 +80,6 @@ public:
       });
     if (mode_=="DEFAULT") {headings={preferred};}
     else if (mode_=="BIDIRECTIONAL") {headings={preferred,std::remainder(preferred+M_PI,2*M_PI)};}
-    // Try footprint-clear goal orientations first, before requesting a native
-    // search for an endpoint that already intersects a wall.
-    unsigned int clear_count = 0;
-    {
-      auto * map = costmap_ros_->getCostmap();
-      std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
-      const auto footprint = costmap_ros_->getRobotFootprint();
-      auto split = std::stable_partition(headings.begin(), headings.end(), [&](double yaw) {
-          return exactGoalFootprintClear(*map, footprint, goal.pose.position.x,
-            goal.pose.position.y, yaw, allow_unknown_);
-        });
-      clear_count = std::distance(headings.begin(), split);
-    }
     if (reusable) {
       const auto found=std::find_if(headings.begin(),headings.end(),[&](double yaw) {
           return std::abs(std::remainder(yaw-*reusable,2*M_PI))<1e-8;
@@ -111,18 +96,13 @@ public:
       },[&](const nav_msgs::msg::Path & path) {
         auto * map=costmap_ros_->getCostmap();
         std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
-        const auto footprint=costmap_ros_->getRobotFootprint();
-        for (const auto & p:path.poses) {
-          if (!exactGoalFootprintClear(*map,footprint,p.pose.position.x,p.pose.position.y,
-              tf2::getYaw(p.pose.orientation),allow_unknown_)) {return std::numeric_limits<double>::infinity();}
-        }
-        return headingPathCost(path,*map,cost_penalty_,rotation_penalty_,reverse_penalty_,allow_unknown_);
+        return headingPathCost(path,*map,cost_penalty_,rotation_penalty_,reverse_penalty_);
       });
     cached_yaw_=result.yaw;
     RCLCPP_INFO(node_->get_logger(),
-      "XY_GOAL_HEADING: (%.2f, %.2f), yaw %.3f; candidates %u/%zu, feasible %u, exact-clear %u, cost %.3f, reused %d, %.1f ms",
+      "XY_GOAL_HEADING: (%.2f, %.2f), yaw %.3f; candidates %u/%zu, feasible %u, cost %.3f, reused %d, %.1f ms",
       goal.pose.position.x,goal.pose.position.y,result.yaw,result.attempted,headings.size(),result.feasible,
-      clear_count,result.cost,result.reused,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begun).count());
+      result.cost,result.reused,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begun).count());
     return result.path;
   }
 private:
@@ -130,7 +110,6 @@ private:
   nav2_core::GlobalPlanner::Ptr lattice_;
   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
   std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros_;
-  bool allow_unknown_ = true;
   bool has_goal_ = false;
   std::string mode_;
   bool reuse_=true;

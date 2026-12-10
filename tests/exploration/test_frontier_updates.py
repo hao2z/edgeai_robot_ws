@@ -17,13 +17,13 @@ def point(x):
 
 def entry(kind='frontier'):
     return dict(goal=point(1), sent_at=0., cancel_at=None, cancel=None,
-                cancel_reason=None, record=dict(kind=kind, state='ACTIVE'),
+                cancel_reason=None, record=dict(kind=kind, state='ACTIVE', sent_ns=0),
                 sent=Future(), handle=None, result=None)
 
 
 class FrontierUpdateTests(unittest.TestCase):
     def setUp(self):
-        self.policy = AssignmentPolicy()
+        self.policy = AssignmentPolicy(robots=('robot1','robot2'))
         self.watch = FrontierUpdates(self.policy.c)
         self.entry = entry()
 
@@ -80,7 +80,7 @@ class FrontierUpdateTests(unittest.TestCase):
 class NavigationTransitionTests(unittest.TestCase):
     def setUp(self):
         self.units = u = ExplorationUnits.__new__(ExplorationUnits); u.robots=('robot1','robot2')
-        u.policy = AssignmentPolicy()
+        u.policy = AssignmentPolicy(robots=('robot1','robot2'))
         u.settings = u.policy.c
         u.frontier_updates = FrontierUpdates(u.settings)
         u.pending = {'robot1': entry()}
@@ -90,6 +90,7 @@ class NavigationTransitionTests(unittest.TestCase):
         u.failures = []
         u.blockage_queue = []
         u.check_owner = Mock()
+        u._fresh_state = Mock(return_value=True)
         u.event = Mock()
         u.now_ns = Mock(return_value=10*10**9)
         u.snapshots = Mock(return_value=dict(robot1=[point(4)], robot2=[]))
@@ -99,6 +100,19 @@ class NavigationTransitionTests(unittest.TestCase):
         u.pose = Mock(return_value=point(0))
         u._send = Mock()
         u._report = Mock()
+
+    def test_active_navigation_budget_ignores_wall_clock(self):
+        u = self.units
+        active = u.pending['robot1']
+        active['handle'] = Mock()
+        active['result'] = Future()
+        active['record'].update(sent_ns=0,robot='robot1')
+        with patch('edgeai_tasks.exploration.time.monotonic', return_value=100000.):
+            u._advance()
+            self.assertIsNone(active['cancel_reason'])
+            u.now_ns.return_value = int((u.settings['navigation_timeout_s']+1)*1e9)
+            u._advance()
+        self.assertEqual(active['cancel_reason'], 'Navigation timeout')
 
     def test_completion_skips_frontier_only_after_all_robots_exhaust_retries(self):
         u = self.units

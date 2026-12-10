@@ -18,17 +18,17 @@ from std_msgs.msg import String
 from sensor_msgs.msg import CameraInfo
 from std_srvs.srv import SetBool, Trigger
 from nav_msgs.msg import Odometry, OccupancyGrid
-from nav2_msgs.action import NavigateToPose, ComputePathToPose, Spin, DriveOnHeading, BackUp
+from nav2_msgs.action import NavigateToPose, Spin, DriveOnHeading, BackUp
 from action_msgs.msg import GoalStatus
 from tf2_ros import Buffer, TransformListener, TransformException
-from edgeai_tasks.rescue_policy import select_goal, Dwell, rescue_position, RescueAttemptFailed
+from edgeai_tasks.rescue_policy import select_goal, Dwell, rescue_position, RescueAttemptFailed, heading_tolerance
 from edgeai_tasks.search_log import search_text, goal_text
 
 
 class Rescue(Node):
     def __init__(self, config, directory):
         self.robot = config.get('robot', 'robot1')
-        if self.robot not in ('robot1', 'robot2'):
+        if self.robot not in ('robot1', 'robot2', 'robot3', 'robot4'):
             raise ValueError('Unknown rescue robot: '+str(self.robot))
         prefix = '/'+self.robot
         self.base_frame = self.robot+'/base_footprint'
@@ -42,7 +42,6 @@ class Rescue(Node):
         self.search_attempts = []
         self.alignment_attempts = []
         self.approach_attempts = []
-        self.approach_transient_failures = 0
         self.approach_round_start = 0
         self.rescue_attempts = []
         self.search_map = None
@@ -52,7 +51,7 @@ class Rescue(Node):
         self.target_registry = None
         self.target_received = self.registry_warning_at = 0.0
         self.expected_sequence = None
-        self.deadline = time.monotonic()+config['wall_timeout_s']
+        self.deadline = self.now()+config['execution_timeout_s']
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -68,7 +67,6 @@ class Rescue(Node):
         self.client = ActionClient(self, NavigateToPose, prefix+'/navigate_to_pose')
         self.heading_client = ActionClient(self, NavigateToPose, prefix+'/navigation/heading_to_pose')
         self.rescue_client = ActionClient(self, NavigateToPose, prefix+'/navigation/rescue_to_pose')
-        self.plan_client = ActionClient(self, ComputePathToPose, prefix+'/navigation_backend/compute_path_to_pose')
         self.spin_client = ActionClient(self, Spin, prefix+'/navigation_backend/spin')
         self.advance_client = ActionClient(self, DriveOnHeading, prefix+'/navigation_backend/drive_on_heading')
         self.backup_client = ActionClient(self, BackUp, prefix+'/navigation_backend/backup')
@@ -147,9 +145,15 @@ class Rescue(Node):
                 data=data if data is not None else message),ensure_ascii=False)+'\n')
         self.get_logger().info(f'RESCUE_{code}: {summary or message}')
 
-    def wait(self, predicate, timeout=20.0, check_owner=False):
-        deadline = min(self.deadline, time.monotonic()+timeout)
-        while rclpy.ok() and time.monotonic() < deadline:
+    def now(self):
+        return self.get_clock().now().nanoseconds/1e9
+
+    def wait(self, predicate, timeout=20.0, check_owner=False, *, ros_time=False):
+        clock = self.now if ros_time else time.monotonic
+        deadline = clock()+timeout
+        while rclpy.ok() and clock() < deadline:
+            if not getattr(self,'closing',False) and self.now() >= self.deadline:
+                raise RuntimeError('Task execution budget exhausted (ROS time)')
             if getattr(self,'stop_requested',False) and not getattr(self,'closing',False):raise KeyboardInterrupt()
             if hasattr(self, 'pump_peers'):self.pump_peers()
             rclpy.spin_once(self, timeout_sec=.05)
@@ -201,7 +205,7 @@ class Rescue(Node):
 
     def check_navigation_budget(self, started):
         if self.get_clock().now().nanoseconds/1e9-started > self.c['navigation_timeout_s']:
-            raise RuntimeError('Rescue navigation simulation timeout (shared across retries)')
+            raise RuntimeError('Rescue navigation ROS time budget exhausted (shared across retries)')
 
     def latest_goal(self, goal, *, require_registry=False):
         """Refresh geometry for the selected ID; never change rescue identity."""
@@ -219,12 +223,12 @@ class Rescue(Node):
         return nominal
 
     def choose_approach(self,goal,exclude_current=False,started=None,candidates=None):
-        from edgeai_tasks.rescue_approach import approaches, approach_goal, failure_reason, should_change_approach
+        from edgeai_tasks.rescue_approach import approaches, approach_goal
         from edgeai_tasks.cooperative_policy import footprint_clear
         registry=self.read_target_registry()
         if registry is None:raise RuntimeError('No target estimate for rescue approach selection')
         nominal=select_goal(dict(self.c,target_id=goal['target_id']),registry)
-        self.wait(lambda:self.search_map is not None and self.plan_client.server_is_ready(),timeout=10.,check_owner=True)
+        self.wait(lambda:self.search_map is not None,timeout=10.,check_owner=True)
         runtime=self.directory/'nav2-runtime.yaml'
         if not runtime.is_file():raise RuntimeError('Runtime footprint missing for rescue approach selection')
         geometry=yaml.safe_load(runtime.read_text())['global_costmap']['global_costmap']['ros__parameters']
@@ -244,40 +248,9 @@ class Rescue(Node):
                 record.update(feasible=False,reason='footprint_occupied_unknown_or_outside')
                 self.event('APPROACH_REJECTED',f"{goal_text(candidate)}；车身净空不足、未知或越界")
                 continue
-            request=ComputePathToPose.Goal();request.planner_id='GridBasedRescue'
-            request.goal.header.frame_id='map';request.goal.header.stamp=self.get_clock().now().to_msg()
-            request.goal.pose.position.x=candidate['x'];request.goal.pose.position.y=candidate['y']
-            request.goal.pose.orientation.z=math.sin(candidate['yaw']/2);request.goal.pose.orientation.w=math.cos(candidate['yaw']/2)
-            sent=self.plan_client.send_goal_async(request);self.wait(sent.done,timeout=5.,check_owner=True)
-            handle=sent.result()
-            if not handle.accepted:raise RuntimeError('Rescue approach planning rejected')
-            self.goal_handle=handle
-            future=handle.get_result_async()
-            try:self.wait(future.done,timeout=self.c.get('approach_selection',{}).get('planning_timeout_s',10.),check_owner=True)
-            except BaseException:
-                cancel=handle.cancel_goal_async()
-                self.wait(lambda:cancel.done() and future.done(),timeout=5.)
-                self.goal_handle=None
-                raise
-            terminal=future.result();self.goal_handle=None
-            code=terminal.result.error_code
-            record.update(status=terminal.status,error_code=code,error_msg=terminal.result.error_msg,
-                          reason=failure_reason(code),feasible=terminal.status==4 and code==0 and bool(terminal.result.path.poses))
-            if record['feasible']:
-                self.event('APPROACH_SELECTED',f"{goal_text(candidate)}；全局规划通过，法线偏转={math.degrees(candidate['approach_angle_rad']):.0f}°")
-                return candidate
-            self.event('APPROACH_REJECTED',f"{goal_text(candidate)}；{failure_reason(code)}，错误码={code}")
-            if terminal.status==GoalStatus.STATUS_ABORTED and code==205:
-                self.event('APPROACH_START_OCCUPIED','起点占据；由原导航树执行已知占据退出，尚未判定停车位不可达')
-                return candidate
-            if (terminal.status==GoalStatus.STATUS_ABORTED and code in (202,207) and
-                    self.approach_transient_failures<self.c.get('navigation_max_retries',2)):
-                record['retryable']=True
-                self.approach_transient_failures+=1
-                self.wait_to_retry(goal,started if started is not None else self.get_clock().now().nanoseconds/1e9)
-                return self.choose_approach(goal,exclude_current,started,candidates=candidates)
-            if terminal.status!=GoalStatus.STATUS_ABORTED or not should_change_approach(code):
-                raise RuntimeError(f'Approach planning requires {failure_reason(code)} handling: error={code}')
+            record.update(feasible=True,reason='footprint_clear')
+            self.event('APPROACH_SELECTED',f"{goal_text(candidate)}；车身净空通过，路径与恢复交由导航行为树")
+            return candidate
         raise RescueAttemptFailed('Rescue approach candidates exhausted; target estimate may be inconsistent with map','approach',208)
 
     def goal_changed(self, goal, updated):
@@ -288,13 +261,13 @@ class Rescue(Node):
                 yaw >= self.c.get('target_update_yaw_rad', .25))
 
     def wait_to_retry(self, goal, started):
-        beginning = time.monotonic()
+        beginning = self.now()
         deadline = min(self.deadline, beginning+self.c.get('navigation_retry_wait_s', 5.0))
-        while rclpy.ok() and time.monotonic() < deadline:
+        while rclpy.ok() and self.now() < deadline:
             rclpy.spin_once(self, timeout_sec=.05)
             self.check_owner()
             self.check_navigation_budget(started)
-            if time.monotonic()-beginning < self.c.get('navigation_retry_delay_s', 1.0):
+            if self.now()-beginning < self.c.get('navigation_retry_delay_s', 1.0):
                 continue
             # The action result may precede the authority's IDLE publication.
             if self.state.get('phase') != 'IDLE' or not self.state.get('explorer_paused'):
@@ -352,7 +325,7 @@ class Rescue(Node):
                             cancel = self.goal_handle.cancel_goal_async()
                 return result.done() or self.get_clock().now().nanoseconds/1e9-started > self.c['navigation_timeout_s']
             self.wait(navigation_ready,
-                      timeout=self.c['wall_timeout_s'], check_owner=True)
+                      timeout=self.c['execution_timeout_s'], check_owner=True, ros_time=True)
             if not result.done():
                 self.check_navigation_budget(started)
                 raise RuntimeError('Rescue navigation ended without a terminal result')
@@ -440,7 +413,7 @@ class Rescue(Node):
         self.navigation_started=self.get_clock().now().nanoseconds/1e9
         navigate=True
         retries=0
-        while time.monotonic()<self.deadline:
+        while self.now()<self.deadline:
             record=dict(attempt=len(self.rescue_attempts)+1,navigate=navigate)
             self.rescue_attempts.append(record)
             try:
@@ -455,7 +428,7 @@ class Rescue(Node):
                 goal.update(self.latest_goal(goal))
                 _,measurement=self.fresh_measurement(self.get_clock().now().nanoseconds/1e9,goal)
                 in_region=measurement['rescue_distance_m']<=measurement['rescue_position_limit_m']
-                yaw_ok=abs(measurement['yaw_error_rad'])<=self.c['yaw_tolerance_rad']
+                yaw_ok=abs(measurement['yaw_error_rad'])<=heading_tolerance(self.c)
                 record['recheck']=measurement
                 self.event('RECHECK',f"救援动作失败后重检：任务距离={measurement['rescue_distance_m']:.3f} m，"
                     f"范围={measurement['rescue_position_limit_m']:.3f} m，朝向合格={yaw_ok}；{exc}")
@@ -468,7 +441,6 @@ class Rescue(Node):
                 retries+=1
                 self.event('RETRY',f'重新尝试救援，第{retries}次重试；保留目标ID，重新规划可达停车位')
                 self.approach_round_start=len(self.approach_attempts)
-                self.approach_transient_failures=0
                 navigate=True
         raise RuntimeError('Rescue retries exhausted')
 
@@ -480,7 +452,7 @@ class Rescue(Node):
         last = {}
         alignment_started=None
         measurement_after=0.
-        while time.monotonic() < self.deadline:
+        while self.now() < self.deadline:
             rclpy.spin_once(self, timeout_sec=.05)
             self.check_owner()
             now = self.get_clock().now().nanoseconds/1e9
@@ -511,13 +483,13 @@ class Rescue(Node):
                     self.event('SUCCEEDED', '普通救援完成：到位、停车并连续停留')
                     return dict(success=True, goal=goal, measurement=last, dwell_s=self.c['dwell_s'],
                                 sim_time_s=now, target_id=goal['target_id'], target_type='normal',
-                                robots=['robot1'], task_state='completed', judge='estimated map pose; development rules')
+                                robots=[self.robot], task_state='completed', judge='estimated map pose; development rules')
             except (TransformException, ValueError):
                 dwell.awaiting_data(now)
                 if not last or now-last.get('logged_at', -100) > 5:
                     last['logged_at'] = now
                     self.event('WAITING_DATA', '等待新鲜且时间对齐的里程计/TF；短暂缺数保留计时，超时清零')
-        raise RuntimeError('Wall timeout during dwell')
+        raise RuntimeError('ROS time budget exhausted during dwell')
 
     def finish(self):
         if self.goal_handle and self.goal_handle.accepted:

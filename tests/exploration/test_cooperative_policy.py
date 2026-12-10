@@ -8,17 +8,43 @@ import yaml
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'src/edgeai_navigation/scripts'))
-from edgeai_tasks.cooperative_policy import compose, relative, JointDwell, parking_pairs, rescue_yaw_error, path_clear_of_peer
+from edgeai_tasks.cooperative_policy import compose, relative, JointDwell, parking_pairs, rescue_yaw_error
 from fleet_config import namespaced_config
 from goal_policy import managed_trees
 
 
 class CooperativePolicy(unittest.TestCase):
-    def test_peer_blocks_path_between_clear_waypoints_and_during_rotation(self):
-        body=[(.4,.1),(-.4,.1),(-.4,-.1),(.4,-.1)]
-        self.assertFalse(path_clear_of_peer([(-2,0,0),(2,0,0)],(0,0,0),body))
-        self.assertTrue(path_clear_of_peer([(-2,1,0),(2,1,0)],(0,0,0),body))
-        self.assertFalse(path_clear_of_peer([(0,0,-math.pi/4),(0,0,math.pi/4)],(.76,0,0),body))
+    def test_midterm_spawns_allow_full_body_rotation(self):
+        import xml.etree.ElementTree as ET
+        config=ROOT/'src/edgeai_simulation/config'
+        fleet=yaml.safe_load((config/'robots_midterm.yaml').read_text())
+        navigation=yaml.safe_load((ROOT/'src/edgeai_navigation/config/nav2_common.yaml').read_text())
+        body=navigation['global_costmap']['global_costmap']['ros__parameters']
+        import json
+        radius=max(math.hypot(abs(x)+body['footprint_padding'],abs(y)+body['footprint_padding'])
+                   for x,y in json.loads(body['footprint']))
+        poses=[r['pose'] for r in fleet['robots'][:fleet['robot_count']]]
+        world=ET.parse(ROOT/'src/edgeai_simulation/worlds/midterm.sdf').getroot().find('world')
+        for pose in poses:
+            x,y=pose[:2]
+            for model in world.findall('model'):
+                if model.get('name')=='ground_plane':continue
+                size=model.find('link/collision/geometry/box/size')
+                if size is None:continue
+                mx,my,*_=map(float,model.findtext('pose','0 0 0 0 0 0').split())
+                sx,sy,*_=map(float,size.text.split())
+                clearance=math.hypot(max(abs(x-mx)-sx/2,0),max(abs(y-my)-sy/2,0))
+                self.assertGreater(clearance,radius,model.get('name'))
+        for i,a in enumerate(poses):
+            for b in poses[i+1:]:self.assertGreater(math.dist(a[:2],b[:2]),2*radius)
+
+    def test_explicit_three_robot_group_requires_simultaneous_dwell(self):
+        dwell=JointDwell(.7,2.,max_gap=1.,robot_count=3)
+        self.assertFalse(dwell.update(0.,[.4,.5]))
+        self.assertFalse(dwell.update(1.,[.4,.5,.6]))
+        self.assertFalse(dwell.update(2.,[.4,.5,.6]))
+        self.assertTrue(dwell.update(3.,[.4,.5,.6]))
+        self.assertFalse(dwell.update(4.,[.4,.5,.8]))
 
     def test_rescue_heading_uses_target_coordinates_and_wraps(self):
         self.assertAlmostEqual(rescue_yaw_error([0,0,-math.pi],dict(x=-1.,y=0.,yaw=1.)),0.)

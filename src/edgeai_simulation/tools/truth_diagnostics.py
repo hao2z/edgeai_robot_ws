@@ -38,10 +38,12 @@ class TruthDiagnostics(Node):
     def __init__(self):
         super().__init__('simulation_truth')
         for key, default in [('world_file', ''), ('targets_file', ''), ('entity', 'edgeai_robot_real'),
-                             ('frame_prefix', ''), ('reference_frame', 'map'), ('log_directory', ''), ('shared_map', False), ('primary_alias', False)]:
+                             ('frame_prefix', ''), ('reference_frame', 'map'), ('log_directory', ''), ('shared_map', False), ('primary_alias', False), ('fleet_index', 0)]:
             self.declare_parameter(key, default)
         p = lambda key: self.get_parameter(key).value
         self.entity = p('entity')
+        truth_colors = ((.12, .38, 1.), (1., .42, .08), (.66, .22, .94), (.45, .68, .16))
+        self.truth_rgb = truth_colors[p('fleet_index') % len(truth_colors)]
         self.map_frame, self.base_frame = p('frame_prefix')+p('reference_frame'), p('frame_prefix')+'base_footprint'
         if p('shared_map'):self.map_frame='map'
         self.directory = Path(p('log_directory')) if p('log_directory') else None
@@ -126,17 +128,17 @@ class TruthDiagnostics(Node):
                     if size[2] < .01:
                         continue
                     m = self.marker('truth_scene', Marker.CUBE, compose(compose(mp, lp), cp),
-                                    mz+lz+cz, size, (.1, .55, 1, .25))
+                                    mz+lz+cz, size, (*self.truth_rgb, .25))
                     m.id = len(result)
                     result.append(m)
         for target in self.targets:
             x, y, z, _, _, angle = target['pose']
             m = self.marker('truth_target', Marker.ARROW, (x, y, angle), z,
-                            (.3, .025, .045), (0, .7, 1, 1))
+                            (.3, .025, .045), (*self.truth_rgb, 1.0))
             m.id = target['id']
             result.append(m)
             label = self.marker('truth_label', Marker.TEXT_VIEW_FACING, (x, y, 0), z+.2,
-                                (0, 0, .12), (0, .7, 1, 1))
+                                (0, 0, .12), (*self.truth_rgb, 1.0))
             label.id, label.text = target['id'], 'TRUTH '+target['name']
             result.append(label)
         return result
@@ -179,7 +181,7 @@ class TruthDiagnostics(Node):
                 m.pose.position.x, m.pose.position.y = pose[:2]
                 m.pose.orientation.z, m.pose.orientation.w = math.sin(pose[2]/2), math.cos(pose[2]/2)
             overlay.append(self.marker('truth_robot', Marker.ARROW, map_base, .1,
-                                       (.35, .045, .07), (0, .7, 1, 1)))
+                                       (.35, .045, .07), (*self.truth_rgb, 1.0)))
             if self.goal is not None:
                 row['goal_frame'] = self.goal.header.frame_id
                 row['goal_received_sim_s'] = self.goal_received

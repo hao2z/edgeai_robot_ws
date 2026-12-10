@@ -1,5 +1,6 @@
 """Small, ROS-independent geometry and joint rescue completion rules."""
 import math
+from itertools import combinations
 from edgeai_nav.geometry import compose, relative
 
 
@@ -42,24 +43,6 @@ def separated(a,b,footprint,pad=.04):
     return False
 
 
-def path_clear_of_peer(poses,parked,footprint,margin=.05):
-    """Check the interpolated rectangular sweep, including rotation in place."""
-    if not poses or not all(math.isfinite(v) for p in (*poses,parked) for v in p):return False
-    radius=max(math.hypot(x,y) for x,y in footprint)
-    if not separated(poses[0],parked,footprint,margin/2):return False
-    for a,b in zip(poses,poses[1:]):
-        turn=math.remainder(b[2]-a[2],2*math.pi)
-        travel=math.dist(a[:2],b[:2])+radius*abs(turn)
-        steps=max(1,math.ceil(travel/.04))
-        # Half a sample's maximum corner motion covers the interpolated segment.
-        pad=margin/2+travel/(2*steps)
-        for i in range(steps):
-            t=(i+.5)/steps
-            sample=[a[0]+t*(b[0]-a[0]),a[1]+t*(b[1]-a[1]),a[2]+t*turn]
-            if not separated(sample,parked,footprint,pad):return False
-    return separated(poses[-1],parked,footprint,margin/2)
-
-
 def rescue_yaw_error(pose,target):
     """Face the target from the robot's actual position."""
     desired=math.atan2(target['y']-pose[1],target['x']-pose[0])
@@ -72,22 +55,31 @@ def parking_pairs(grid,target,footprint,config):
     for radius in config.get('parking_radii_m',[.50,.55,.60]):
         if not math.isfinite(radius) or radius<=0:raise ValueError('Invalid cooperative parking radius')
         if radius>config['radius_m']-config['position_margin_m']+1e-6:continue
-        for degrees in (0,25,-25,45,-45,65,-65):
+        for degrees in (range(0,360,30) if target.get('virtual') else (0,25,-25,45,-45,65,-65)):
             yaw=target['yaw']+math.radians(degrees)
             pose=[target['x']+radius*math.cos(yaw),target['y']+radius*math.sin(yaw),
                   math.atan2(-math.sin(yaw),-math.cos(yaw))]
             if footprint_clear(grid,pose,footprint,config.get('footprint_padding_m',.01)):candidates.append(pose)
-    pairs=[(a,b) for i,a in enumerate(candidates) for b in candidates[i+1:]
-           if math.dist(a[:2],b[:2])>=config['min_separation_m'] and separated(
-               a,b,footprint,config.get('parking_peer_clearance_m',.08)/2)]
+    # An incumbent need not sit on a newly generated ring (e.g. normal -> group rescue).
+    for pose in config.get('retained_parking_poses',[]):
+        if (math.dist(pose[:2],[target['x'],target['y']])<=config['radius_m']-config['position_margin_m']
+                and footprint_clear(grid,pose,footprint,config.get('footprint_padding_m',.01))
+                and not any(math.dist(pose[:2],p[:2])<1e-9 for p in candidates)):
+            candidates.append(pose)
+    count=config.get('required_robot_count',2)
+    pairs=[group for group in combinations(candidates,count)
+           if all(math.dist(a[:2],b[:2])>=config['min_separation_m'] and separated(
+               a,b,footprint,config.get('parking_peer_clearance_m',.08)/2)
+               for a,b in combinations(group,2))]
     if not pairs:raise ValueError('No clear, separated cooperative parking pair')
     return pairs
 
 
 class JointDwell:
-    def __init__(self,radius,duration,max_gap=.5):
+    def __init__(self,radius,duration,max_gap=.5,robot_count=2):
         self.radius,self.duration=radius,duration;self.start=None;self.last=None
         self.max_gap=max_gap
+        self.robot_count=robot_count
 
     def awaiting_data(self,now,max_gap=None):
         """Hold recent confirmed evidence during callback skew; never advance it."""
@@ -96,7 +88,7 @@ class JointDwell:
         return keep
 
     def update(self,stamp,distances,valid=True):
-        if (not valid or len(distances)!=2 or not all(math.isfinite(d) and d<=self.radius for d in distances)
+        if (not valid or len(distances)!=self.robot_count or not all(math.isfinite(d) and d<=self.radius for d in distances)
                 or (self.last is not None and (stamp<self.last or stamp-self.last>self.max_gap))):
             self.start=None;self.last=stamp;return False
         if self.start is None:self.start=stamp

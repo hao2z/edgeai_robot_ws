@@ -2,6 +2,7 @@
 """Observe targets without owning navigation or using Gazebo target truth."""
 import argparse
 import json
+import os
 import sys
 from collections import deque, Counter
 from pathlib import Path
@@ -20,7 +21,7 @@ from rclpy.clock import Clock,ClockType
 from cv_bridge import CvBridge, CvBridgeError
 from sensor_msgs.msg import Image, CameraInfo
 from std_msgs.msg import String
-from std_srvs.srv import Trigger
+from std_srvs.srv import Trigger, SetBool
 from visualization_msgs.msg import Marker, MarkerArray
 from tf2_ros import Buffer, TransformListener, TransformException
 from aruco_geometry import detector, estimate, transform_point, rotation_matrix, rotation_quaternion, fuse_quaternions
@@ -84,15 +85,18 @@ class Targets(Node):
         if self.output:
             self.output.mkdir(parents=True, exist_ok=True)
         robots = [r.strip() for r in self.p['camera_robots'].split(',') if r.strip()]
-        if len(set(robots)) != len(robots) or any(r not in ('robot1', 'robot2') for r in robots):
-            raise ValueError('camera_robots must contain unique robot1/robot2 names')
-        for robot in robots:
+        if len(set(robots)) != len(robots) or any(r not in ('robot1', 'robot2', 'robot3', 'robot4') for r in robots):
+            raise ValueError('camera_robots must contain unique fleet robot names')
+        self.camera_subscriptions = {}
+        self.camera_changed = lambda *_: None
+        registered = list(dict.fromkeys(robots+[r for r in os.environ.get('EDGEAI_ROBOT_NAMES', '').split(',') if r]))
+        self.perception_services = []
+        for robot in registered:
             self.camera_inputs[robot] = dict(latest=None, info=None, last_stamp=None)
             self.source_stats[robot] = Counter()
-            self.create_subscription(Image, '/'+robot+'/camera/image',
-                lambda m, r=robot: self.source_image(r, m), qos_profile_sensor_data)
-            self.create_subscription(CameraInfo, '/'+robot+'/camera/camera_info',
-                lambda m, r=robot: self.camera_inputs[r].update(info=m), qos_profile_sensor_data)
+            self.perception_services.append(self.create_service(SetBool, '/'+robot+'/perception/set_enabled',
+                lambda req, res, r=robot: self.set_camera_enabled(r, req, res)))
+            if robot in robots:self.set_camera_enabled(robot, SetBool.Request(data=True), SetBool.Response())
         if not robots:
             self.create_subscription(Image, self.p['image_topic'], self.image, qos_profile_sensor_data)
             self.create_subscription(CameraInfo, self.p['camera_info_topic'], self.camera, qos_profile_sensor_data)
@@ -109,6 +113,21 @@ class Targets(Node):
         self.create_timer(1/self.p['target_publish_hz'], self.publish)
         self.create_timer(5.0, self.publish_diagnostics)
         self.get_logger().info('TARGET_SEARCH_READY: ArUco探测已启用；仅使用图像、内参和TF，不控制导航')
+
+    def set_camera_enabled(self, robot, request, response):
+        if request.data and robot not in self.camera_subscriptions:
+            self.camera_subscriptions[robot] = [
+                self.create_subscription(Image, '/'+robot+'/camera/image',
+                    lambda m, r=robot: self.source_image(r, m), qos_profile_sensor_data),
+                self.create_subscription(CameraInfo, '/'+robot+'/camera/camera_info',
+                    lambda m, r=robot: self.camera_inputs[r].update(info=m), qos_profile_sensor_data)]
+            self.camera_changed(robot, True)
+        elif not request.data and robot in self.camera_subscriptions:
+            self.camera_changed(robot, False)
+            for sub in self.camera_subscriptions.pop(robot):self.destroy_subscription(sub)
+            self.camera_inputs[robot].update(latest=None, info=None, last_stamp=None)
+        response.success=True
+        return response
 
     def graph_received(self,msg):
         if not self.mapping:return
@@ -234,6 +253,7 @@ class Targets(Node):
     def process(self):
         if self.camera_inputs:
             for robot, source in self.camera_inputs.items():
+                if robot not in self.camera_subscriptions:continue
                 self.process_camera(source['latest'], source['info'], robot,
                     robot+'/camera_optical_frame', robot+'/odom', robot+'/base_footprint', source)
         else:
@@ -456,7 +476,11 @@ def main():
     try:
         targets = Targets()
         nodes.append(targets)
-        if options.suspect_config:
+        suspect_enabled = (options.suspect_config is not None and
+            yaml.safe_load(options.suspect_config.read_text())['/**']['ros__parameters'].get('enabled', True))
+        if options.suspect_config and not suspect_enabled:
+            targets.get_logger().info('SUSPECT_DISABLED: no suspect nodes or sensor subscriptions created')
+        if suspect_enabled:
             from suspect_targets import Suspects
 
             geometry_args=[]
@@ -466,7 +490,15 @@ def main():
                 xs,ys=zip(*json.loads(grid['footprint']))
                 geometry_args=['-p',f'peer_body_bounds:={[min(xs),max(xs),min(ys),max(ys)]}',
                                '-p',f'peer_body_padding_m:={float(grid.get("footprint_padding",0.))}']
-            for robot, source in targets.camera_inputs.items():
+            suspects = {}
+            def camera_changed(robot, enabled):
+                if not enabled:
+                    child = suspects.pop(robot, None)
+                    if child is not None:
+                        executor.remove_node(child);nodes.remove(child);child.destroy_node()
+                    return
+                if robot in suspects:return
+                source = targets.camera_inputs[robot]
                 frames=[r+'/base_footprint' for r in targets.camera_inputs if r!=robot] or ['']
                 suspect_args = ['--ros-args', '--params-file', str(options.suspect_config),
                                 '-p', f'panel_size_m:={options.suspect_panel_size}',
@@ -475,10 +507,15 @@ def main():
                 if targets.output is not None:
                     output = targets.output if robot == 'robot1' else targets.output / robot
                     suspect_args.extend(['-p', f'output_directory:={output}'])
-                nodes.append(Suspects(camera_source=source, namespace=robot,
-                                      use_global_arguments=False, cli_args=suspect_args))
+                child = Suspects(camera_source=source, namespace=robot,
+                                 use_global_arguments=False, cli_args=suspect_args)
+                suspects[robot] = child
+                nodes.append(child)
+                executor.add_node(child)
+            targets.camera_changed = camera_changed
+            for robot in targets.camera_subscriptions:camera_changed(robot, True)
         for node in nodes:
-            executor.add_node(node)
+            if node not in executor.get_nodes():executor.add_node(node)
         executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass

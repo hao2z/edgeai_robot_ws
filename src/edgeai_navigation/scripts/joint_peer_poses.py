@@ -24,8 +24,9 @@ class JointPeerPoses(Node):
         self.mapping_active=False
         qos=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(String,'/joint_mapping/status',self.status,qos)
+        robots=self.declare_parameter('robots',['robot1']).value
         self.pose_publishers={r:self.create_publisher(PoseStamped,'/cooperative_rescue/peer_pose/'+r,1)
-                         for r in ('robot1','robot2')}
+                         for r in robots}
         self.create_timer(1./hz,self.update)
 
     def status(self,msg):
@@ -37,19 +38,17 @@ class JointPeerPoses(Node):
         # Finalized SLAM supplies peer obstacles only during the stopped handover.
         # Deactivation hands these topics to mission-owned AMCL before rescue.
         if not self.mapping_active:return
-        poses={}
-        for robot in self.pose_publishers:
+        for robot,publisher in self.pose_publishers.items():
             try:
                 tf=self.buffer.lookup_transform('map',robot+'/base_footprint',Time())
                 age=(self.get_clock().now()-Time.from_msg(tf.header.stamp)).nanoseconds/1e9
-                if not -.2<=age<=self.max_age:return
+                if not -.2<=age<=self.max_age:continue
                 msg=PoseStamped();msg.header=tf.header
                 t=tf.transform
                 msg.pose.position.x,msg.pose.position.y=t.translation.x,t.translation.y
                 msg.pose.orientation=t.rotation
-                poses[robot]=msg
-            except TransformException:return
-        for robot,msg in poses.items():self.pose_publishers[robot].publish(msg)
+                publisher.publish(msg)
+            except TransformException:continue
 
 
 def main():

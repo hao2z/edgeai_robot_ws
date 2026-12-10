@@ -11,7 +11,7 @@ aruco_targets:
     # Development fixtures only; no target truth coordinates are loaded.
     dictionary: DICT_4X4_50
     marker_size_m: 0.20  # black marker edge, NOT the 0.24 m white panel
-    processing_hz: 30.0  # 与30Hz相机对齐，提高短暂入镜采样；只处理最新帧，不积压图像。
+    processing_hz: 15.0  # 与30Hz相机对齐，提高短暂入镜采样；只处理最新帧，不积压图像。
     # 白面板外缘与黑色标记边框相邻，0.05 会抑制正确候选；真实漏检帧对比后取0.02。
     min_marker_distance_rate: 0.02
     max_image_age_s: 0.5
@@ -19,7 +19,7 @@ aruco_targets:
     max_reprojection_error_px: 2.5
     min_distance_m: 0.15
     max_distance_m: 5.0
-    confirmation_observations: 3
+    confirmation_observations: 2
     fusion_window_s: 20.0
     reobservation_window_s: 1.0  # 新位置偏离历史时，在此时间内以confirmation_observations条一致观测重新定位。
     max_observations_per_id: 20

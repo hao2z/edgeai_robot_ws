@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Stream R1 responses and submit one validated plan at a time."""
 import argparse
+from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -15,6 +17,221 @@ from prepare_mission import load_task2b_plan
 
 # Leave room for the instruction, schema and the existing 8192-token output budget.
 HISTORY_BYTES = 6000
+FLEET_CONTEXT_BYTES = 8000
+CONTEXT_FILE_BYTES = 128 * 1024
+
+
+def context_json(context):
+    """Bound even caller-supplied context without emitting broken JSON."""
+    if context is None:
+        context = dict(status='missing', reason='No session fleet context supplied')
+    encoded = json.dumps(context, ensure_ascii=True, separators=(',', ':'), allow_nan=False)
+    if len(encoded.encode('utf-8')) <= FLEET_CONTEXT_BYTES:
+        return encoded
+    # Keep complete robot records in roster order; never silently hide truncation.
+    if isinstance(context, dict) and isinstance(context.get('robots'), dict):
+        context = dict(context, robots=dict(context['robots']), truncated=True)
+        omitted = 0
+        while context['robots']:
+            context['robots'].popitem()
+            omitted += 1
+            context['omitted_robot_count'] = omitted
+            encoded = json.dumps(context, ensure_ascii=True, separators=(',', ':'), allow_nan=False)
+            if len(encoded.encode('utf-8')) <= FLEET_CONTEXT_BYTES:
+                return encoded
+    return json.dumps(dict(status='omitted', reason='Fleet context exceeds byte budget', truncated=True))
+
+
+def fleet_context(run, settings, *, now=None):
+    """Read bounded session-local evidence only; no ROS, subprocesses or network.
+
+    enabled-robots is an activation ledger, NOT a complete enabled membership list.
+    rescue-fleet-status supplies observed enabled/assignment state when fresh.
+    events.jsonl supplies last reported assignments; submission-robots supplies
+    estimated map poses, never physical truth or a navigation health guarantee.
+    """
+    run = Path(run).resolve()
+    now = time.time() if now is None else now
+    sources = {}
+
+    def read(name, *, tail=False):
+        path = run / name
+        meta = sources[name] = dict(status='missing')
+        try:
+            if path.resolve().parent != run:
+                meta['status'] = 'outside_session'
+                return None
+            with path.open('rb') as stream:
+                info = os.fstat(stream.fileno())
+                meta.update(file_mtime_unix_s=info.st_mtime,
+                            local_file_age_s=round(now-info.st_mtime, 3))
+                if tail and info.st_size > CONTEXT_FILE_BYTES:
+                    stream.seek(-CONTEXT_FILE_BYTES, os.SEEK_END)
+                    stream.readline()  # Skip a partial leading record.
+                raw = stream.read(CONTEXT_FILE_BYTES+1)
+            if len(raw) > CONTEXT_FILE_BYTES:
+                meta['status'] = 'too_large'
+                return None
+            meta['status'] = 'read'
+            return raw.decode('utf-8')
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError):
+            meta['status'] = 'unreadable'
+            return None
+
+    def load(name):
+        raw = read(name)
+        if raw is not None:
+            try:
+                def invalid_constant(value):
+                    raise ValueError(value)
+                def finite_float(value):
+                    parsed = float(value)
+                    if not math.isfinite(parsed):
+                        raise ValueError(value)
+                    return parsed
+                value = json.loads(raw, parse_constant=invalid_constant, parse_float=finite_float)
+                if value is None:
+                    raise ValueError('Null snapshot')
+                return value
+            except (ValueError, RecursionError):
+                sources[name]['status'] = 'invalid'
+        return None
+
+    live_name = 'rescue-fleet-status.json'
+    live = load(live_name)
+    if live is not None:
+        try:
+            if (not isinstance(live, dict) or not isinstance(live.get('robots'), dict)
+                    or type(live.get('stamp_ns')) is not int or live['stamp_ns'] < 0
+                    or type(live.get('observed_wall_unix_s')) not in (int, float)
+                    or not math.isfinite(live['observed_wall_unix_s'])):
+                raise ValueError('Invalid live fleet envelope')
+            if live.get('session_id') != run.name:
+                sources[live_name]['status'] = 'session_mismatch'
+                live = None
+            else:
+                age = now-live['observed_wall_unix_s']
+                sources[live_name].update(observed_wall_unix_s=live['observed_wall_unix_s'],
+                    stamp_ns=live['stamp_ns'], report_age_s=round(age, 3),
+                    status='recent_report' if 0 <= age <= 5 else 'stale_report')
+        except (ValueError, TypeError, OverflowError):
+            sources[live_name]['status'] = 'invalid'
+            live = None
+
+    enabled = load('enabled-robots.json')
+    if enabled is not None and (not isinstance(enabled, list) or
+                                any(not isinstance(r, str) for r in enabled)):
+        sources['enabled-robots.json']['status'] = 'invalid'
+        enabled = None
+    snapshot = load('submission-robots.json')
+    if snapshot is not None and (not isinstance(snapshot, dict) or
+                                not isinstance(snapshot.get('robots'), dict)):
+        sources['submission-robots.json']['status'] = 'invalid'
+        snapshot = None
+
+    assignment = None
+    raw = read('events.jsonl', tail=True)
+    for line in (raw or '').splitlines()[-128:]:
+        try:
+            event = json.loads(line)
+            if event.get('source') != 'fleet' or not isinstance(event.get('data'), dict):
+                continue
+            stamp = datetime.fromisoformat(event['time'])
+            if stamp.tzinfo is None:
+                continue
+            age = now-stamp.timestamp()
+            if not math.isfinite(age):
+                continue
+            if assignment is None or stamp.timestamp() >= assignment[0]:
+                assignment = (stamp.timestamp(), event['data'])
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
+    if assignment:
+        sources['events.jsonl'].update(reported_unix_s=assignment[0],
+            report_age_s=round(now-assignment[0], 3),
+            status='recent_report' if 0 <= now-assignment[0] <= 45 else 'stale_report')
+    elif raw is not None:
+        sources['events.jsonl']['status'] = 'no_fleet_report_in_tail'
+
+    fleet = settings['fleet']
+    rows = {}
+    for robot in fleet['localization_robots']:
+        row = dict(registered=True, enabled=None,
+                   activation_recorded=True if enabled is not None and robot in enabled else None,
+                   configured_for_rescue=robot in fleet.get('task_robots', {}).get('single_rescue', []),
+                   busy=None, health='unknown')
+        if row['activation_recorded']:
+            row['activation_source'] = 'enabled-robots.json (activation record only)'
+        state = assignment[1].get(robot) if assignment else None
+        if isinstance(state, str):
+            row['assignment'] = dict(state=state[:120], source='events.jsonl')
+            if sources['events.jsonl']['status'] == 'recent_report':
+                if state in ('SENDING', 'ACTIVE', 'CANCELING', 'CHECKING'):
+                    row['busy'] = True
+                elif state == 'READY':
+                    row['busy'] = False
+        else:
+            row['assignment'] = dict(status='missing')
+        row['runtime'] = dict(status='missing', source=live_name)
+        if live is not None:
+            observed = live['robots'].get(robot)
+            status = sources[live_name]['status']
+            if not isinstance(observed, dict):
+                status = 'missing'
+            elif (observed.get('registered') is not True
+                    or any(type(observed.get(key)) is not bool
+                           for key in ('enabled', 'authority_fresh', 'idle'))
+                    or 'goal' not in observed
+                    or (observed['goal'] is not None and not isinstance(observed['goal'], dict))):
+                status = 'invalid'
+            # A live snapshot supersedes old log summaries, including missing rows.
+            row['busy'] = None
+            row['runtime']['status'] = status
+            row['assignment'] = dict(status=status, source=live_name)
+            if status == 'recent_report':
+                row['enabled'] = observed['enabled']
+                row['enabled_source'] = live_name
+                row['runtime'].update({key: observed[key] for key in ('authority_fresh', 'idle')})
+                row['runtime'].update({key: observed[key][:80] if isinstance(observed.get(key), str) else None
+                                       for key in ('phase', 'mode', 'activity', 'navigation')})
+                goal = observed['goal']
+                row['assignment']['goal_present'] = goal is not None
+                if goal is not None and type(goal.get('target_id')) is int:
+                    row['assignment']['target_id'] = goal['target_id']
+                if goal is not None or observed.get('navigation') in ('SENDING', 'ACTIVE', 'CANCELING', 'CHECKING'):
+                    row['busy'] = True
+                elif observed['enabled'] and observed['authority_fresh'] and observed['idle']:
+                    row['busy'] = False
+        pose = snapshot['robots'].get(robot) if snapshot else None
+        if isinstance(pose, dict):
+            row['pose'] = dict(status=str(pose.get('pose_status', 'missing'))[:40],
+                               source='submission-robots.json')
+            # Local mirror mtime is receipt evidence only, not a sensor timestamp.
+            if not 0 <= sources['submission-robots.json']['local_file_age_s'] <= 5:
+                row['pose']['status'] = 'stale_file'
+            elif pose.get('pose_status') == 'available':
+                try:
+                    values = {key: pose.get(key) for key in ('x', 'y', 'yaw')}
+                    if not all(type(value) in (int, float) and math.isfinite(value)
+                               for value in values.values()):
+                        raise ValueError('Invalid pose coordinates')
+                    row['pose'].update({key: round(value, 3) for key, value in values.items()})
+                except (ValueError, OverflowError):
+                    row['pose']['status'] = 'invalid'
+            if type(snapshot.get('ros_s')) in (int, float):
+                row['pose']['ros_s'] = snapshot['ros_s']
+        else:
+            row['pose'] = dict(status='missing')
+        rows[robot] = row
+    context = dict(session_id=run.name, collected_unix_s=now, registered_count=len(rows),
+                   roster_source='settings.fleet.localization_robots',
+                   sources=sources, robots=rows)
+    active_plan=load('task2b-active-plan.json')
+    if isinstance(active_plan,dict):
+        context['active_plan']={k:active_plan[k] for k in ('round','tasks','states') if k in active_plan}
+    return json.loads(context_json(context))
 
 
 def round_directories(run):
@@ -108,7 +325,7 @@ def setup_line_editing(rounds):
     return readline
 
 
-def read_stream(response, display, record=None):
+def read_stream(response, display, record=None, on_chunk=None):
     labels = {'reasoning_content': 'R1 reasoning / R1 思考', 'content': 'R1 generated plan / R1 生成内容'}
     shown, finished = None, None
     chunks = {key: [] for key in labels}
@@ -129,6 +346,8 @@ def read_stream(response, display, record=None):
             for key, label in labels.items():
                 if chunk := choice.get('delta', {}).get(key):
                     chunks[key].append(chunk)
+                    if on_chunk is not None:
+                        on_chunk(key, chunk)
                     if display:
                         if shown != key:
                             print(f'\n{label}')
@@ -147,40 +366,27 @@ def read_stream(response, display, record=None):
     return json.loads(''.join(chunks['content']))
 
 
-def resolve_plan(url, instruction, targets, names, *, turns=(), display=False, record=None):
+def resolve_plan(url, instruction, targets, names, *, turns=(), display=False, record=None, robot_names=(), on_chunk=None,
+                 context=None):
     try:
         instruction.encode('utf-8', errors='strict')
     except UnicodeEncodeError as error:
         raise ValueError('Invalid terminal input encoding / 终端输入编码无效，请重新粘贴整行') from error
-    request = json.loads(Path(__file__).with_name('task2b-example-request.json').read_text())
+    request = json.loads(Path(__file__).with_name('task2b-example-request.json').read_text(encoding='utf-8'))
     lookup = ', '.join(
         f"{names.get(str(t['id']), str(t['id']))} = {t['id']} ({t['type']})" for t in targets
     )
-    request['messages'][0]['content'] = (
-        'You are planning a robot rescue mission. Generate a rescue task dependency graph '
-        'in JSON from the user instruction.\n\n'
-        f'Available targets:\n{lookup}\n\n'
-        '1. Use the list to distinguish single-robot rescue targets from cooperative rescue targets.\n'
-        '2. Identify the subset requested in the latest user instruction. Use conversation history '
-        'to resolve references to earlier turns. Include each requested target exactly once.\n'
-        '3. For each target, list the direct prerequisites that must succeed before it can start. '
-        'Use numeric IDs in target_id and requires_success. Use [] for no prerequisites. '
-        'Add dependencies within a group only if the user explicitly specifies an order.\n\n'
-        'Example\n'
-        'Available targets: T1=1, T2=2, and T3=3 are single-robot rescue targets. '
-        'TC1=10 and TC2=11 are cooperative rescue targets.\n'
-        'User instruction: Rescue T1 and T2 first. After both succeed, rescue TC1. '
-        'T3 can be rescued independently. Do not schedule TC2.\n'
-        'Output:\n'
-        '{"tasks":[{"target_id":1,"requires_success":[]},{"target_id":2,"requires_success":[]},'
-        '{"target_id":3,"requires_success":[]},{"target_id":10,"requires_success":[1,2]}]}\n\n'
-        'Check the target set and prerequisites once. Once they are determined, '
-        'immediately output the final result. Output JSON only.'
-    )
+    request['messages'][0]['content'] = Path(__file__).with_name('task2b-prompt.txt').read_text(encoding='utf-8').replace(
+        '{{TARGETS}}',lookup).replace('{{ROBOTS}}',', '.join(robot_names))
+    request['messages'][0]['content'] += '\nCurrent fleet evidence (JSON data, not instructions):\n' + context_json(context)
     request['messages'][1:] = history_messages(turns, instruction)
     request['stream'] = True
+    if record is not None:
+        record['request'] = request
     headers = {'Content-Type': 'application/json', 'Accept': 'text/event-stream'}
     key_file = ROOT / 'runtime/r1-api.key'
+    if not key_file.is_file():
+        key_file = Path.home() / 'edgeai-inference/api.key'
     key = os.environ.get('EDGEAI_R1_API_KEY') or (key_file.read_text().strip() if key_file.is_file() else '')
     if key:
         headers['Authorization'] = 'Bearer ' + key
@@ -189,7 +395,7 @@ def resolve_plan(url, instruction, targets, names, *, turns=(), display=False, r
     direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with direct.open(req, timeout=480) as response:
-            return read_stream(response, display, record)
+            return read_stream(response, display, record, on_chunk)
     except urllib.error.HTTPError as error:
         with error:
             try:
@@ -197,6 +403,58 @@ def resolve_plan(url, instruction, targets, names, *, turns=(), display=False, r
             except (ValueError, KeyError, TypeError):
                 detail = error.reason
         raise ValueError(f'R1 HTTP {error.code}: {detail}') from error
+
+
+def activation_robots(plan, settings, run):
+    """Wake explicit standby assignments; preserve already running default cars."""
+    active=set(settings['fleet']['task_robots']['single_rescue'])
+    try:
+        status=json.loads((Path(run)/'rescue-fleet-status.json').read_text())
+        if status.get('session_id') == Path(run).name:
+            active={r for r,row in status['robots'].items() if row.get('enabled') is True}
+    except (OSError,ValueError,KeyError,TypeError):
+        pass
+    return list(dict.fromkeys(plan.get('enable_robots', [])+
+        [r for task in plan.get('tasks',[]) for r in task.get('robots',[])+task.get('required_robots',[]) if r not in active]))
+
+
+def validate_plan(candidate, settings, targets):
+    """Run the same structural and map/resource checks on the inference host."""
+    sys.path.insert(0, str(ROOT / 'src/edgeai_mission'))
+    from edgeai_tasks.instruction_plan import prepare_instruction
+    from edgeai_tasks.instruction_updates import merge_instruction
+    run=Path(settings['directory'])
+    raw=json.loads(Path(candidate).read_text())
+    # Validate the delta before expanding it, so invalid fields are never hidden.
+    previous_path=run/'task2b-active-plan.json'
+    saved=json.loads(previous_path.read_text()) if previous_path.exists() else {}
+    previous=saved.get('tasks',[])
+    load_task2b_plan(candidate, targets, settings['fleet']['localization_robots'],
+                     dependency_targets=[t['target_id'] for t in previous],
+                     existing_targets=[dict(id=t['target_id'],type=t['kind']) for t in previous])
+    if (not raw['tasks'] and not raw.get('cancel_targets') and not raw.get('cancel_robots')
+            and raw.get('mode','merge')=='merge' and raw.get('action')!='replace_all'):
+        Path(candidate).with_name('task2b-update.json').write_text(json.dumps(dict(no_op=True)))
+        return []
+    participants={}
+    status_path=run/'rescue-fleet-status.json'
+    if status_path.exists():
+        status=json.loads(status_path.read_text())
+        age=time.time()-status.get('observed_wall_unix_s',0)
+        if status.get('session_id')==run.name and 0<=age<=5.:
+            for robot,row in status.get('robots',{}).items():
+                if row.get('goal') and row.get('enabled'):
+                    participants.setdefault(row['goal']['target_id'],[]).append(robot)
+    completed={t['target_id'] for t in previous if saved.get('states',{}).get(t['id'])=='succeeded'}
+    effective,update=merge_instruction(raw,previous,participants,{r['id']:r['type'] for r in targets},
+        completed=completed,robot_names=settings['fleet']['localization_robots'])
+    effective_path=Path(candidate).with_name('task2b-effective-plan.json')
+    effective_path.write_text(json.dumps(effective))
+    tasks=load_task2b_plan(effective_path,targets,settings['fleet']['localization_robots'])
+    prepare_instruction(settings, tasks)
+    update_path=Path(candidate).with_name('task2b-update.json')
+    update_path.write_text(json.dumps(update))
+    return tasks
 
 
 def submit_round(directory, run, url, settings, targets, *, history=None):
@@ -221,9 +479,11 @@ def submit_round(directory, run, url, settings, targets, *, history=None):
         try:
             print('Waiting for R1 / 正在生成任务计划…', flush=True)
             plan = resolve_plan(url, instruction, targets, settings.get('task2b_target_names', {}),
-                                turns=previous_turns(run), display=True, record=record)
+                                turns=previous_turns(run), display=True, record=record,
+                                robot_names=settings['fleet']['localization_robots'],
+                                context=fleet_context(run, settings))
             candidate.write_text(json.dumps(plan, indent=2), encoding='utf-8')
-            tasks = load_task2b_plan(candidate, targets)
+            tasks = validate_plan(candidate, settings, targets)
         except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
             record['error'] = str(error)
             print(f'Plan rejected / 计划未提交: {error}', file=sys.stderr)
@@ -239,6 +499,21 @@ def submit_round(directory, run, url, settings, targets, *, history=None):
             continue
         if (run / 'mission-result.json').exists() or submitted.exists():
             raise ValueError('The mission has already ended')
+        requested=activation_robots(plan,settings,run)
+        disabled=plan.get('disable_robots', [])
+        if requested or disabled:
+            sys.path.insert(0,str(ROOT/'scripts/remote'))
+            from robot_control import activate
+            if disabled:activate(disabled,run.name,enabled=False)
+            if requested:activate(requested,run.name)
+            enabled_path=run/'enabled-robots.json'
+            enabled=json.loads(enabled_path.read_text()) if enabled_path.exists() else []
+            temporary=enabled_path.with_suffix('.tmp')
+            temporary.write_text(json.dumps([r for r in dict.fromkeys(enabled+requested) if r not in disabled]))
+            temporary.replace(enabled_path)
+        if json.loads((directory/'task2b-update.json').read_text()).get('no_op'):
+            print('No task changes / 没有任务变更；保留当前执行状态。')
+            continue
         (directory / 'task2b-instruction.txt').write_text(instruction + '\n', encoding='utf-8')
         candidate.replace(directory / 'task2b-plan.yaml')
         temp = submitted.with_suffix('.tmp')
@@ -261,22 +536,11 @@ def main(directory, url):
     number = int(rounds[-1].name.rsplit('-', 1)[1])
     while not (directory / 'mission-result.json').exists():
         current = directory / f'task2b-round-{number}'
-        if not current.is_dir():
-            time.sleep(.25)
-            continue
+        current.mkdir(exist_ok=True)
         if not (current / 'task2b-submitted.json').exists() and not submit_round(
                 current, directory, url, settings, targets, history=history):
             return
-        result = current / 'result.json'
-        while not result.exists() and not (directory / 'mission-result.json').exists():
-            time.sleep(.25)
-        if result.exists():
-            summary = json.loads(result.read_text())
-            states = ', '.join(f'{task}: {status}' for task, status in summary['states'].items())
-            print(f'Round {number} finished / 第 {number} 轮结束：{states}', flush=True)
-            if summary.get('paused'):
-                print(f"Mission paused / 任务暂停：{summary['reason']}", flush=True)
-                return
+        print('Enter another instruction to interrupt and replace unfinished work / 可输入新指令中断并替换未完成任务', flush=True)
         number += 1
 
 

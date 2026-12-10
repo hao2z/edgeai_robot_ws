@@ -1,11 +1,10 @@
 # 调参顺序：先看【优先调整】，再看【按需调整】；其余通常保持默认。
 # 修改后重启；实际参数见会话 nav2-runtime.yaml。车身/膨胀在 nav2_common.yaml。
-# 普通点使用本组；指定朝向/救援点派生GridBasedHeading，强制关闭倒车。
+# 普通点使用本组；各任务由navigation_tasks/*.yaml覆盖，倒车权限分别配置。
 GridBased:
-
   # ── 优先调整：墙边净空、转向和倒车偏好 ──
   # ① 增大更避开高代价区域；也要配合全局inflation_layer，不改变车身硬碰撞边界。
-  cost_penalty: 1.6
+  cost_penalty: 2.0
   # ② 原地旋转惩罚：减小更愿意原地转，过小可能频繁停转。
   rotation_penalty: 3.0
   # ③ 普通点倒车搜索；控制器必须支持。false可恢复仅前进对照。
@@ -18,14 +17,9 @@ GridBased:
 
   # ── 按需调整：复杂路线规划预算 ──
   max_planning_time: 5.0  # s；单次搜索预算，增大更易找到复杂路线但更慢
-  # 位置目标比较多朝向原生路径，按路径距离/代价/旋转/倒车评分选最低者。
-  goal_heading_mode: ALL_DIRECTION  # ALL_DIRECTION全部原语朝向；BIDIRECTIONAL前后两向；DEFAULT输入方向。
-  goal_heading_count: 4  # 仅ALL_DIRECTION生效：全周分散采样并对齐原语方向；0用全部（当前16），常用4/8；不自动扩增。
-  heading_search_budget_s: 2.0  # 一次请求所有候选共享墙钟预算；不能按每个方向重复给5秒。
-  heading_reuse: true  # 同一目标优先复用已成功朝向，失败再比较其余方向，减少路径抖动。
 
   # ── 支撑配置：通常不动 ──
-  plugin: edgeai_navigation::XYLatticePlanner  # Jazzy多候选朝向适配；每条返回路径均由原生Smac Lattice生成。
+  plugin: nav2_smac_planner::SmacPlannerLattice  # 原生规划器；无朝向要求时由 xy_lattice_adapter.yaml 包装。
   tolerance: 0.1  # m；增大允许路径结束在目标附近，独立于到点容差
   allow_unknown: true  # 允许穿过未知栅格
   lattice_filepath: nav2_smac_planner/sample_primitives/5cm_resolution/0.5m_turning_radius/diff/output.json  # 5cm栅格差速原语；0.5m是曲线半径，仍含原地转向

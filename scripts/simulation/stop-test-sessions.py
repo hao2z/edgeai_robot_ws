@@ -81,7 +81,10 @@ for registration in (root/'runtime').glob('exploration-*.json'):
     if matches():
         print(f'Stopping previous test: PID={pid}, domain={record["domain"]}', flush=True)
         os.kill(pid, signal.SIGTERM)
-        for _ in range(350):
+        # Edge shutdown keeps ROS alive while cancelling remote actions and
+        # waiting for owned workers; local teardown follows that confirmation.
+        shutdown_seconds = 180 if record.get('coordinator_host') == 'r1' else 35
+        for _ in range(shutdown_seconds * 10):
             if not matches():
                 break
             time.sleep(.1)

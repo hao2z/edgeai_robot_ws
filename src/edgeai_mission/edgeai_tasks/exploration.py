@@ -9,7 +9,7 @@ from pathlib import Path
 import time
 
 
-from edgeai_tasks.fleet_assignment import ROBOTS, DEFAULTS, distance, frontier_distance, AssignmentPolicy
+from edgeai_tasks.fleet_assignment import DEFAULTS, distance, frontier_distance, AssignmentPolicy
 
 
 class ExplorationFailure(RuntimeError):
@@ -93,7 +93,7 @@ class FrontierUpdates:
         previous['samples'] += 1
         return (previous['samples'] >= 2
                 and wall-previous['since'] >= c['frontier_update_hold_s']
-                and wall-entry['sent_at'] >= c['frontier_min_navigation_s'])
+                and wall-entry['record']['sent_ns']/1e9 >= c['frontier_min_navigation_s'])
 
 
 class ExplorationUnits:
@@ -110,11 +110,11 @@ class ExplorationUnits:
         from nav_msgs.msg import OccupancyGrid
         from tf2_ros import Buffer, TransformListener
 
-        self.robots = tuple(c.get('fleet', {}).get('mapping_robots', ROBOTS))
+        self.robots = tuple(c['fleet']['mapping_robots'])
         self.c = c
         self.directory = Path(c['directory'])
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.policy = AssignmentPolicy(c.get('exploration_assignment'))
+        self.policy = AssignmentPolicy(c.get('exploration_assignment'), robots=self.robots)
         self.settings = self.policy.c
         self.frontier_updates = FrontierUpdates(self.settings)
         self.node = Node('fleet_'+self.task_name+'_coordinator')
@@ -125,12 +125,11 @@ class ExplorationUnits:
         self.condition_complete = False
         self.closed = False
         self.closing = False
-        self.deadline = time.monotonic()+float(c.get('exploration_timeout_s', 600.))
+        self.deadline = self.now()+float(c.get('exploration_timeout_s', 600.))
         self.sources, self.states, self.state_received = {}, {}, {}
         self.expected, self.pending, self.settle_until = {}, {}, {}
         self.assignments, self.failures = [], []
         self.empty_since = None
-        self.empty_wall = None
         self.last_state = None
         self.map = None
         self.map_received = 0.
@@ -155,6 +154,16 @@ class ExplorationUnits:
             self.subscriptions.append(self.node.create_subscription(
                 String, prefix+'/navigation_authority/state',
                 lambda msg, r=robot: self._authority(r, msg), qos))
+        self.camera_coverage = None
+        search_path = self.directory/'target-search-config.yaml'
+        if self.task_name in ('explore', 'find_targets') and search_path.is_file():
+            import yaml
+            from edgeai_search.frustum_search import settings
+            search = yaml.safe_load(search_path.read_text(encoding='utf-8'))
+            frustum = settings(search.get('search_frustum', {}))
+            if frustum['enabled'] and frustum['record_coverage']:
+                from edgeai_tasks.camera_coverage import CameraCoverage
+                self.camera_coverage = CameraCoverage(self, frustum)
         self.event('STARTED')
 
     def _map(self, msg):
@@ -169,9 +178,12 @@ class ExplorationUnits:
             entry=self.pending.get(robot) or held.get(robot)
             state=self.states.get(robot,{})
             robots[robot]=dict(task=self.task_name,pose=self.pose(robot),
+                registered=True,
+                enabled=robot in getattr(self, 'enabled_robots', self.robots),
                 authority_fresh=self._fresh_state(robot),mode=state.get('mode'),
                 phase=state.get('phase'),command_sequence=state.get('command_sequence'),
-                idle=bool(self._fresh_state(robot) and robot not in self.pending and robot not in held
+                idle=bool(robot in getattr(self, 'enabled_robots', self.robots)
+                    and self._fresh_state(robot) and robot not in self.pending and robot not in held
                     and state.get('phase')=='IDLE' and state.get('mode')=='MANUAL'
                     and state.get('command_sequence')==self.expected.get(robot)),
                 goal=entry['goal'] if entry else None,
@@ -179,12 +191,24 @@ class ExplorationUnits:
                 navigation=entry['record']['state'] if entry else None,
                 candidates_available=snapshots.get(robot) is not None,
                 candidate_count=len(snapshots[robot]) if snapshots.get(robot) is not None else None)
-        status=dict(stamp_ns=self.now_ns(),robots=robots)
+        status=dict(stamp_ns=self.now_ns(),robots=robots, session_id=self.directory.name,
+                    observed_wall_unix_s=time.time())
+        if hasattr(self, 'enabled_robots'):
+            cooperative = self.reserved_cooperative() if hasattr(self, 'reserved_cooperative') else {}
+            for robot, goal in cooperative.items():
+                robots[robot].update(goal=goal, idle=False, activity='cooperative_parking')
+            path=self.directory/'rescue-fleet-status.json'
+            temporary=path.with_suffix('.tmp')
+            temporary.write_text(json.dumps(status))
+            temporary.replace(path)
         if self.task_name=='explore':
             raw={r:candidate_snapshot(self.sources.get(r),self.now_ns(),self.settings['max_candidate_age_s'])
                  for r in self.robots}
             status['frontier_source_counts']={r:len(goals) if goals is not None else None for r,goals in raw.items()}
         self.status_publisher.publish(String(data=json.dumps(status)))
+
+    def now(self):
+        return self.now_ns()/1e9
 
     def now_ns(self):
         return self.node.get_clock().now().nanoseconds
@@ -213,6 +237,8 @@ class ExplorationUnits:
         self.state_received[robot] = time.monotonic()
 
     def _save(self):
+        if getattr(self, 'camera_coverage', None) is not None:
+            self.camera_coverage.save()
         path = self.directory/('exploration-result.json' if self.task_name == 'explore' else 'target-search-result.json')
         temporary = path.with_suffix('.tmp')
         temporary.write_text(json.dumps(dict(success=self.success, reason=self.fatal_reason,
@@ -231,9 +257,9 @@ class ExplorationUnits:
     def _wait(self, predicate, timeout, budget=True):
         import rclpy
         end = time.monotonic()+timeout
-        if budget:
-            end = min(end, self.deadline)
         while rclpy.ok() and time.monotonic() < end:
+            if budget and not self.closing and self.now() >= self.deadline:
+                self.fail('Exploration task time budget exhausted (ROS time)')
             if hasattr(self, 'pump_peers'):self.pump_peers()
             if not self.closing and getattr(self.node, 'stop_requested', False):
                 self.fail('Exploration task canceled')
@@ -249,16 +275,30 @@ class ExplorationUnits:
     def check_owner(self):
         if self.fatal_reason:
             raise ExplorationFailure(self.fatal_reason)
-        if time.monotonic() >= self.deadline:
+        if self.now() >= self.deadline:
             self.fail('Exploration task time budget exhausted')
         if getattr(self.node, 'stop_requested', False):
             self.fail('Exploration task canceled')
+        stale = {robot for robot in self.robots if not self._fresh_state(robot)}
+        previous = getattr(self, 'authority_unavailable', set())
+        if stale != previous:
+            self.event('AUTHORITY_AVAILABILITY', unavailable=sorted(stale),
+                       recovered=sorted(previous-stale))
+        self.authority_unavailable = stale
         for robot in self.robots:
+            # Missing telemetry does not revoke a navigation goal. Retain its
+            # slot and action result tracking; only fresh evidence can prove
+            # an external ownership change. Dispatch waits for fresh state.
+            if robot in stale:
+                continue
             state = self.states.get(robot, {})
-            if (not self._fresh_state(robot) or robot not in self.expected
+            if (robot not in self.expected
                     or state.get('command_sequence') != self.expected[robot]
                     or state.get('mode') != 'MANUAL' or not state.get('explorer_paused')):
-                self.fail(robot+': navigation authority changed or stale')
+                self.fail(f'{robot}: navigation authority changed or stale '
+                          f'(age={time.monotonic()-self.state_received.get(robot, 0.):.2f}s, '
+                          f'sequence={state.get("command_sequence")}/{self.expected.get(robot)}, '
+                          f'mode={state.get("mode")}, paused={state.get("explorer_paused")})')
             if state.get('phase') == 'UNKNOWN':
                 self.fail(robot+': navigation authority terminal state unknown')
 
@@ -267,6 +307,16 @@ class ExplorationUnits:
         if len(self.expected) == len(self.robots):
             self.check_owner()
             return {}
+        if self.task_name in ('single_rescue', 'fleet_rescue') and not getattr(self, 'runtime_enabled', False):
+            for robot in self.robots:
+                client = self.node.create_client(SetBool, '/'+robot+'/runtime/set_enabled')
+                try:
+                    self._wait(client.service_is_ready, 15.)
+                    future = client.call_async(SetBool.Request(data=True))
+                    self._wait(future.done, self.c.get('stage_management', {}).get('robot_activation_timeout_s', 90.)+5.)
+                    if not future.result().success:self.fail(robot+': '+future.result().message)
+                finally:self.node.destroy_client(client)
+            self.runtime_enabled = True
         end = time.monotonic()+20.
         self._wait(lambda: all(self._fresh_state(r) and self.manual[r].service_is_ready()
                               and self.nav[r].server_is_ready() for r in self.robots), 20.)
@@ -318,7 +368,7 @@ class ExplorationUnits:
         snapshots = self.snapshots()
         poses = {}
         for r in self.robots:
-            if (r in self.pending or snapshots[r] is None
+            if (not self._fresh_state(r) or r in self.pending or snapshots[r] is None
                     or self.now_ns() < self.settle_until.get(r, 0)
                     or self.states[r].get('phase') != 'IDLE' or not self.nav[r].server_is_ready()):
                 continue
@@ -328,7 +378,7 @@ class ExplorationUnits:
         reserved = {r: p['goal'] for r, p in self.pending.items()}
         candidates = {r: [self.policy.frontier_goal(r, g) for g in snapshots[r]]
                       for r in poses}
-        goals = self.policy.allocate(candidates, poses, reserved, time.monotonic())
+        goals = self.policy.allocate(candidates, poses, reserved, self.now())
         for robot, goal in goals.items():
             self._send(robot, goal, poses[robot], 'frontier')
         self._report(snapshots)
@@ -346,11 +396,14 @@ class ExplorationUnits:
         stamp=min(self.sources[r]['stamp_ns'] for r in self.robots) if complete else None
         for robot in self.robots:
             entry = self.pending.get(robot)
+            if not self._fresh_state(robot):
+                self.frontier_updates.missing.pop(robot, None)
+                continue
             if entry is None:
                 self.frontier_updates.missing.pop(robot, None)
                 continue
             candidates = snapshots[robot] if complete else None
-            if self.frontier_updates.obsolete(robot, entry, candidates, stamp, time.monotonic()):
+            if self.frontier_updates.obsolete(robot, entry, candidates, stamp, self.now()):
                 self._cancel(entry, 'frontier_updated')
                 self.event('FRONTIER_UPDATE_REQUESTED', robot=robot, goal=entry['goal'],
                     reason='Active frontier absent from sustained fresh candidate updates',
@@ -377,7 +430,7 @@ class ExplorationUnits:
 
     def action_succeeded(self, robot, entry):
         if entry['record'].get('kind') == 'frontier':
-            self.policy.reached(robot, entry['goal'], time.monotonic())
+            self.policy.reached(robot, entry['goal'], self.now())
 
     def _cancel(self, entry, reason):
         if entry['cancel_at'] is None:
@@ -394,7 +447,7 @@ class ExplorationUnits:
         record = dict(robot=robot, kind=entry['record'].get('kind'),
                       goal=dict(entry['goal']), reason=reason, stamp_ns=self.now_ns())
         self.failures.append(record)
-        self.policy.failed(robot, entry['goal'], time.monotonic(), reason,
+        self.policy.failed(robot, entry['goal'], self.now(), reason,
                            planning_failed=entry.get('cancel_reason') is None and
                            entry['record'].get('error_code') in (207, 208))
         entry['record'].update(state='FAILED', reason=reason)
@@ -410,7 +463,7 @@ class ExplorationUnits:
                 try:
                     handle = entry['sent'].result()
                     if not handle.accepted:
-                        if entry['cancel_reason'] in ('shutdown', 'frontier_updated', 'target_updated'):
+                        if entry['cancel_reason'] in ('shutdown', 'frontier_updated', 'target_updated', 'robot_disabled'):
                             entry['record'].update(state='CANCELED', finished_ns=self.now_ns(),
                                                    reason=entry['cancel_reason'])
                             if entry['cancel_reason'] == 'frontier_updated':
@@ -443,7 +496,7 @@ class ExplorationUnits:
                     self.action_succeeded(robot, entry)
                     self.settle_until[robot] = self.now_ns()+int(self.settings['settle_s']*1e9)
                     self.event('ARRIVED', robot=robot, goal=entry['goal'])
-                elif entry['cancel_reason'] in ('shutdown', 'frontier_updated', 'target_updated'):
+                elif entry['cancel_reason'] in ('shutdown', 'frontier_updated', 'target_updated', 'robot_disabled'):
                     entry['record']['state'] = 'CANCELED'
                     entry['record']['reason'] = entry['cancel_reason']
                     if entry['cancel_reason'] == 'frontier_updated':
@@ -457,7 +510,9 @@ class ExplorationUnits:
                         external_cancel.append(robot+': navigation canceled externally')
                 del self.pending[robot]
                 continue
-            elapsed = time.monotonic()-entry['sent_at']
+            # Acceptance/cancellation are transport waits; active motion follows ROS time.
+            elapsed = (time.monotonic()-entry['sent_at'] if entry['handle'] is None else
+                       (self.now_ns()-entry['record']['sent_ns'])/1e9)
             limit = (self.settings['acceptance_timeout_s'] if entry['handle'] is None else
                      self.settings['navigation_timeout_s'])
             if elapsed >= limit:
@@ -471,11 +526,13 @@ class ExplorationUnits:
 
     def _report(self, snapshots):
         states = {}
-        wall = time.monotonic()
+        wall = self.now()
         for r in self.robots:
             candidates = snapshots[r]
             if r in self.pending:
                 state = self.pending[r]['record']['state']
+            elif not self._fresh_state(r):
+                state = 'AUTHORITY_UNAVAILABLE'
             elif candidates is None:
                 state = 'SOURCE_UNAVAILABLE'
             elif not candidates:
@@ -503,16 +560,16 @@ class ExplorationUnits:
         states = self._report(snapshots)
         now = self.now_ns()
         empty = (not self.pending
+                 and all(self._fresh_state(r) for r in self.robots)
                  and all(state in ('CANDIDATES_EMPTY', 'BUDGET_EXHAUSTED') for state in states.values())
                  and all(now >= until for until in self.settle_until.values())
                  and all(self.states[r].get('phase') == 'IDLE' for r in self.robots))
         if not empty:
-            self.empty_since = self.empty_wall = None
+            self.empty_since = None
         elif self.empty_since is None or now < self.empty_since:
-            self.empty_since, self.empty_wall = now, time.monotonic()
+            self.empty_since = now
         hold = self.settings['completion_hold_s']
-        self.condition_complete = bool(empty and (now-self.empty_since)/1e9 >= hold
-                                      and time.monotonic()-self.empty_wall >= hold)
+        self.condition_complete = bool(empty and (now-self.empty_since)/1e9 >= hold)
         return dict(complete=self.condition_complete)
 
     def record_success(self):

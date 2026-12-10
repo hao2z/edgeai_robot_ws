@@ -72,7 +72,7 @@ def search_target(node):
             if goal is not None:
                 node.event('SEARCH_FOUND', json.dumps(goal)); return goal
             if expired():
-                raise RuntimeError('Target search simulation/wall budget exhausted')
+                raise RuntimeError('Target search ROS time budget exhausted')
             node.wait(lambda: node.state.get('phase') == 'IDLE' and
                       node.state.get('explorer_paused'), timeout=5., check_owner=True)
             request = NavigateToPose.Goal()
@@ -105,7 +105,7 @@ def search_target(node):
                 return (result.done() or goal is not None or expired() or
                         node.get_clock().now().nanoseconds/1e9-step_started >=
                         c.get('search_navigation_timeout_s', 20.0))
-            node.wait(interrupted, timeout=c['wall_timeout_s'], check_owner=True)
+            node.wait(interrupted, timeout=c['execution_timeout_s'], check_owner=True, ros_time=True)
             canceled = None
             if not result.done():
                 record['cancel_reason'] = ('target_found' if goal is not None else
@@ -133,7 +133,7 @@ def search_target(node):
                 if goal is not None:
                     node.event('SEARCH_FOUND', json.dumps(goal)); return goal
             if expired():
-                raise RuntimeError('Target search simulation/wall budget exhausted')
+                raise RuntimeError('Target search ROS time budget exhausted')
             if terminal.status != GoalStatus.STATUS_SUCCEEDED:
                 if retries < c.get('navigation_max_retries', 2):
                     node.event('SEARCH_RETRY_WAIT', '观察导航未完成，等待空闲和新鲜TF后重试同一点')
@@ -170,7 +170,7 @@ def search_target(node):
                 goal = found()
                 return (result.done() or goal is not None or expired() or
                         node.get_clock().now().nanoseconds/1e9-spin_started >= allowance)
-            node.wait(scanned, timeout=c['wall_timeout_s'], check_owner=True)
+            node.wait(scanned, timeout=c['execution_timeout_s'], check_owner=True, ros_time=True)
             canceled = None
             if not result.done():
                 sweep['cancel_reason'] = ('target_found' if goal is not None else
@@ -197,7 +197,7 @@ def search_target(node):
                 if goal is not None:
                     node.event('SEARCH_FOUND', json.dumps(goal)); return goal
             if expired():
-                raise RuntimeError('Target search simulation/wall budget exhausted')
+                raise RuntimeError('Target search ROS time budget exhausted')
             if terminal.status == GoalStatus.STATUS_SUCCEEDED and terminal.result.error_code == 0:
                 try:
                     _, actual=node.fresh_measurement(node.get_clock().now().nanoseconds/1e9,

@@ -77,6 +77,7 @@ class FleetSearchTests(unittest.TestCase):
     def make_unit(self):
         unit=object.__new__(FleetSearchUnits); unit.robots=('robot1','robot2')
         unit.check_owner=lambda:None;unit.condition_complete=False
+        unit._fresh_state=lambda robot:True
         unit.map=SimpleNamespace(header=SimpleNamespace(frame_id='map'),info=SimpleNamespace(
             origin=SimpleNamespace(orientation=SimpleNamespace(x=0.,y=0.,z=0.))))
         unit.visited=[];unit.pending={};unit.waiting_sweeps={};unit.yield_context=None
@@ -85,7 +86,7 @@ class FleetSearchTests(unittest.TestCase):
         unit.pose=lambda r:dict(x=0. if r=='robot1' else 5.,y=0.,yaw=0.)
         unit.infos=dict(robot1=True,robot2=True);unit.adapter=lambda r:None
         unit.planners={r:SpatialCandidates([(1.,0.),(4.,0.)]) for r in unit.states}
-        unit.search=dict(search_max_positions=6);unit.policy=AssignmentPolicy()
+        unit.search=dict(search_max_positions=6);unit.policy=AssignmentPolicy(robots=('robot1','robot2'))
         unit.visits=dict(robot1=0,robot2=0);unit.retry_goals=dict(robot1=[],robot2=[])
         unit.navigation_client=lambda *a:SimpleNamespace(server_is_ready=lambda:True)
         sent=[];unit._send=lambda r,g,p,k:sent.append((r,g))
@@ -171,7 +172,7 @@ class FleetSearchTests(unittest.TestCase):
 
     def test_search_config_allows_closer_concurrent_views(self):
         settings=yaml.safe_load((ROOT/'src/edgeai_mission/config/search.yaml').read_text())
-        policy=AssignmentPolicy(settings)
+        policy=AssignmentPolicy(settings, robots=('robot1','robot2'))
         goal=dict(x=1.5,y=0.)
         self.assertEqual(policy.allocate(dict(robot1=[goal]),dict(robot1=dict(x=0.,y=0.)),
                                         dict(robot2=dict(x=1.,y=0.)),0.),dict(robot1=goal))

@@ -1,0 +1,8 @@
+{
+  "publishers": ["/edgeai_probe/.*"],
+  "subscribers": ["/edgeai_probe/.*"],
+  "service_servers": ["/edgeai_probe/.*"],
+  "service_clients": ["/edgeai_probe/.*"],
+  "action_servers": ["/edgeai_probe/.*"],
+  "action_clients": ["/edgeai_probe/.*"]
+}

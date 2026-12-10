@@ -2,6 +2,11 @@
 import math
 
 
+def heading_tolerance(config):
+    """Keep optional approach orientation separate from rescue acceptance."""
+    return config['yaw_tolerance_rad'] if config.get('heading_required', True) else math.pi
+
+
 class RescueAttemptFailed(RuntimeError):
     """A confirmed terminal failure; ownership loss/cancellation are not retryable."""
     def __init__(self,message,phase,error_code=None):
@@ -19,6 +24,8 @@ def rescue_position(config,goal,measurement):
 
 
 def validate_config(c):
+    if not isinstance(c.get('heading_required', True), bool):
+        raise ValueError('heading_required must be boolean')
     margin=float(c.get('settle_margin_s',0.))
     if not math.isfinite(margin) or margin<0:raise ValueError('Invalid settle_margin_s')
     retries=c.get('rescue_max_retries',2)
@@ -38,9 +45,6 @@ def validate_config(c):
             raise ValueError('Approach angles must lie within +/-70 degrees')
         if any(not math.isfinite(float(r)) or float(r)<=0 for r in approach.get('extra_distances_m',[])):
             raise ValueError('Approach distances must be finite and positive')
-        timeout=float(approach.get('planning_timeout_s',10.))
-        if not math.isfinite(timeout) or not 0<timeout<=30:
-            raise ValueError('Approach planning timeout must be in (0,30]')
     if not isinstance(c.get('alignment_enabled',False),bool):
         raise ValueError('alignment_enabled must be boolean')
     for key,default,limit in (('alignment_step_m',.03,.10),('alignment_speed_mps',.03,.06),
@@ -74,7 +78,7 @@ def validate_config(c):
         raise ValueError('Retry TF age limit must not exceed the measurement age limit')
     for key in ('normal_offset_m', 'position_tolerance_m', 'yaw_tolerance_rad', 'dwell_s',
                 'stopped_linear_mps', 'stopped_angular_rps', 'max_data_age_s',
-                'navigation_timeout_s', 'wall_timeout_s'):
+                'navigation_timeout_s', 'execution_timeout_s'):
         if not math.isfinite(float(c[key])) or c[key] <= 0:
             raise ValueError('Expected positive finite rescue parameter: '+key)
     if c['position_tolerance_m'] > .18:
@@ -94,7 +98,7 @@ def select_goal(config, registry):
         requested_id = config.get('target_id')
         allowed_ids = config.get('allowed_target_ids')
         rows = [r for r in registry.get('targets', [])
-                if r.get('type') == config.get('target_type', 'normal') and r.get('yaw') is not None
+                  if config.get('target_types', {}).get(str(r.get('id')), r.get('type')) == config.get('target_type', 'normal') and r.get('yaw') is not None
                 and (not config.get('require_confirmation', False) or r.get('confirmed'))
                 and (allowed_ids is None or r['id'] in allowed_ids)
                 and (requested_id is None or requested_id < 0 or r['id'] == requested_id)]
@@ -129,7 +133,7 @@ class Dwell:
     def update(self, now, distance, yaw_error, linear, angular, fresh=True,position_limit=None):
         c = self.config
         valid = (fresh and distance <= (c['position_tolerance_m'] if position_limit is None else position_limit)
-                 and abs(yaw_error) <= c['yaw_tolerance_rad']
+                 and abs(yaw_error) <= heading_tolerance(c)
                  and abs(linear) <= c['stopped_linear_mps']
                  and abs(angular) <= c['stopped_angular_rps'])
         if self.previous is not None and (now < self.previous or now-self.previous > c['max_data_age_s']):

@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string]$SessionDirectory,
     [string]$Distro = 'Ubuntu-24.04',
     [ValidatePattern('^https?://[A-Za-z0-9.-]+(:[0-9]+)?/?$')][string]$R1Url = 'http://130.237.11.123:18080',
@@ -45,13 +45,25 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot set the Task 2B console to UTF-8.' }
     [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
     [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-    $scriptPath = Join-Path $PSScriptRoot 'task2b-console.py'
-    $linuxScript = (& $wslExe -d $Distro --exec wslpath -a -u ($scriptPath.Replace('\','/')) | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the Task 2B console path in WSL.' }
-    $linuxSession = (& $wslExe -d $Distro --exec wslpath -a -u ($directory.Replace('\','/')) | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the Task 2B session path in WSL.' }
-    Write-ConsoleLog 'Starting interactive WSL console.'
-    & $wslExe -d $Distro --exec env PYTHONUTF8=1 python3 $linuxScript $linuxSession --url $R1Url
+    $settings = Get-Content -LiteralPath (Join-Path $directory 'mission-runtime.json') -Raw | ConvertFrom-Json
+    $remoteMode = $settings.coordinator_host -eq 'r1'
+    $scriptPath = if ($remoteMode) { Join-Path $PSScriptRoot '../remote/remote_console.py' } else { Join-Path $PSScriptRoot 'task2b-console.py' }
+    if ($remoteMode) {
+        # HTTP-only remote client: keep terminal input native to Windows.
+        $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        $key = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../runtime/r1-bridge.key')).ProviderPath
+        $serviceUrl = ([uri]$R1Url).GetLeftPart([System.UriPartial]::Authority) -replace ':\d+$', ':18989'
+        Write-ConsoleLog 'Starting native Windows HTTP console.'
+        $env:PYTHONUTF8 = '1'
+        & $python -u $scriptPath --session (Split-Path $directory -Leaf) --url $serviceUrl --token-file $key
+    } else {
+        $linuxScript = (& $wslExe -d $Distro --exec wslpath -a -u ($scriptPath.Replace('\','/')) | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the Task 2B console path in WSL.' }
+        $linuxSession = (& $wslExe -d $Distro --exec wslpath -a -u ($directory.Replace('\','/')) | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the Task 2B session path in WSL.' }
+        Write-ConsoleLog 'Starting interactive WSL console.'
+        & $wslExe -d $Distro --exec env PYTHONUTF8=1 python3 $linuxScript $linuxSession --url $R1Url
+    }
     if ($LASTEXITCODE -ne 0) { throw "Task 2B console exited with code $LASTEXITCODE." }
     Write-ConsoleLog 'Console closed.'
 } catch {

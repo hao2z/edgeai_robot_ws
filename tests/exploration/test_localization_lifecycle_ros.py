@@ -35,7 +35,7 @@ class LocalizationLifecycleROS(unittest.TestCase):
         self.check_bonds(('robot1',))
 
     def check_bonds(self,namespaces):
-        domain=169
+        domain=169 if len(namespaces)>1 else 170
         # Child ROS tools inherit both middleware and domain, matching the
         # parent context even when the shell has a competition-domain default.
         previous_domain=os.environ.get('ROS_DOMAIN_ID')
@@ -62,13 +62,13 @@ class LocalizationLifecycleROS(unittest.TestCase):
                     config=namespaced_config(nav,ns)
                     ((directory/'robot2' if ns=='robot2' else directory)/'nav2-runtime.yaml').write_text(yaml.safe_dump(config))
                 config=yaml.safe_load((ROOT/'src/edgeai_mission/config/fleet_localization.yaml').read_text())
-                config['localization_namespaces']=list(namespaces)
+                config.update(backend='amcl',localization_namespaces=list(namespaces))
                 node=LocalizationRuntime(directory,config,node_name='localization_lifecycle_probe')
                 node.deadline=time.monotonic()+70.
                 with (directory/'launch.log').open('w+') as log:
                     node.process=subprocess.Popen(['ros2','launch','edgeai_navigation','fleet_localization.launch.py',
-                        'directory:='+str(directory),'reuse_robot2_navigation:=true','localization_autostart:=false',
-                        'enable_robot2:='+str(len(namespaces)>1).lower()],
+                        'directory:='+str(directory),'reused_navigation:='+','.join(namespaces),'localization_autostart:=false',
+                        'robots:='+','.join(namespaces)],
                         env=dict(os.environ,ROS_DOMAIN_ID=str(domain)),stdout=log,stderr=log,start_new_session=True)
                     try:
                         # Require real service round trips, rather than only

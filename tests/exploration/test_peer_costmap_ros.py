@@ -54,7 +54,7 @@ class PeerCostmapROS(unittest.TestCase):
                 cost.update(use_sim_time=False,global_frame='map',robot_base_frame='base_footprint',
                             plugins=['inflation_layer'],rolling_window=False,track_unknown_space=False,
                             width=5,height=5,origin_x=0.,origin_y=0.)
-                configure_peer_costmaps(config,'',dict(max_age_s=.5))
+                configure_peer_costmaps(config,'robot1',dict(max_age_s=.5,global_body_range_m=0.), ('robot1','robot2'))
                 config['planner_server']['ros__parameters']=dict(use_sim_time=False,planner_plugins=['GridBased'],
                     GridBased=dict(plugin='nav2_navfn_planner::NavfnPlanner',tolerance=0.))
                 path.write_text(yaml.safe_dump({k:config[k] for k in ('planner_server','global_costmap')}))

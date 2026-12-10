@@ -45,9 +45,10 @@ def main():
         peer=yaml.safe_load((navigation/'config/peer_costmap.yaml').read_text())
         coop=yaml.safe_load((ROOT/'src/edgeai_mission/config/cooperative_rescue.yaml').read_text())
         localization=yaml.safe_load((ROOT/'src/edgeai_mission/config/fleet_localization.yaml').read_text())
-        localization['peer_costmap']=peer
+        localization.update(peer_costmap=peer,backend='amcl',localization_namespaces=['robot1','robot2'],
+                            reused_navigation=['robot1'])
         (directory/'fleet-localization-config.yaml').write_text(yaml.safe_dump(localization))
-        configure_peer_costmaps(nav,'robot1',peer)
+        configure_peer_costmaps(nav,'robot1',peer, ('robot1','robot2'))
     from edgeai_nav.fleet_config import namespaced_config
     src_ns='robot1' if nav['bt_navigator']['ros__parameters'].get('robot_base_frame','').startswith('robot1/') else ''
     nav=namespaced_config(nav,'robot1',source_namespace=src_ns)
@@ -92,7 +93,7 @@ def main():
     signal.signal(signal.SIGTERM,lambda *_:(_ for _ in ()).throw(KeyboardInterrupt()))
     result=1;bootstrap=None;ros_started=False;startup_phase='launch'
     try:
-        launch('sim',['ros2','launch','edgeai_simulation','simulation_real.launch.py','multi_robot:=true','robot_count:=2',
+        launch('sim',['ros2','launch','edgeai_simulation','simulation_real.launch.py','robot_count:=2',
             'gui:=true','rviz:=false','slam:='+str(args.filter_check).lower(),'navigation_test:=false',
             'robots_file:='+str(directory/'robots.yaml'),'world_file:='+str(share/'worlds/midterm.sdf'),'targets_file:='+str(targets),'truth:=true'])
         if args.filter_check:
@@ -130,8 +131,8 @@ def main():
         import rclpy
         from edgeai_tasks.localization_runtime import LocalizationRuntime
         rclpy.init(args=['--ros-args','-p','use_sim_time:=true']);ros_started=True
-        coop=dict(coop,wall_timeout_s=min(coop['wall_timeout_s'],args.duration))
-        bootstrap=LocalizationRuntime(directory,coop,node_name='static_navigation_support')
+        coop=dict(coop,execution_timeout_s=min(coop['execution_timeout_s'],args.duration))
+        bootstrap=LocalizationRuntime(directory,dict(localization,**coop),node_name='static_navigation_support')
         startup_phase='AMCL activation and coarse initial poses'
         with (directory/'cooperative.log').open('a') as bootstrap_log:
             previous_stderr=os.dup(2)
@@ -160,9 +161,11 @@ def main():
         (directory/'cooperative-rescue-config.yaml').write_text(yaml.safe_dump(coop))
         settings=dict(directory=str(directory),project_root=str(ROOT),cooperative_static_test=True,external_navigation=True,
             required_targets=[dict(id=coop['target_id'],type='cooperative')],
-            wall_timeout_s=args.duration,task_wall_timeout_s=dict(cooperative_rescue=args.duration),
+            execution_timeout_s=args.duration,task_timeout_s=dict(cooperative_rescue=args.duration),
             task_trees=dict(cooperative_rescue=str(task_tree)),
             unit_worker_script=str(ROOT/'src/edgeai_mission/scripts/task_units.py'))
+        from edgeai_tasks.mission_fleet import fleet_layout
+        settings['fleet']=fleet_layout(True,{'robot1':[0.,0.,0.],'robot2':[0.,-.6,0.]},1)
         config=directory/'mission-runtime.json';config.write_text(json.dumps(settings,indent=2))
         binary=Path(get_package_prefix('edgeai_mission'))/'lib/edgeai_mission/task_executor'
         launch('cooperative_rescue-task',[str(binary),'--ros-args','-p','config:='+str(config),'-p','task_name:=cooperative_rescue'])

@@ -2,30 +2,45 @@
   <!-- Fixed scheduling rules; each task owns its unit-behavior tree. -->
   <BehaviorTree ID="IntegratedMission">
     <Sequence>
-      <RetryMissionStage stage="mapping">
-        <SubTree ID="Mapping" mapping_attempts="{mapping_attempts}"/>
-      </RetryMissionStage>
-      <RetryMissionStage stage="target_search">
+      <Fallback>
+        <Inverter><MissionStageEnabled stage="mapping"/></Inverter>
+        <RetryMissionStage stage="mapping">
+          <SubTree ID="Mapping" mapping_attempts="{mapping_attempts}"/>
+        </RetryMissionStage>
+      </Fallback>
+      <Fallback>
+        <Inverter><MissionStageEnabled stage="mapping"/></Inverter>
+        <RetryMissionStage stage="save_map"><MissionStage step="save_map"/></RetryMissionStage>
+      </Fallback>
+      <RetryMissionStage stage="localization"><EnableLocalization/></RetryMissionStage>
+      <Fallback>
+        <Inverter><MissionStageEnabled stage="target_search"/></Inverter>
+        <RetryMissionStage stage="target_search">
+          <Fallback>
+            <Inverter><RescueEnabled/></Inverter>
+            <Sequence>
+              <RetryMissionStage stage="search_membership"><MissionStage step="activate_search"/></RetryMissionStage>
+              <ExecuteTask task="find_targets"/>
+              <RetryMissionStage stage="export_targets"><MissionStage step="export_targets"/></RetryMissionStage>
+              <Fallback>
+                <Inverter><PersistentMission/></Inverter>
+                <RescueTargetAvailable type="any"/>
+              </Fallback>
+            </Sequence>
+          </Fallback>
+        </RetryMissionStage>
+      </Fallback>
+      <Fallback>
+        <Inverter><MissionStageEnabled stage="rescue"/></Inverter>
         <Fallback>
           <Inverter><RescueEnabled/></Inverter>
-          <Sequence>
-            <ExecuteTask task="find_targets"/>
-            <Fallback>
-              <Inverter><PersistentMission/></Inverter>
-              <RescueTargetAvailable type="any"/>
-            </Fallback>
-          </Sequence>
+          <SubTree ID="Task2AFixedRescue" localization_attempts="{localization_attempts}"/>
         </Fallback>
-      </RetryMissionStage>
-      <RetryMissionStage stage="save_map"><MissionStage step="save_map"/></RetryMissionStage>
-      <Fallback>
-        <Inverter><RescueEnabled/></Inverter>
-        <SubTree ID="Task2AFixedRescue" localization_attempts="{localization_attempts}"/>
       </Fallback>
       <Fallback>
         <Inverter><Task2BEnabled/></Inverter>
         <Task2BPlan>
-          <ExecuteTask stage="2B" task="{b_action}" target_ids="{b_targets}" request_id="{b_request}" outcome="{b_outcome}"/>
+          <ExecuteTask stage="2B" task="{b_action}" target_ids="{b_targets}" request_id="{b_request}" task_options="{b_options}" outcome="{b_outcome}"/>
         </Task2BPlan>
       </Fallback>
     </Sequence>
@@ -33,10 +48,7 @@
   <BehaviorTree ID="Task2AFixedRescue">
     <Sequence>
       <RescueTargetAvailable type="any"/>
-      <!-- Keep localization alive across both rescue tasks. -->
-      <RetryMissionStage stage="localization">
-        <RetryUntilSuccessful num_attempts="{localization_attempts}"><EnableLocalization/></RetryUntilSuccessful>
-      </RetryMissionStage>
+      <RetryMissionStage stage="rescue_membership"><MissionStage step="activate_rescue"/></RetryMissionStage>
       <IfThenElse>
         <FleetRescueEnabled/>
         <RetryMissionStage stage="fleet_rescue">
@@ -72,6 +84,7 @@
   </BehaviorTree>
   <BehaviorTree ID="Mapping">
     <Sequence>
+      <MissionStage step="start_mapping"/>
       <Repeat num_cycles="{mapping_attempts}">
         <Fallback>
           <MappingAccepted/>

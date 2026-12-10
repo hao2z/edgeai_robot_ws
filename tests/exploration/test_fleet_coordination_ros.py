@@ -177,8 +177,8 @@ class FleetCoordinationROS(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory(prefix='fleet-coordination-') as temporary:
                 directory=Path(temporary)
-                config=dict(project_root=str(ROOT),directory=str(directory),wall_timeout_s=30.,
-                    exploration_timeout_s=25.,task_wall_timeout_s=dict(explore=28.),
+                config=dict(project_root=str(ROOT),directory=str(directory),execution_timeout_s=30.,
+                    exploration_timeout_s=25.,task_timeout_s=dict(explore=28.),
                     unit_worker_script=str(ROOT/'src/edgeai_mission/scripts/task_units.py'),
                     task_trees=dict(explore=str(ROOT/'src/edgeai_mission/config/tasks/explore.xml')),
                     exploration_assignment=dict(completion_hold_s=.2,failure_cooldown_s=.1,max_navigation_attempts=2,

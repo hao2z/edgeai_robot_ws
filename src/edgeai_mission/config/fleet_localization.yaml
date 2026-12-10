@@ -1,7 +1,7 @@
 # 建图任务完成后，顶层协调器先完成定位接管，再派发救援。
-startup_attempts: 2  # 启动/收敛失败后的总尝试次数；不重复建图任务。
-startup_timeout_s: 240.0  # 每次接管的墙钟预算，包含地图交接、生命周期启动及激光收敛。
-initial_relative_pose: [0.0, -0.60, 0.0]  # robot2相对robot1初始车体坐标：x向前，y向左，yaw(rad)
+backend: slam  # slam 使用最终位姿图；amcl 使用保存的栅格地图
+startup_attempts: 3  # 启动/收敛失败后的总尝试次数；不重复建图任务。
+startup_timeout_s: 240.0  # 首个有效ROS时钟后开始计时的接管预算；等首帧时钟使用同值墙钟上限。
 initial_std_xy_m: 0.20
 initial_std_yaw_rad: 0.25
 localization_timeout_s: 90.0  # 墙钟；无有效定位时不派发救援导航
@@ -10,6 +10,8 @@ localization_stable_s: 2.0  # 仿真秒；定位接管收敛一次，供两类�
 nomotion_update_interval_s: 0.25  # 仿真秒；仅首次收敛且停车时强制AMCL更新，完成后停止。
 max_std_xy_m: 0.15
 max_std_yaw_rad: 0.20
+slam_max_std_xy_m: 0.50  # 扫描匹配协方差与粒子滤波使用独立门槛
+slam_max_std_yaw_rad: 0.35
 scan_match_distance_m: 0.18
 min_scan_match_ratio: 0.55
 max_data_age_s: 0.5

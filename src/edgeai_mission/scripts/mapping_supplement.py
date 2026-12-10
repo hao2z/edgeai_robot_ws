@@ -1,39 +1,36 @@
 """Bounded repositioning through existing authority/Nav2; no rescue target logic."""
 import json
 import math
-import os
 import time
 from pathlib import Path
 
 
-def resume_exploration(node, joint=False, timeout_s=25.):
+def resume_exploration(node, robots, timeout_s=25.):
     """Release the active mapper set to the task scheduler in a confirmed stopped state."""
     from rclpy.qos import QoSProfile, DurabilityPolicy
     from std_msgs.msg import String
-    from std_srvs.srv import SetBool, Trigger
+    from std_srvs.srv import Trigger
 
-    dual=joint
-    peer_state={};peer_received=0.
-    subscription=peer_client=None
+    root,*peers=robots
+    peer_states={}
+    subscriptions=[]
+    clients={root:node.stop}
     deadline=time.monotonic()+timeout_s
-    def receive(message):
-        nonlocal peer_received
-        peer_state.update(json.loads(message.data));peer_received=time.monotonic()
+    def receive(robot,message):
+        peer_states[robot]=(json.loads(message.data),time.monotonic())
     def wait(predicate, allowance):
         remaining=deadline-time.monotonic()
         if remaining<=0:raise RuntimeError('Task resume confirmation timeout')
         node.wait(predicate,min(allowance,remaining))
     try:
-        clients={'robot1':node.stop}
-        if dual:
-            subscription=node.create_subscription(String,'/robot2/navigation_authority/state',receive,
-                QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
-            peer_client=node.create_client(Trigger,'/robot2/navigation_authority/stop')
-            clients['robot2']=peer_client
+        for robot in peers:
+            subscriptions.append(node.create_subscription(String,f'/{robot}/navigation_authority/state',
+                lambda message,r=robot:receive(r,message),
+                QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)))
+            clients[robot]=node.create_client(Trigger,f'/{robot}/navigation_authority/stop')
         def snapshots():
-            result={'robot1':(node.state or {},node.state_received)}
-            if dual:result['robot2']=(peer_state,peer_received)
-            return result
+            return {root:(node.state or {},node.state_received),
+                    **{robot:peer_states.get(robot,({},0.)) for robot in peers}}
         wait(lambda:all(clients[name].service_is_ready() and 'command_sequence' in state
              and time.monotonic()-received<2. for name,(state,received) in snapshots().items()),10.)
         sequences={name:state['command_sequence']+1 for name,(state,_) in snapshots().items()}
@@ -60,8 +57,9 @@ def resume_exploration(node, joint=False, timeout_s=25.):
         wait(resumed,15.)
         return dict(status='ready_for_exploration_task')
     finally:
-        if subscription is not None:node.destroy_subscription(subscription)
-        if peer_client is not None:node.destroy_client(peer_client)
+        for subscription in subscriptions:node.destroy_subscription(subscription)
+        for robot in peers:
+            if robot in clients:node.destroy_client(clients[robot])
 
 
 def run(step, c):
@@ -77,19 +75,22 @@ def run(step, c):
     if not settings_path.is_file():settings_path=directory/'rescue-config.yaml'
     settings=yaml.safe_load(settings_path.read_text())
     settings['max_data_age_s']=c.get('mapping',{}).get('max_data_age_s',.5)
-    settings['wall_timeout_s']=c.get('mapping',{}).get('reposition_timeout_s',60.)+20.
+    settings['execution_timeout_s']=c.get('mapping',{}).get('reposition_timeout_s',60.)+20.
     settings['search_frustum']={'enabled':False}
     settings['search_suspects']={'enabled':False}
-    rclpy.init(args=['--ros-args','-p','use_sim_time:=true'])
+    robots=c['fleet']['mapping_robots']
+    history_path=directory/'mapping-supplement-positions.json'
+    history=json.loads(history_path.read_text()) if history_path.exists() else []
+    settings['robot']=robots[0] if step=='resume_exploration' else robots[len(history)%len(robots)]
+    rclpy.init(args=['--ros-args','-p',ros_time_argument(c)])
     node=Rescue(settings,directory)
     terminal=sent=None
     try:
         if step=='resume_exploration':
             if c['backend']!='frontier':
                 raise RuntimeError('Mapping incomplete: automatic exploration restart requires frontier backend')
-            joint=bool(c.get('joint_mapping',False)) or os.environ.get('EDGEAI_JOINT_MAPPING')=='true'
-            result=resume_exploration(node,joint)
-            if joint:node.event('MAPPING_READY_FOR_EXPLORATION_TASK',json.dumps(result))
+            result=resume_exploration(node,robots)
+            if len(robots)>1:node.event('MAPPING_READY_FOR_EXPLORATION_TASK',json.dumps(result))
             return result
         node.acquire_control()
         pose=None
@@ -107,8 +108,6 @@ def run(step, c):
         positions=observation_positions(grid.data,grid.info.width,grid.info.height,grid.info.resolution,
             (grid.info.origin.position.x,grid.info.origin.position.y),(pose['x'],pose['y']),
             settings['search_clearance_m'],.7,32)
-        history_path=directory/'mapping-supplement-positions.json'
-        history=json.loads(history_path.read_text()) if history_path.exists() else []
         positions=[p for p in positions if math.dist(p,(pose['x'],pose['y']))>=.6
                    and all(math.dist(p,old)>=.5 for old in history)]
         if not positions:raise RuntimeError('Mapping incomplete: no untried clear repositioning point')
@@ -120,15 +119,15 @@ def run(step, c):
         request.pose.header.stamp=node.get_clock().now().to_msg()
         request.pose.pose.position.x=x;request.pose.pose.position.y=y
         request.pose.pose.orientation.z=math.sin(yaw/2);request.pose.pose.orientation.w=math.cos(yaw/2)
-        node.event('MAPPING_REPOSITION',json.dumps(dict(x=x,y=y,attempt=len(history))))
+        node.event('MAPPING_REPOSITION',json.dumps(dict(robot=settings['robot'],x=x,y=y,attempt=len(history))))
         sent=node.client.send_goal_async(request);node.wait(sent.done,10.,check_owner=True)
         node.goal_handle=sent.result()
         if not node.goal_handle.accepted:raise RuntimeError('Mapping reposition rejected')
         terminal=node.goal_handle.get_result_async()
         allowance=c.get('mapping',{}).get('reposition_timeout_s',60.)
-        expires=time.monotonic()+allowance
-        node.wait(lambda:terminal.done() or time.monotonic()>=expires,
-                  allowance+2.,check_owner=True)
+        expires=node.now()+allowance
+        node.wait(lambda:terminal.done() or node.now()>=expires,
+                  allowance+2.,check_owner=True,ros_time=True)
         intentional_cancel=False
         if not terminal.done():
             intentional_cancel=True
@@ -143,7 +142,7 @@ def run(step, c):
         node.wait(lambda:node.state.get('phase')=='IDLE',5.,check_owner=True)
     finally:
         # Await the terminal action result before returning control, including timeout/cancellation.
-        node.deadline=time.monotonic()+10.
+        node.deadline=node.now()+10.
         node.closing=True
         try:
             if sent is not None and terminal is None:
@@ -157,7 +156,7 @@ def run(step, c):
                 node.goal_handle=None
         finally:
             try:
-                node.deadline=time.monotonic()+5.
+                node.deadline=node.now()+5.
                 node.finish()
             finally:
                 node.destroy_node()

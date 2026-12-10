@@ -1,8 +1,10 @@
 """Navigation-owned idle-peer yielding; grid evidence never authorizes motion."""
 import math
 import time
+from itertools import combinations
 
 from nav2_msgs.action import ComputePathToPose, NavigateToPose
+from tf2_ros import TransformException
 
 from edgeai_nav.yield_routes import GridRoutes
 
@@ -36,41 +38,80 @@ class PeerYieldUnit:
         return (0 <= n.now()-stamp <= n.c['max_data_age_s'] and
                 math.hypot(twist.linear.x, twist.linear.y) < .02 and abs(twist.angular.z) < .05)
 
+    def nearby_peers(self, robot, start):
+        n = self.node
+        nearby = n.c['yielding'].get('yield_nearby_radius_m', math.inf)
+        peers = {}
+        for peer in n.robots:
+            if peer == robot:
+                continue
+            try:
+                pose = self.pose(peer)
+            except (RuntimeError, TransformException):
+                continue
+            if math.dist(start[:2], pose[:2]) <= nearby:
+                peers[peer] = pose
+        return peers
+
     def diagnose(self, failures):
         n = self.node; n.check_owner(); self.context = None
         c = n.c.get('yielding', {})
         if not c.get('enabled', False) or n.map is None:
             raise RuntimeError('Peer yielding disabled or map unavailable')
-        routes = GridRoutes(n.map, c['yield_body_radius_m'], c['yield_max_cells'])
+        routes = GridRoutes(n.map, c['yield_body_radius_m'], c['yield_max_cells'],
+                            allow_unknown=c.get('yield_allow_unknown', True))
         seen = set()
         for failure in failures:
             robot, goal = failure['robot'], failure['goal']
             key = (robot, tuple(goal[:2]))
             if key in seen:continue
             seen.add(key)
-            peer = 'robot2' if robot == 'robot1' else 'robot1'
-            if not self.stationary(robot) or not self.idle(peer):continue
-            if self.attempts.get(peer, 0) >= c['yield_max_attempts']:continue
-            start, parked = self.pose(robot), self.pose(peer)
-            if math.dist(start[:2], parked[:2]) > c.get('yield_nearby_radius_m', math.inf):continue
-            result = routes.diagnose(start, goal, parked)
-            n.event('BLOCKAGE_DIAGNOSIS', robot=robot or 'robot1', peer=peer or 'robot1',
-                    classification=result['classification'], baseline=result.get('baseline'),
-                    with_peer=result.get('with_peer'), evidence='static_map_body_overlay')
-            if result['classification'] == 'peer_blocks_static_route':
-                self.context = dict(requester=robot, peer=peer, goal=goal,
-                                    routes=routes, path=result['path'], start=start, parked=parked)
+            start = self.pose(robot)
+            peers = self.nearby_peers(robot, start)
+            if not peers:
+                continue
+            baseline = routes.route(start, goal)
+            occupied = (routes.route(start, goal, peers=tuple(peers.values()))
+                        if baseline['status']=='reachable' else {'status':'not_checked'})
+            blockers = []
+            if occupied['status']=='unreachable':
+                # Find the smallest set of vehicles whose departure opens a route.
+                for count in range(1,len(peers)+1):
+                    for removed in combinations(peers,count):
+                        remaining = tuple(p for r,p in peers.items() if r not in removed)
+                        if not remaining or routes.route(start,goal,peers=remaining)['status']=='reachable':
+                            blockers.append(removed)
+                    if blockers:
+                        break
+            classification = ('peer_blocks_static_route' if blockers else
+                              'route_available' if occupied['status']=='reachable' else 'inconclusive')
+            n.event('BLOCKAGE_DIAGNOSIS', robot=robot, peers=list(peers),
+                    blocking_sets=blockers, classification=classification, baseline=baseline['status'],
+                    with_peer=occupied['status'], evidence='static_map_body_overlay')
+            if blockers:
+                blockers.sort(key=lambda group: (sum(not self.idle(r) for r in group),
+                              sum(math.dist(start[:2],peers[r][:2]) for r in group),group))
+                candidates = tuple(dict.fromkeys(r for group in blockers for r in
+                    sorted(group,key=lambda r:(not self.idle(r),math.dist(start[:2],peers[r][:2]),r))))
+                peer = candidates[0]
+                self.context = dict(requester=robot, peer=peer, candidates=candidates, peers=peers, goal=goal,
+                                    routes=routes, path=baseline['path'], start=start, parked=peers[peer])
                 return {}
-        raise RuntimeError('No confirmed idle-peer blockage')
+        raise RuntimeError('No confirmed peer blockage')
 
     def select(self):
         n = self.node; n.check_owner(); c = self.context
         if c is None:raise RuntimeError('No peer blockage selected')
         settings = n.c['yielding']
-        candidate = c['routes'].yielding_pose(c['parked'], c['start'], c['path'], settings)
+        peer = c['peer']
+        if not self.stationary(c['requester']) or not self.idle(peer):
+            raise RuntimeError('Peer yielding requires stopped requester and idle peer')
+        if self.attempts.get(peer, 0) >= settings['yield_max_attempts']:
+            raise RuntimeError('Peer yield attempt budget exhausted')
+        others = tuple(pose for r,pose in c['peers'].items() if r != peer)
+        candidate = c['routes'].yielding_pose(c['parked'], c['start'], c['path'], settings, other_peers=others)
         if candidate is None:raise RuntimeError('No bounded off-route yielding pose')
         goal = [candidate['x'], candidate['y'], c['parked'][2]]
-        peer = c['peer']
         # Failed attempts are bounded even when native verification rejects the proposal.
         self.attempts[peer] = self.attempts.get(peer, 0)+1
         terminal = n.action(n.plan[peer], ComputePathToPose.Goal(
@@ -115,16 +156,16 @@ class PeerYieldUnit:
         if not handle.accepted:raise RuntimeError('Yield navigation rejected')
         self.pending[peer] = (handle, handle.get_result_async(), c['yield_goal'])
         n.handles.append(handle)
-        c['deadline'] = time.monotonic()+n.c['yielding']['yield_navigation_timeout_s']
+        c['deadline'] = n.now()+n.c['yielding']['yield_navigation_timeout_s']
         n.event('YIELD_STARTED', robot=peer or 'robot1', requester=c['requester'] or 'robot1', goal=c['yield_goal'])
         return dict(complete=False)
 
-    def poll(self):
+    def poll(self, *, allow_remaining_blockage=False):
         n = self.node; n.check_owner(); c = self.context
         if c is None:raise RuntimeError('No active yielding operation')
         peer = c['peer']; handle, future, _ = self.pending[peer]
         if not future.done():
-            if time.monotonic() >= c['deadline']:
+            if n.now() >= c['deadline']:
                 canceled = handle.cancel_goal_async()
                 try:n.wait(lambda:canceled.done() and future.done(), 8., True)
                 except RuntimeError as cause:
@@ -151,10 +192,15 @@ class PeerYieldUnit:
             return dict(complete=False)
         del self.pending[peer]
         if handle in n.handles:n.handles.remove(handle)
-        released = c['routes'].route(self.pose(c['requester']), c['goal'], after)['status'] == 'reachable'
-        okay = terminal.status == 4 and terminal.result.error_code == 0 and progress >= .05 and released
+        start = self.pose(c['requester'])
+        peers = dict(c['peers'], **self.nearby_peers(c['requester'], start))
+        peers[peer] = after
+        released = c['routes'].route(start, c['goal'], peers=tuple(peers.values()))['status'] == 'reachable'
+        moved = terminal.status == 4 and terminal.result.error_code == 0 and progress >= .05
+        okay = moved and released
         n.event('YIELD_RESULT', robot=peer or 'robot1', status=terminal.status,
                 error=terminal.result.error_code, distance_m=progress, route_released=released, success=okay)
         self.context = None
-        if not okay:raise RuntimeError('Yield did not restore the requester route')
-        return dict(complete=True)
+        if not okay and not (moved and allow_remaining_blockage):
+            raise RuntimeError('Yield did not restore the requester route')
+        return dict(complete=True, route_released=released)

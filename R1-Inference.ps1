@@ -1,6 +1,6 @@
 param(
     [Parameter(Position=0)][ValidateSet('Start','Stop','Status','Reply')][string]$Action = 'Status',
-    [ValidateSet('8B','14B')][string]$Model = '14B',
+    [ValidateSet('8B','14B')][string]$Model = '8B',
     [string]$Prompt,
     [string]$RequestFile,
     [ValidateRange(1,12288)][int]$MaxTokens = 8192,
@@ -19,7 +19,10 @@ if ($Action -eq 'Reply') {
         @{
             model = 'edgeai-qwen3'
             messages = @(@{role='user'; content=$Prompt})
-            temperature = 0.2
+            temperature = 0.6
+            top_p = 0.95
+            top_k = 20
+            min_p = 0
             max_tokens = $MaxTokens
         } | ConvertTo-Json -Depth 6 -Compress
     }

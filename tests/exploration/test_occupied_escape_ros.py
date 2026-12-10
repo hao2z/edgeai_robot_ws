@@ -8,7 +8,7 @@ from nav2_msgs.msg import Costmap
 from rosgraph_msgs.msg import Clock
 from rcl_interfaces.srv import SetParameters
 from rclpy.parameter import Parameter
-from nav2_msgs.action import DriveOnHeading
+from nav2_msgs.action import DriveOnHeading,Spin
 from lifecycle_msgs.srv import ChangeState
 from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
@@ -22,21 +22,26 @@ class OccupiedEscapeROS(unittest.TestCase):
         proc=None
         try:
             broadcaster=TransformBroadcaster(node)
-            pub=node.create_publisher(Costmap,'/local_costmap/costmap_raw',QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            pub=node.create_publisher(Costmap,'/recovery_costmap/costmap_raw',QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
             clock=node.create_publisher(Clock,'/clock',10)
-            state={'x':.5,'v':0.,'mode':'padding','move':True,'nonzero':0}
+            state={'x':.5,'v':0.,'yaw':0.,'w':0.,'mode':'padding','move':True,'nonzero':0}
             def command(m):
                 state['v']=m.linear.x
-                if abs(m.linear.x)>1e-5:state['nonzero']+=1
+                state['w']=m.angular.z
+                if abs(m.linear.x)>1e-5 or abs(m.angular.z)>1e-5:state['nonzero']+=1
             sub=node.create_subscription(Twist,'/cmd_vel',command,10)
             last=time.monotonic()
             def tick():
                 nonlocal last
                 now=time.monotonic();dt=min(.05,now-last);last=now
-                if state['move']:state['x']+=state['v']*dt
+                if state['move']:
+                    state['x']+=state['v']*dt
+                    state['yaw']+=state['w']*dt
                 t=TransformStamped();t.header.frame_id='odom';t.child_frame_id='base_footprint';t.header.stamp=node.get_clock().now().to_msg()
                 clock.publish(Clock(clock=t.header.stamp))
-                t.transform.translation.x=state['x'];t.transform.translation.y=.5;t.transform.rotation.w=1.;broadcaster.sendTransform(t)
+                t.transform.translation.x=state['x'];t.transform.translation.y=.5
+                t.transform.rotation.z=math.sin(state['yaw']/2);t.transform.rotation.w=math.cos(state['yaw']/2)
+                broadcaster.sendTransform(t)
                 m=Costmap();m.header.frame_id='odom';m.header.stamp=t.header.stamp
                 m.metadata.resolution=.005;m.metadata.size_x=250;m.metadata.size_y=200
                 m.metadata.origin.position.x=-.25;m.metadata.origin.orientation.w=1.
@@ -60,8 +65,12 @@ class OccupiedEscapeROS(unittest.TestCase):
                 while time.monotonic()<end:rclpy.spin_once(node,timeout_sec=.01)
             with tempfile.TemporaryDirectory() as tmp:
                 params={'behavior_server':{'ros__parameters':{'use_sim_time':False,'cycle_frequency':10.,
+                    'local_costmap_topic':'recovery_costmap/costmap_raw',
                     'local_frame':'odom','global_frame':'odom','robot_base_frame':'base_footprint','transform_tolerance':.1,
-                    'enable_stamped_cmd_vel':False,'behavior_plugins':['escape_occupied','escape_occupied_unchecked'],
+                    'enable_stamped_cmd_vel':False,'behavior_plugins':['escape_occupied','escape_occupied_unchecked','spin_occupied','spin_occupied_unchecked'],
+                    'spin_occupied':{'plugin':'edgeai_navigation::OccupiedSpin','footprint_padding':.01,
+                        'actual_footprint':'[[0.1125,0.165],[-0.3125,0.165],[-0.3125,-0.165],[0.1125,-0.165]]'},
+                    'spin_occupied_unchecked':{'plugin':'edgeai_navigation::OccupiedSpin'},
                     'escape_occupied_unchecked':{'plugin':'edgeai_navigation::OccupiedEscape'},
                     'escape_occupied':{'plugin':'edgeai_navigation::OccupiedEscape','footprint_padding':.01,
                     'actual_footprint':'[[0.1125,0.165],[-0.3125,0.165],[-0.3125,-0.165],[0.1125,-0.165]]'}}}}
@@ -128,6 +137,18 @@ class OccupiedEscapeROS(unittest.TestCase):
                         result=attempt('unknown',True,distance=distance,client=unchecked)
                         self.assertEqual(result.status,4,(Path(tmp)/'behavior.log').read_text())
                         self.assertGreater((state['x']-.5)*math.copysign(1.,distance),.019)
+                    for server,mode in (('/spin_occupied','clear'),('/spin_occupied_unchecked','unknown')):
+                        rotation=ActionClient(node,Spin,server)
+                        self.assertTrue(rotation.wait_for_server(timeout_sec=5))
+                        for angle in (.10,-.10):
+                            state.update(x=.5,v=0.,yaw=0.,w=0.,mode=mode,move=True,nonzero=0);spin(.2)
+                            request=Spin.Goal();request.target_yaw=angle;request.time_allowance.sec=6
+                            handle=wait(rotation.send_goal_async(request));self.assertTrue(handle.accepted)
+                            result=wait(handle.get_result_async());spin(.1)
+                            self.assertEqual(result.status,4,(Path(tmp)/'behavior.log').read_text())
+                            self.assertGreater(state['nonzero'],0)
+                            self.assertGreater(state['yaw']*math.copysign(1.,angle),.095)
+                            self.assertAlmostEqual(state['w'],0.,places=5)
         finally:
             if proc:
                 proc.terminate()

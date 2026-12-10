@@ -1,5 +1,61 @@
 # 仿真性能检查
 
+## 本机与 R1 的固定四车基准
+
+入口：`bash scripts/simulation/benchmark-four-robots.sh --case all --output runtime/benchmark-all.json`。
+使用相同 Obstacle Rooms 地图、四个起点、10ms步长、15Hz RGB-D、20Hz雷达和100Hz IMU。
+默认预热15墙钟秒，再采样30墙钟秒；ROS域198及Gazebo分区独立，仅停止自己启动的进程组。
+车辆静止，不加载导航、定位、检测、协调器或RViz，不控制实体机器人；结果仅代表仿真及传感器传输基线，不能等同完整任务倍率。
+`--case physics|lidar|rgbd|all` 逐项定位增量；`physics`仍保留里程计与关节状态，
+`rgbd`同时接收RGB和深度图，不接收原始点云。记录源文件哈希、RTF、各车频率及进程/线程CPU。
+本机入口复用正常任务的WSLg/D3D12配置；远端无显示服务器时加 `--headless-rendering`，
+必须核对Ogre日志实际renderer，软件渲染结果不能冒充GPU结果。比较前还应核对依赖版本。
+
+R1使用独立 `edgeai-simulation-benchmark` 容器及同名镜像，仅构建机器人模型、仿真包。
+运行脚本为 `scripts/remote/simulation-benchmark.sh`，固定数据目录
+`/home/ypfree/edgeai-simulation-benchmark`。不挂载协调器或推理模型，不发布外网端口，
+容器网络为none（内部ROS只走回环）；CPU和内存不设人为上限。
+管理脚本部署在 `/home/ypfree/edgeai-simulation-benchmark/manage.sh`。
+通过SSH上传脚本和源码包后，root执行 `prepare` 准备，`run all <结果名>` 测试，
+`status`查询空间，`stop`停止空闲环境，`clean`删除该容器、镜像及目录。
+执行clean前先下载results；脚本不执行全局docker prune，不清理他人镜像或缓存。
+完整节点环境另外运行 `scripts/remote/prepare-full-simulation.sh`（仅在专用容器内以root执行），
+安装导航、SLAM、感知依赖并编译项目。前沿上游源码须提前放入
+`/opt/edgeai/benchmark-cache/frontier-upstream`，版本沿用项目构建脚本。
+这会增加容器可写层占用，仍由同一clean入口删除；安装时临时接入Docker bridge下载依赖，
+无外网发布端口，ROS域仍为隔离域。`full <结果名>`运行完整任务；结果与传感器基线分开。
+完整任务必须经过 `with-ros-env.sh`，使本机与远端都使用正常入口的 Cyclone DDS 环境。
+
+2026-12-07 补测：四车注册、两车建图、四车定位和救援导航，performance 模式，
+关闭 GUI/RViz 和 LLM。每阶段采样30秒墙钟：建图本机0.706x、R1 0.981x；
+救援派发及导航本机0.332x、R1 0.707x。救援窗口CPU分别约9.87、9.90个逻辑核，
+全卡GPU忙碌时间约16.7%、22.8%，显存245、290MiB。
+两端已通过保存地图、定位交接、启用四车及后台就绪握手；采样后主动停止，
+未验证所有救援目标最终成功。自主路线不同，比例不代表严格的整轮任务加速。
+疑似检测保留当前禁用默认值，界面开销不计入上述数值。
+本机请求退出后出现恢复代价图进程 -11，发生在采样之后，仍需单独排查。
+原始数据与具体限制保存在本地 `runtime/full-stack-profile/report-cyclone.md` 和
+同目录的 `comparison-cyclone.json`，早期未统一RMW环境的数据不与此次合并。
+
+`EDGEAI_ROBOTS_FILE` 可为基准指定独立车队名单，不修改正式地图的配置。
+`EDGEAI_HEADLESS_RENDERING=true` 为无显示服务器的Gazebo启用EGL；本机WSLg保持默认false。
+`python3 scripts/ros/resource_profile.py --session <运行目录> --domain <域> --duration 30 --output <JSON>`
+按墙钟1Hz采样GPU并用/proc差分测该域进程CPU；100%CPU代表一个逻辑核，
+RSS相加会重复计共享页。GPU显存和利用率是全卡数值，包含常驻LLM及其他用户，
+不能将GPU忙碌时间百分比等同峰值算力利用率。
+
+
+例如在本机终端操作已准备的远端环境（sudo按服务器要求认证）：
+
+```powershell
+ssh -t r1 "sudo bash /home/ypfree/edgeai-simulation-benchmark/manage.sh run all remote-all"
+scp -r r1:/home/ypfree/edgeai-simulation-benchmark/results ./runtime/r1-benchmark-results
+ssh -t r1 "sudo bash /home/ypfree/edgeai-simulation-benchmark/manage.sh stop"
+# 下载完结果后，才删除这个专用环境：
+ssh -t r1 "sudo bash /home/ypfree/edgeai-simulation-benchmark/manage.sh clean"
+```
+
+
 ## 2026-11-18 双机基准
 
 Competition 整合任务在 1 ms 物理步长、performance 模式下完成。

@@ -3,13 +3,17 @@ require_confirmation: false
 search_enabled: true
 search_suspects:
   enabled: true  # 目标尺寸由感知配置提供。
-  max_positions_per_suspect: 12  # 每个疑似候选独立预算，双车共享；新候选不消耗其他候选的额度。
+  max_positions_per_suspect: 12  # 每个疑似候选独立预算，车队共享；新候选不消耗其他候选的额度。
 search_timeout_s: 480.0  # 搜寻仿真时间上限；到时交接已定位的目标。
-search_max_positions: 24
+search_max_positions: 48
 search_spacing_m: 1.0
 search_clearance_m: 0.40
 search_navigation_timeout_s: 30.0
 search_spin_timeout_s: 30.0  # 每个位置连续转2π；发现目标立即取消旋转并转入救援。
 search_frustum:
   enabled: true
-wall_timeout_s: 6000.0  # 暂停/失联兜底，独立于建图 Duration。
+  record_coverage: true  # 建图和搜寻共用实际相机视角；只采样 CameraInfo 与 TF。
+  coverage_sample_hz: 1.0
+  coverage_max_views_per_robot: 160  # 每车每阶段的视角记录上限。
+  coverage_seed_views_per_robot: 48  # 搜寻启动时每车均匀回放的建图视角上限。
+execution_timeout_s: 3600.0  # 任务执行的ROS时间预算，独立于建图 Duration。

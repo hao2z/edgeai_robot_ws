@@ -7,7 +7,7 @@ from nav2_msgs.action import BackUp, Spin, DriveOnHeading
 from nav2_msgs.srv import GetCostmap
 from rclpy.time import Time
 from tf2_ros import TransformException
-from edgeai_tasks.rescue_policy import rescue_position, RescueAttemptFailed
+from edgeai_tasks.rescue_policy import rescue_position, RescueAttemptFailed, heading_tolerance
 
 
 def correction(config, goal, measurement):
@@ -21,7 +21,7 @@ def correction(config, goal, measurement):
         if abs(angle)>.10:
             return 'spin',max(-.6,min(.6,angle))
         return 'forward',min(config.get('alignment_step_m',.03),distance-.8*tolerance)
-    if abs(measurement['yaw_error_rad'])>config['yaw_tolerance_rad']:
+    if abs(measurement['yaw_error_rad'])>heading_tolerance(config):
         return 'spin',max(-.6,min(.6,-measurement['yaw_error_rad']))
     return None
 
@@ -47,7 +47,7 @@ def run_single_action(node, client, request, should_cancel=None):
             return True
         return False
     try:
-        node.wait(ready,timeout=12.,check_owner=True)
+        node.wait(ready,timeout=12.,check_owner=True,ros_time=True)
         if cancel is not None:
             node.wait(lambda:cancel.done() and result.done(),timeout=5.,check_owner=True)
             if not any(bytes(g.goal_id.uuid)==bytes(handle.goal_id.uuid) for g in cancel.result().goals_canceling):
@@ -210,13 +210,13 @@ def adjust_joint(units):
     sample=units.last
     if not sample or not 0<=now-sample['sample_time_s']<=n.c['max_data_age_s']:
         return units.wait_joint_data(now,'Correction waiting for a fresh common pose sample')
-    for i,ns in enumerate(('robot1','robot2')):
+    for i,ns in enumerate(units.joint_robots):
         distance=sample['distances_m'][i]
         yaw_error=sample['yaw_errors_rad'][i]
-        # The dwell judge requires facing the target center. Use that same
-        # bearing to enter the circle, even after drifting past the parking point.
+        # Face the target to enter the circle. Once inside, align only when
+        # the selected arena actually requires a rescue heading.
         outside=distance>n.c['radius_m']
-        tolerance=.10 if outside else n.c['yaw_tolerance_rad']
+        tolerance=.10 if outside else heading_tolerance(n.c)
         if abs(yaw_error)>tolerance:
             kind,amount='spin',max(-.6,min(.6,-yaw_error))
         elif outside:

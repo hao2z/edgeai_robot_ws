@@ -1,4 +1,5 @@
 """Unit adapter contracts: independent navigation, deadlines and terminal checks."""
+from contextlib import nullcontext
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -6,7 +7,7 @@ import sys
 import math
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import ComputePathToPose
 
@@ -212,9 +213,9 @@ class TaskUnits(unittest.TestCase):
         n.localized=lambda ns,**kwargs:ns!='robot2'
         with patch('task_units.time.monotonic',side_effect=[100.,101.,102.]):
             self.assertFalse(sample(1.)['valid'])
-            self.assertFalse(sample(1.)['complete'])  # repeated simulation stamp
+            self.assertFalse(sample(1.)['complete'])  # repeated ROS stamp
             with self.assertRaisesRegex(UnitFailure,'robot2 localization quality invalid') as failure:
-                sample(1.)
+                sample(3.)
         self.assertEqual(failure.exception.category,'dwell_timeout')
 
     def test_c1_just_outside_circle_moves_toward_target_from_common_sample(self):
@@ -331,6 +332,19 @@ class TaskUnits(unittest.TestCase):
         self.assertFalse(result['complete'])
         self.assertIsNone(u.dwell.start)
 
+    def test_cooperative_optional_heading_keeps_distance_and_dwell_checks(self):
+        u,n,sample,_=self.timed_joint()
+        n.c['heading_required']=False
+        n.tf_pose=lambda *a:[.5,0.,0.]
+        result=sample(1.)
+        self.assertFalse(result['needs_correction'])
+        self.assertEqual(result['heading_ok'],[True,True])
+        self.assertIsNotNone(u.dwell.start)
+        n.tf_pose=lambda *a:[.75,0.,0.]
+        result=sample(1.1)
+        self.assertTrue(result['needs_correction'])
+        self.assertIsNone(u.dwell.start)
+
     def test_c1_corrects_one_robot_with_shared_s1_geometry(self):
         u,n,sample,_=self.timed_joint()
         u.alignment_started=None
@@ -367,13 +381,13 @@ class TaskUnits(unittest.TestCase):
         from edgeai_tasks.normal_rescue import Rescue
         for algorithm in (CooperativeRescue,Rescue):
             node=algorithm.__new__(algorithm)
-            node.deadline=float('inf');node.stop_requested=True;node.closing=False
+            node.deadline=float('inf');node.now=lambda:0.;node.stop_requested=True;node.closing=False
             with patch.object(rclpy,'ok',return_value=True),patch.object(rclpy,'spin_once') as spin:
                 with self.assertRaises(KeyboardInterrupt):node.wait(lambda:False)
                 spin.assert_not_called()
 
     def joint(self):
-        u=Units.__new__(Units);u.task='cooperative_rescue';u.pending={};u.arrived=set();u.selected=[[0.,0.,0.],[1.,0.,0.]]
+        u=Units.__new__(Units);u.joint_robots=('robot1','robot2');u.task='cooperative_rescue';u.pending={};u.arrived=set();u.selected=[[0.,0.,0.],[1.,0.,0.]]
         u.navigation_deadlines={};u.condition_complete=False;u.failure_kind='initial';u.fatal_reason=None
         u.joint_check_started=None;u.joint_check_reason=None
         u.failed_parking={}
@@ -454,7 +468,7 @@ class TaskUnits(unittest.TestCase):
 
     def test_timeout_cancels_and_confirms_only_failed_robot(self):
         u=self.joint();u.dispatch();late=u.pending['robot1'][0];healthy=u.pending['robot2'][0]
-        u.navigation_deadlines['robot1']=time.monotonic()-1
+        u.navigation_deadlines['robot1']=u.node.get_clock().now().nanoseconds/1e9-1
         with self.assertRaisesRegex(UnitFailure,'timeout'):u.poll_navigation()
         self.assertTrue(late.future.done());self.assertEqual(late.cancellations,1)
         self.assertEqual(healthy.cancellations,0)
@@ -481,16 +495,6 @@ class TaskUnits(unittest.TestCase):
         with self.assertRaises(UnitFailure) as error:u.invoke('inside_rescue_region')
         self.assertEqual(error.exception.category,'fatal')
 
-    def test_ownership_loss_inside_calculation_is_not_retryable(self):
-        u=self.joint();u.node.deadline=time.monotonic()+30;owned=[True]
-        def check():
-            if not owned[0]:raise RuntimeError('operator takeover')
-        def calculation(**kw):
-            owned[0]=False;raise RuntimeError('legacy wait failed')
-        u.node.check_owner=check;u.node.select_parking_pair=calculation
-        with self.assertRaises(UnitFailure) as error:u.invoke('select_parking')
-        self.assertEqual(error.exception.category,'fatal')
-        self.assertEqual(u.fatal_reason,'operator takeover')
 
     def test_success_requires_rescue_condition_confirmation(self):
         u=self.joint()
@@ -504,19 +508,6 @@ class TaskUnits(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'cancel confirmation'):u.close()
         self.assertEqual(closed,['shutdown','destroy'])
 
-    def test_start_occupied_without_path_cannot_pass_peer_check(self):
-        from edgeai_tasks.cooperative_rescue import CooperativeRescue
-        n=CooperativeRescue.__new__(CooperativeRescue)
-        n.map=None;n.target={'id':2,'x':0.,'y':0.};n.footprint=[];n.c={};n.plan={'robot1':'root','robot2':'second'}
-        n.tf_pose=lambda *a:[0.,0.,0.];n.goal_pose=lambda p:PoseStamped()
-        events=[];n.event=lambda name,**kw:events.append(name)
-        n.action=lambda *a:NS(status=6,result=NS(error_code=ComputePathToPose.Result.START_OCCUPIED))
-        n.record_occupied_costmap=lambda *a:None
-        pair=([.5,0.,0.],[0.,.5,0.])
-        with patch('edgeai_tasks.cooperative_rescue.parking_pairs',return_value=[pair]):
-            with self.assertRaisesRegex(RuntimeError,'preplan start occupied'):n.select_parking_pair()
-        self.assertEqual(events.count('PLAN_REJECTED'),1)
-        self.assertEqual(set(n.preplan_blocked),{'robot1'})
 
     def test_c1_extra_settle_time_survives_dwell_reset(self):
         u=self.joint();u.node.c['settle_margin_s']=1.
@@ -527,168 +518,129 @@ class TaskUnits(unittest.TestCase):
             self.assertFalse(u.dwell.update(i/10,[.5,.5]))
         self.assertTrue(u.dwell.update(u.dwell.duration,[.5,.5]))
 
-    def preplan_recovery_node(self):
-        import yaml
-        from edgeai_tasks.cooperative_rescue import CooperativeRescue
-        n=CooperativeRescue.__new__(CooperativeRescue)
-        n.c=yaml.safe_load((ROOT/'src/edgeai_mission/config/cooperative_rescue.yaml').read_text())
-        n.preplan_blocked={'robot2':{}};n.preplan_recovery_history={}
-        n.local_start_occupied=lambda _:False
-        n.footprint=[(.15,.15),(-.15,.15),(-.15,-.15),(.15,-.15)]
-        n.spin={'robot2':'spin'};n.backup={'robot2':'backup'}
-        n.escape={'robot2':'escape'};n.advance={'robot2':'forward'}
-        n.unchecked_escape={'robot2':NS(server_is_ready=lambda:False)}
-        n.event=lambda *a,**kw:None
-        return n
 
-    def test_preplan_recovery_turns_and_retains_tried_motion_history(self):
-        n=self.preplan_recovery_node();pose=[0.,0.,0.];calls=[]
-        n.tf_pose=lambda frame:[2.,0.,0.] if frame=='robot1/base_footprint' else list(pose)
-        def action(client,request,timeout):
-            calls.append((client,request.target_yaw));pose[2]+=request.target_yaw
-            return NS(status=4,result=NS(error_code=0))
-        n.action=action;n.recover_preplan_start()
-        self.assertFalse(n.preplan_blocked)
-        n.preplan_blocked={'robot2':{}};n.recover_preplan_start()
-        self.assertEqual(calls,[('spin',.35),('spin',-.35)])
-        self.assertEqual(n.preplan_recovery_history['robot2'],[0,1])
 
-    def test_preplan_recovery_success_without_motion_is_not_accepted(self):
-        n=self.preplan_recovery_node()
-        n.tf_pose=lambda frame:[2.,0.,0.] if frame=='robot1/base_footprint' else [0.,0.,0.]
-        n.action=lambda *a:NS(status=4,result=NS(error_code=0))
-        from edgeai_tasks.cooperative_rescue import PreplanStartOccupied
-        with self.assertRaises(PreplanStartOccupied):n.recover_preplan_start()
-        regular=[m for m in n.c['preplan_recovery']['motions'] if m['kind']!='escape']
-        self.assertEqual(len(n.preplan_recovery_history['robot2']),len(regular))
 
-    def test_preplan_recovery_skips_regular_actions_at_known_peer_overlap(self):
-        n=self.preplan_recovery_node()
-        n.local_start_occupied=lambda _:True
-        poses={'robot1/base_footprint':[0.,0.,0.],'robot2/base_footprint':[.25,0.,0.]}
-        n.tf_pose=lambda frame:list(poses[frame])
-        attempts=[]
-        def action(client,request,timeout):
-            attempts.append((client,request.target.x))
-            poses['robot2/base_footprint'][0]+=.02
-            return NS(status=4,result=NS(error_code=0))
-        n.action=action
-        n.recover_preplan_start()
-        self.assertEqual(attempts,[('escape',.05)])
-        self.assertFalse(n.preplan_blocked)
 
-    def test_preplan_occupied_start_uses_escape_with_peer_far_away(self):
-        n=self.preplan_recovery_node()
-        pose=[1.,0.,0.]
-        n.tf_pose=lambda frame:[0.,0.,0.] if frame=='robot1/base_footprint' else list(pose)
-        n.local_start_occupied=lambda _:True
-        calls=[]
-        def move(client,request,timeout):
-            calls.append(client)
-            pose[0]+=request.target.x
-            return NS(status=4,result=NS(error_code=0))
-        n.action=move
-        n.recover_preplan_start()
-        self.assertEqual(calls,['escape'])
 
-    def test_preplan_tries_same_translations_unchecked_after_checked_candidates_fail(self):
-        from nav2_msgs.action import DriveOnHeading
-        n=self.preplan_recovery_node()
-        node_client=NS(server_is_ready=lambda:True)
-        n.unchecked_escape={'robot2':node_client};n.get_parameter=lambda _:NS(value=True)
-        n.local_start_occupied=lambda _:True
-        pose=[1.,0.,0.]
-        n.tf_pose=lambda frame:[0.,0.,0.] if frame=='robot1/base_footprint' else list(pose)
-        calls=[]
-        def action(client,request,timeout):
-            calls.append((client,round(request.target.x,2)))
-            if client is node_client and request.target.x>0:
-                pose[0]+=request.target.x
-                return NS(status=4,result=NS(error_code=0))
-            return NS(status=6,result=NS(error_code=DriveOnHeading.Result.UNKNOWN))
-        n.action=action
-        with patch('edgeai_tasks.rescue_alignment.save_collision'):
-            n.recover_preplan_start()
-        checked=[round(m['distance_m'],2) for m in n.c['preplan_recovery']['motions'] if m['kind']=='escape']
-        self.assertEqual(calls,[('escape',x) for x in checked]+[(node_client,x) for x in checked[:2]])
-        self.assertFalse(n.preplan_blocked)
 
-    def test_preplan_recovery_rejects_wrong_direction_configuration(self):
-        from edgeai_tasks.cooperative_rescue import validate_preplan_recovery
-        settings=self.preplan_recovery_node().c['preplan_recovery']
-        validate_preplan_recovery(settings)
-        settings['motions']=[dict(kind='backup',distance_m=.05)]
-        with self.assertRaises(ValueError):validate_preplan_recovery(settings)
 
-    def test_overlapping_idle_peer_attempts_escape_away_first(self):
-        n=self.preplan_recovery_node()
-        n.preplan_blocked={'robot1':{}}
-        n.states={'robot2':{'phase':'IDLE'}}
-        n.handles=[]
-        n.footprint=[(.15,.15),(-.15,.15),(-.15,-.15),(.15,-.15)]
-        poses={'robot1/base_footprint':[0.,0.,0.],'robot2/base_footprint':[.25,0.,0.]}
-        n.tf_pose=lambda frame:poses[frame]
-        with patch.object(n,'try_preplan_recovery',return_value=True) as recover:
-            self.assertTrue(n.recover_peer_overlap('robot1'))
-            peer,motions=recover.call_args.args
-            self.assertEqual(peer,'robot2')
-            self.assertTrue(all(m['kind']=='escape' for _,m in motions))
-            self.assertGreater(motions[0][1]['distance_m'],0.)
-            poses['robot2/base_footprint'][0]=1.
-            self.assertFalse(n.recover_peer_overlap('robot1'))
-            self.assertEqual(recover.call_count,1)
 
-    def test_parking_fallback_picks_geometry_checked_pair_without_planner(self):
-        from edgeai_tasks.cooperative_rescue import CooperativeRescue
-        n=CooperativeRescue.__new__(CooperativeRescue)
-        n.map=None;n.target=dict(id=10,x=0.,y=0.);n.footprint=[];n.c={}
-        n.tf_pose=lambda *a:[0.,0.,0.]
-        n.event=lambda *a,**kw:None
-        pair=([.5,0.,0.],[0.,.5,0.])
-        with patch('edgeai_tasks.cooperative_rescue.parking_pairs',return_value=[pair]) as geometry:
-            self.assertEqual(n.select_parking_pair(verify_route=False),pair)
-            geometry.assert_called_once()
-        with patch('edgeai_tasks.cooperative_rescue.parking_pairs',return_value=[]):
-            with self.assertRaisesRegex(ValueError,'No footprint-safe'):
-                n.select_parking_pair(verify_route=False)
 
-    def test_reselect_parking_excludes_failed_goal_history(self):
-        from edgeai_tasks.cooperative_rescue import CooperativeRescue
-        n=CooperativeRescue.__new__(CooperativeRescue)
-        n.map=None;n.target={'id':2,'x':0.,'y':0.};n.footprint=[];n.c={};n.plan={'robot1':'root','robot2':'second'}
-        n.tf_pose=lambda *a:[0.,0.,0.];n.goal_pose=lambda p:PoseStamped();n.event=lambda *a,**kw:None
-        n.action=lambda *a:NS(status=4,result=NS(error_code=0,path=NS(header=NS(frame_id='map'),poses=[PoseStamped()])))
-        failed=([.5,0.,0.],[0.,.5,0.]);next_pair=([.6,0.,0.],[0.,.5,0.])
-        with patch('edgeai_tasks.cooperative_rescue.parking_pairs',return_value=[failed,next_pair]),patch('edgeai_tasks.cooperative_rescue.path_clear_of_peer',return_value=True):
-            self.assertNotEqual(n.select_parking_pair(excluded={'robot1':[failed[0]]})[0],failed[0])
 
-    def test_rejects_native_path_that_crosses_parked_peer(self):
-        from edgeai_tasks.cooperative_rescue import CooperativeRescue
-        n=CooperativeRescue.__new__(CooperativeRescue)
-        n.map=None;n.target={'id':2,'x':0.,'y':0.};n.c={};n.plan={'robot1':'root','robot2':'second'}
-        n.footprint=[(.15,.15),(-.15,.15),(-.15,-.15),(.15,-.15)]
-        n.tf_pose=lambda frame:[-2.,0.,0.] if frame=='robot1/base_footprint' else [0.,2.,0.]
-        def pose(p):
-            msg=PoseStamped();msg.pose.position.x,msg.pose.position.y=p[:2];msg.pose.orientation.w=1.
-            return msg
-        n.goal_pose=pose
-        events=[];n.event=lambda name,**kw:events.append((name,kw))
-        def plan(client,request,timeout):
-            waypoints=[request.goal]
-            if client=='root' and request.goal.pose.position.x==-1.:
-                waypoints=[pose((0.,0.)),request.goal]
-            return NS(status=4,result=NS(error_code=0,path=NS(header=NS(frame_id='map'),poses=waypoints)))
-        n.action=plan
-        blocked=([-1.,0.,0.],[0.,0.,0.]);clear=([-1.,1.,0.],[0.,0.,0.])
-        with patch('edgeai_tasks.cooperative_rescue.parking_pairs',return_value=[blocked,clear]):
-            self.assertCountEqual(n.select_parking_pair(),clear)
-        self.assertTrue(any(name=='PLAN_BLOCKED_BY_PARKED_PEER' and row['robot']=='robot1' for name,row in events))
 
 
 class MixedRescueDispatch(unittest.TestCase):
+    def test_constructor_uses_instruction_registry_for_cooperative_targets(self):
+        import tempfile
+        from edgeai_tasks.mixed_rescue import MixedRescueUnits
+        registry = {'targets': [{'id': 10, 'x': 1., 'y': 2.}]}
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'nav2-runtime.yaml').write_text('{}')
+            def initialize(unit, config, factory):
+                unit.directory = Path(directory)
+                unit.c = config
+                unit.robots = ()
+                unit.children = {}
+                unit.data_nodes = []
+                unit.now_ns = lambda: 1_000_000_000
+            child = NS(node=NS(c={}))
+            with patch('edgeai_tasks.mixed_rescue.FleetRescueUnits.__init__', initialize), \
+                 patch('edgeai_tasks.mixed_rescue.parking_geometry', return_value={}):
+                unit = MixedRescueUnits(dict(task_timeout_s={'fleet_rescue': 30.}, fleet={'task_robots': {}},
+                    required_targets=[dict(id=10, type='cooperative')],
+                    requested_target_ids=[10], instruction_registry=registry),
+                    lambda *args: child)
+            self.assertIs(unit.cooperative_targets[10]['joint'].node.targets, registry)
+            self.assertIn(child.node, unit.data_nodes)
+
+    def test_instruction_dependencies_unlock_without_waiting_for_other_rescues(self):
+        unit=self.scheduler()
+        unit.c={'instruction_tasks':{'10':dict(requires_success=['target_1'])}}
+        unit.completed={}
+        self.assertFalse(unit.target_ready(10))
+        unit.completed[1]={'success':True}
+        self.assertTrue(unit.target_ready(10))
+        self.assertNotIn(3,unit.completed)
+
+    def test_instruction_scope_excludes_robot_before_generating_candidates(self):
+        unit=self.scheduler()
+        unit.c={'instruction_tasks':{'1':dict(robots=['robot2'])}}
+        self.assertEqual(unit.rescue_options('robot1',dict(target_id=1),{}),[])
+
+    def test_navigation_arrival_completes_without_rescue_dwell(self):
+        unit=self.scheduler()
+        unit.c={'instruction_tasks':{'1':dict(operation='navigate')}}
+        unit.completed={}
+        unit.held_assignments={'robot1':{}}
+        unit.action_succeeded('robot1',{'goal':dict(target_id=1,x=2.,y=0.,yaw=0.)})
+        self.assertTrue(unit.completed[1]['success'])
+        self.assertNotIn(1,unit.remaining)
+        self.assertNotIn('robot1',unit.held_assignments)
+
+    def test_closer_ready_cooperative_target_competes_with_single_target(self):
+        unit=self.scheduler()
+        unit.c={'instruction_tasks':{'1':dict(robots=[]),'10':dict(robots=[])}}
+        unit.completed={}
+        unit.cooperative_id=None
+        unit.cooperative_ids=[10]
+        unit.joint.node.targets={'targets':[dict(id=10,x=2.,y=0.)]}
+        unit.remaining[1].update(x=20.)
+        self.assertTrue(unit.prefer_cooperative())
+        unit.remaining[1].update(x=0.)
+        self.assertFalse(unit.prefer_cooperative())
+
+    def test_two_reserved_slots_are_not_replanned_even_before_dwell(self):
+        unit=self.scheduler()
+        unit.remaining.clear()
+        unit.cooperative_goals={r:dict(x=i,y=0.,yaw=0.) for i,r in enumerate(unit.robots)}
+        for arrivals in (set(), {'robot1'}, set(unit.robots)):
+            unit.cooperative_arrivals=arrivals.copy()
+            with patch('edgeai_tasks.mixed_rescue.parking_pairs') as pairs:
+                unit.park_cooperative_robots(1.)
+                pairs.assert_not_called()
+            self.assertEqual(set(unit.cooperative_goals),set(unit.robots))
+            self.assertEqual(unit.cooperative_arrivals,arrivals)
+
+    def test_successful_arrival_resets_consecutive_navigation_failures(self):
+        unit=self.scheduler()
+        unit.cooperative_navigation_failures['robot1']=2
+        unit.action_succeeded('robot1',{'goal':dict(cooperative=True,target_id=10)})
+        self.assertEqual(unit.cooperative_navigation_failures['robot1'],0)
+        self.assertTrue(unit.cooperative_available('robot1'))
+
+    def test_unattributed_check_failure_keeps_both_parking_slots(self):
+        unit=self.scheduler()
+        unit.assignment_deadline=20.
+        unit.cooperative_repairs=0
+        unit.cooperative_goals={r:dict(x=i,y=0.,yaw=0.) for i,r in enumerate(unit.robots)}
+        unit.cooperative_arrivals=set(unit.robots)
+        unit.joint.failed_parking=set()
+        unit.joint.invoke=Mock(side_effect=RuntimeError('Fresh pose unavailable'))
+        unit.joint.reset_dwell=Mock()
+        unit.check_joint_rescue(2.)
+        self.assertEqual(set(unit.cooperative_goals),set(unit.robots))
+        self.assertEqual(unit.cooperative_arrivals,set(unit.robots))
+        self.assertEqual(unit.cooperative_repairs,1)
+
+    def test_attributed_check_failure_releases_only_failed_robot(self):
+        unit=self.scheduler()
+        unit.assignment_deadline=20.
+        unit.cooperative_repairs=0
+        unit.cooperative_goals={r:dict(x=i,y=0.,yaw=0.) for i,r in enumerate(unit.robots)}
+        unit.cooperative_arrivals=set(unit.robots)
+        unit.joint.failed_parking={'robot2'}
+        unit.joint.invoke=Mock(side_effect=RuntimeError('Robot2 correction failed'))
+        unit.joint.reset_dwell=Mock()
+        unit.check_joint_rescue(2.)
+        self.assertEqual(set(unit.cooperative_goals),{'robot1'})
+        self.assertEqual(unit.cooperative_arrivals,{'robot1'})
+
     def scheduler(self):
         from edgeai_tasks.mixed_rescue import MixedRescueUnits
         unit=MixedRescueUnits.__new__(MixedRescueUnits)
+        unit.now_ns=lambda:1_000_000_000
+        unit.c={}
         unit.robots=('robot1','robot2')
         unit.map=object()
         unit.remaining={1:dict(x=2.,y=0.,target_id=1)}
@@ -698,11 +650,14 @@ class MixedRescueDispatch(unittest.TestCase):
         unit.cooperative_goals={}
         unit.cooperative_failures={}
         unit.cooperative_retry_at={}
-        unit.parking_recovery={}
         unit.retried_parking=set()
         unit.cooperative_navigation_failures={}
         unit.settings={'settle_s':.5}
-        unit.states={}
+        unit.states={r:{'phase':'IDLE'} for r in unit.robots}
+        unit.enabled_robots=set(unit.robots)
+        unit.member_ready=lambda r:r in unit.enabled_robots
+        unit.settle_until={}
+        unit.children={r:NS(node=NS(rescue_client=NS(server_is_ready=lambda:True))) for r in unit.robots}
         unit.cooperative_ids=[]
         unit.cooperative_id=10
         unit.joint_started=False
@@ -711,7 +666,11 @@ class MixedRescueDispatch(unittest.TestCase):
         unit.joint=NS(node=NS(target={'id':10},footprint=[],c={},
                               nav={r:NS(server_is_ready=lambda:True) for r in unit.robots}))
         unit.pose=lambda r: dict(x=0. if r=='robot1' else 4.,y=0.,yaw=0.)
-        unit.ready_for_rescue=lambda r:r not in unit.cooperative_goals and r not in unit.pending
+        # This fixture exercises one already-active target. Cross-target context
+        # switching is covered by test_rescue_membership.CooperativeSlots.
+        unit.context_target=10
+        unit.cooperative_targets={10:{}}
+        unit.target_context=lambda marker:nullcontext()
         unit.compatible=lambda *_:True
         unit.event=lambda *_a,**_kw:None
         return unit
@@ -739,37 +698,111 @@ class MixedRescueDispatch(unittest.TestCase):
         self.assertEqual([r for r,_,_ in sent],['robot1','robot2'])
         self.assertEqual(sent[1][1]['x'],7.)
 
-    def test_no_path_holds_original_parking_while_nearby_peer_is_busy(self):
+    def test_three_robots_share_dispatch_and_can_replace_a_failed_partner(self):
         unit=self.scheduler()
+        unit.robots=('robot1','robot2','robot3')
+        unit.enabled_robots.add('robot3')
+        unit.states['robot3']={'phase':'IDLE'}
+        unit.children['robot3']=NS(node=NS(rescue_client=NS(server_is_ready=lambda:True)))
+        unit.joint.node.nav['robot3']=NS(server_is_ready=lambda:True)
+        unit.remaining.clear()
+        unit.cooperative_navigation_failures['robot1']=3
+        poses={r:dict(x=x,y=0.,yaw=0.) for r,x in zip(unit.robots,(1.,4.,5.))}
+        unit.pose=poses.get
+        sent=[]
+        unit._send=lambda robot,goal,pose,kind:sent.append(robot)
+        with patch('edgeai_tasks.mixed_rescue.parking_pairs',return_value=[([1.,0.,0.],[5.,0.,0.])]):
+            unit.park_cooperative_robots(1.)
+        self.assertEqual(set(sent),{'robot2','robot3'})
+        unit.now_ns=lambda:1_000_000_000
+        unit.joint.reset_dwell=lambda:None
+        unit.joint.dwell=NS(start=None)
+        for robot in sent:
+            unit.action_succeeded(robot,{'goal':unit.cooperative_goals[robot]})
+        self.assertEqual(unit.joint.navigation_after,1.)
+        unit.assignment_deadline=20.
+        unit.cooperative_repairs=0
+        unit.joint.invoke=lambda action:dict(complete=False)
+        unit.check_joint_rescue(2.)
+        self.assertEqual(unit.joint.joint_robots,('robot2','robot3'))
+
+    def test_start_occupied_retries_after_cooldown_without_an_available_spare(self):
+        unit=self.scheduler()
+        unit.remaining.clear()
         goal=dict(x=3.,y=0.,yaw=0.,target_id=10,cooperative=True)
-        unit.cooperative_goals={'robot1':goal}
-        unit.pose=lambda r:dict(x=0. if r=='robot1' else .8,y=0.,yaw=0.)
-        unit.states={'robot2':{'phase':'ACTIVE'}}
+        partner=dict(x=4.,y=0.,yaw=0.,target_id=10,cooperative=True)
+        unit.cooperative_goals={'robot1':goal,'robot2':partner}
+        unit.cooperative_arrivals={'robot2'}
         sent=[]
         unit._send=lambda r,g,p,k:sent.append((r,g,k))
-        with patch('edgeai_tasks.mixed_rescue.time.monotonic',return_value=1.):
-            unit._failure('robot1',{'goal':goal,'record':{'error_code':208}},'no path')
-        unit.recover_parking(1.5)
-        self.assertEqual(unit.parking_recovery['robot1']['deadline'],5.5)
-        self.assertFalse(sent)
-        self.assertFalse(unit.cooperative_failures)
-        unit.states['robot2']['phase']='IDLE'
-        unit.recover_parking(3.)
+        unit._failure('robot1',{'goal':goal,'record':{'error_code':205}},'start occupied')
+        self.assertEqual(set(unit.cooperative_goals),{'robot2'})
+        self.assertTrue(unit.ready_for_rescue('robot1'))
+        with patch('edgeai_tasks.mixed_rescue.parking_pairs',return_value=[([3.,0.,0.],[4.,0.,0.])]):
+            unit.park_cooperative_robots(1.1)
+            self.assertFalse(sent)
+            unit.park_cooperative_robots(3.)
         self.assertEqual(sent,[('robot1',goal,'cooperative_parking')])
-        self.assertFalse(unit.parking_recovery)
+        self.assertFalse(unit.cooperative_failures)
 
-    def test_still_busy_after_wait_can_trigger_self_yield(self):
+    def test_spare_replaces_failed_parking_robot_and_keeps_arrived_partner(self):
         unit=self.scheduler()
+        unit.robots=('robot1','robot2','robot3')
+        unit.enabled_robots.add('robot3')
+        unit.states['robot3']={'phase':'IDLE'}
+        unit.children['robot3']=NS(node=NS(rescue_client=NS(server_is_ready=lambda:True)))
+        unit.joint.node.nav['robot3']=NS(server_is_ready=lambda:True)
+        unit.remaining.clear()
+        partner=dict(x=1.,y=0.,yaw=0.,target_id=10,cooperative=True)
         goal=dict(x=3.,y=0.,yaw=0.,target_id=10,cooperative=True)
-        unit.parking_recovery={'robot1':dict(goal=goal,code=208,deadline=5.,repositioned=False)}
-        unit.pose=lambda r:dict(x=0. if r=='robot1' else .8,y=0.,yaw=0.)
-        unit.states={'robot2':{'phase':'ACTIVE'}}
-        with patch.object(unit,'reposition_for_parking',return_value=True) as retreat:
-            unit.recover_parking(4.9)
-            retreat.assert_not_called()
-            unit.recover_parking(5.)
-            retreat.assert_called_once()
-        self.assertTrue(unit.parking_recovery['robot1']['repositioned'])
+        unit.cooperative_goals={'robot1':partner,'robot3':goal}
+        unit.cooperative_arrivals={'robot1'}
+        # The failed car is closer, but an available spare should take over.
+        unit.pose=lambda r:dict(x=3. if r=='robot3' else 0.,y=0.,yaw=0.)
+        sent=[]
+        unit._send=lambda r,g,p,k:sent.append(r)
+        entry={'goal':goal,'record':{'error_code':205}}
+        unit.pending['robot3']=entry
+        with patch('edgeai_tasks.mixed_rescue.parking_pairs',return_value=[([1.,0.,0.],[3.,0.,0.])]):
+            unit.park_cooperative_robots(1.)
+            self.assertFalse(sent)  # No replacement before navigation terminates.
+            unit.pending.clear()
+            unit._failure('robot3',entry,'start occupied')
+            unit.park_cooperative_robots(3.)
+            self.assertEqual(sent,['robot2'])
+            unit.park_cooperative_robots(4.)
+        self.assertEqual(sent,['robot2'])
+        self.assertEqual(set(unit.cooperative_goals),{'robot1','robot2'})
+        self.assertEqual(unit.cooperative_arrivals,{'robot1'})
+        self.assertIs(unit.cooperative_goals['robot1'],partner)
+
+    def test_replacement_respects_busy_disabled_and_instruction_scoped_robots(self):
+        for blocked in ('busy','disabled','instruction_scope','another_target'):
+            with self.subTest(blocked=blocked):
+                unit=self.scheduler()
+                unit.robots=('robot1','robot2','robot3')
+                unit.enabled_robots.add('robot3')
+                unit.states['robot3']={'phase':'IDLE'}
+                unit.children['robot3']=NS(node=NS(rescue_client=NS(server_is_ready=lambda:True)))
+                unit.joint.node.nav['robot3']=NS(server_is_ready=lambda:True)
+                unit.remaining.clear()
+                partner=dict(x=1.,y=0.,yaw=0.,target_id=10,cooperative=True)
+                goal=dict(x=3.,y=0.,yaw=0.,target_id=10,cooperative=True)
+                unit.cooperative_goals={'robot1':partner,'robot3':goal}
+                unit.cooperative_arrivals={'robot1'}
+                if blocked=='busy':unit.states['robot2']['phase']='ACTIVE'
+                if blocked=='disabled':unit.enabled_robots.remove('robot2')
+                if blocked=='instruction_scope':
+                    unit.c={'instruction_tasks':{'10':{'robots':['robot1','robot3']}}}
+                if blocked=='another_target':
+                    unit.cooperative_targets[11]={'cooperative_goals':{'robot2':dict(partner,target_id=11)}}
+                sent=[]
+                unit._send=lambda r,g,p,k:sent.append(r)
+                unit._failure('robot3',{'goal':goal,'record':{'error_code':205}},'start occupied')
+                with patch('edgeai_tasks.mixed_rescue.parking_pairs',return_value=[([1.,0.,0.],[3.,0.,0.])]):
+                    unit.park_cooperative_robots(3.)
+                self.assertEqual(sent,['robot3'])
+                self.assertEqual(unit.cooperative_arrivals,{'robot1'})
 
     def test_goal_occupied_is_reselected_without_waiting_for_a_peer(self):
         unit=self.scheduler()
@@ -777,7 +810,7 @@ class MixedRescueDispatch(unittest.TestCase):
         unit.cooperative_goals={'robot1':goal}
         unit._failure('robot1',{'goal':goal,'record':{'error_code':206}},'goal occupied')
         self.assertEqual(unit.cooperative_failures,{'robot1':[goal]})
-        self.assertFalse(unit.parking_recovery)
+        self.assertNotIn('robot1',unit.cooperative_goals)
 
     def test_late_target_is_added_only_from_the_finalized_mission_map(self):
         from tempfile import TemporaryDirectory

@@ -17,7 +17,7 @@ def heading_error(pose,target):
 def truth_snapshot(directory, robot, stamp, target_id, radius, yaw_limit=.25, dwell=10.,
                    stopped_linear=.02, stopped_angular=.05, parking_offset=None):
     """Use only a fresh, synchronized truth record from this session."""
-    path = directory/('truth.jsonl' if robot == 'robot1' else 'robot2-truth.jsonl')
+    path = directory/('truth.jsonl' if robot == 'robot1' else f'{robot}-truth.jsonl')
     try:
         with path.open('rb') as stream:
             stream.seek(0, 2)
@@ -112,9 +112,11 @@ def truth_snapshot(directory, robot, stamp, target_id, radius, yaw_limit=.25, dw
 
 def success_evidence(directory, task, target_id, target_pose, poses, distances, errors,
                      radius, yaw_limit, dwell, stamp, stopped_linear=.02, stopped_angular=.05,
-                     wait_s=0., robots=None, pump=None, parking_offset=None):
+                     wait_s=0., robots=None, pump=None, parking_offset=None, heading_required=True):
+    if not heading_required:
+        yaw_limit = math.pi
     robots = robots if robots is not None else [f'robot{i+1}' for i in range(len(poses))]
-    if len(robots) != len(poses) or any(r not in ('robot1','robot2') for r in robots):
+    if len(robots) != len(poses) or any(r not in ('robot1','robot2','robot3','robot4') for r in robots):
         raise ValueError('Success evidence robot identities must match poses')
     rows = []
     task_label = {'single_rescue': '单目标救援', 'cooperative_rescue': '协作目标救援'}.get(task, task)
@@ -135,8 +137,10 @@ def success_evidence(directory, task, target_id, target_pose, poses, distances, 
         truth = snapshots[i]
         rows.append(dict(robot=robot, frame_id='map', pose=pose, distance_m=distances[i],
                          yaw_error_rad=errors[i], truth=truth))
+        heading_note = (f'朝向误差 {abs(math.degrees(errors[i])):.1f}° ≤ {math.degrees(yaw_limit):.1f}°'
+                        if heading_required else '朝向不作为救援条件')
         messages.append(f'{robot_label}｜map 位姿={pose_text(pose)}｜距离 {distances[i]:.3f} ≤ {radius:.3f} m'
-                        f'｜朝向误差 {abs(math.degrees(errors[i])):.1f}° ≤ {math.degrees(yaw_limit):.1f}°｜停车及停留检查通过')
+                        f'｜{heading_note}｜停车及停留检查通过')
         if truth['available']:
             truth['distance_error_m']=distances[i]-truth['distance_m']
             truth['yaw_estimation_error_rad']=math.atan2(math.sin(errors[i]-truth['yaw_error_rad']),math.cos(errors[i]-truth['yaw_error_rad']))
@@ -166,6 +170,6 @@ def success_evidence(directory, task, target_id, target_pose, poses, distances, 
     messages.append(f'{task_label} 真值核验：'+{'passed':'通过','failed':'未通过','unavailable':'无法确认'}[status])
     return dict(task=task, target_id=target_id, frame_id='map', target_pose=target_pose,
                 sample_time_s=stamp, radius_m=radius, yaw_tolerance_rad=yaw_limit,
-                dwell_s=dwell, robots=rows,truth_verification=dict(status=status,common_duration_s=common_duration,
+                dwell_s=dwell, heading_required=heading_required, robots=rows,truth_verification=dict(status=status,common_duration_s=common_duration,
                     heading_reference='robot_to_target_bearing',
                     judge='Gazebo world pose history; sampled dwell check')), messages

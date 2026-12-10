@@ -1,5 +1,6 @@
 """Mission-owned localization: hand over once, remain alive through rescue tasks."""
 import argparse
+from edgeai_nav.clock_config import ros_time_argument
 import json
 from pathlib import Path
 import signal
@@ -15,6 +16,34 @@ import yaml
 def write_state(directory, **data):
     path=directory/'localization-state.json';tmp=path.with_suffix('.tmp')
     tmp.write_text(json.dumps(data));tmp.replace(path)
+
+
+def start_localization_budget(node, timeout):
+    # A newly created simulated clock is zero until its first /clock callback.
+    # Anchor the ROS budget after that callback, including on late-stage retries.
+    node.deadline=float('inf')
+    node.wait(lambda:node.now()>0,timeout)
+    node.deadline=node.now()+timeout
+
+
+def save_localization_graph(node):
+    from slam_toolbox.srv import SerializePoseGraph
+
+    graph = node.directory/'localization-graph'
+    ready = graph.with_suffix('.ready')
+    files = [graph.with_suffix(ext) for ext in ('.posegraph', '.data')]
+    if ready.is_file() and all(path.is_file() and path.stat().st_size for path in files):
+        return
+    client = node.create_client(SerializePoseGraph, '/slam_toolbox/serialize_map')
+    try:
+        result = node.service(client, SerializePoseGraph.Request(filename=str(graph)), 30.)
+        if result.result != SerializePoseGraph.Response.RESULT_SUCCESS or not all(
+                path.is_file() and path.stat().st_size for path in files):
+            raise RuntimeError('Final SLAM pose graph could not be saved')
+        ready.touch()
+        node.event('LOCALIZATION_GRAPH_SAVED', graph=str(graph))
+    finally:
+        node.destroy_client(client)
 
 
 def prepare_localization(node, mission):
@@ -50,7 +79,7 @@ def prepare_localization(node, mission):
                 return True
             except TransformException:return False
         node.wait(capture,15.)
-        # Save while SLAM still publishes TF. A failed AMCL start must not need
+        # Save while SLAM still publishes TF. A failed localization start must not need
         # a now-finalized SLAM service to recreate its priors.
         saved=dict(namespaces=list(node.localization_namespaces),poses=poses,
                    odom={ns:pose_value(node.odom[ns].pose.pose) for ns in node.localization_namespaces})
@@ -59,15 +88,17 @@ def prepare_localization(node, mission):
     # The map file and its target registry share the finalized graph coordinates.
     if not (d/'cooperative-map.yaml').exists():
         result=subprocess.run(['ros2','run','nav2_map_server','map_saver_cli','-f',str(d/'cooperative-map'),
-            '--ros-args','-p','use_sim_time:=true'],capture_output=True,text=True,timeout=30.)
+            '--ros-args','-p',ros_time_argument(mission)],capture_output=True,text=True,timeout=30.)
         (d/'cooperative-map-save.log').write_text(result.stdout+result.stderr)
         if result.returncode:raise RuntimeError('Final localization map save failed')
     registry=json.loads((d/'targets.json').read_text())
     if not registry.get('map_binding',{}).get('finalized'):
         raise RuntimeError('Localization requires finalized map targets')
     (d/'cooperative-targets.json').write_text(json.dumps(registry,indent=2))
+    if getattr(node,'backend','amcl')=='slam':
+        save_localization_graph(node)
     node.stop_slam()
-    node.start_localization(poses[0],poses[1] if len(poses)>1 else None)
+    node.start_localization(*(poses if len(poses)>1 else [poses[0],None]))
 
 
 def run(mission):
@@ -81,29 +112,58 @@ def run(mission):
     settings=yaml.safe_load(settings_path.read_text())
     if 'peer_costmap' not in settings:
         settings['peer_costmap']=yaml.safe_load((root/'src/edgeai_navigation/config/peer_costmap.yaml').read_text())
-    mission=dict(mission,fleet=configured_fleet(mission,settings['initial_relative_pose']))
+    mission=dict(mission,fleet=configured_fleet(mission))
     fleet=mission['fleet']
     namespaces=[fleet['robots'][r]['namespace'] for r in fleet['localization_robots']]
     settings.update(joint_mapping=mission.get('joint_mapping',False),
                     localization_namespaces=namespaces,
-                    reuse_robot2_navigation='robot2' in fleet['running_navigation_robots'])
-    rclpy.init(args=['--ros-args','-p','use_sim_time:=true'])
+                    navigation_robots=list(dict.fromkeys(fleet['running_navigation_robots']+fleet['search_robots']+
+                        fleet.get('rescue_robots', fleet['localization_robots']))),
+                    reused_navigation=fleet['running_navigation_robots'])
+    rclpy.init(args=['--ros-args','-p',ros_time_argument(mission)])
     node=LocalizationRuntime(d,settings,node_name='mission_localization')
     node.mission_localization=True
     node.defer_localization_initialization=True
-    node.deadline=time.monotonic()+mission.get('localization',{}).get('startup_timeout_s',240.)
     def stop(*_):node.stop_requested=True
     signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
     try:
         write_state(d,ready=False,phase='STARTING')
+        start_localization_budget(node,mission.get('localization',{}).get('startup_timeout_s',240.))
         prepare_localization(node,mission)
         node.activate_localization()
         node.wait_navigation_active()
         node.localize()
         node.sequences.clear()  # Task workers acquire their own control next.
         node.finish_initialization()
+        # All registered robots localized successfully. Standby robots retain their
+        # initialized localizer state without continuing scan matching or Nav2 work.
+        from nav2_msgs.srv import ManageLifecycleNodes
+        from std_srvs.srv import SetBool
+        active=set(fleet['search_robots'])
+        for robot in fleet['localization_robots']:
+            client=node.create_client(SetBool,'/'+robot+'/perception/set_enabled')
+            try:
+                result=node.service(client,SetBool.Request(data=robot in active),15.)
+                if not result.success:raise RuntimeError('Perception activation failed: '+robot)
+            finally:node.destroy_client(client)
+            if robot in active:continue
+            names=['/'+robot+'/localization_manager/manage_nodes']
+            if robot in settings['navigation_robots']:
+                names.append('/'+robot+'/lifecycle_manager_navigation/manage_nodes')
+                names.append('/'+robot+'/lifecycle_manager_recovery/manage_nodes')
+            for name in names:
+                client=node.create_client(ManageLifecycleNodes,name)
+                try:
+                    response=node.service(client,ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.PAUSE),20.)
+                    if not response.success:raise RuntimeError('Could not pause standby robot: '+robot)
+                finally:node.destroy_client(client)
+            client=node.create_client(SetBool,'/'+robot+'/localization_scan_filter/set_enabled')
+            try:
+                if client.service_is_ready():node.service(client,SetBool.Request(data=False),10.)
+            finally:node.destroy_client(client)
         node.deadline=float('inf')
-        write_state(d,ready=True,phase='READY',robots=list(node.localization_namespaces),sim_time=node.now())
+        write_state(d,ready=True,phase='READY',backend=node.backend,
+                    robots=list(node.localization_namespaces),active_robots=sorted(active),sim_time=node.now())
         while rclpy.ok() and not getattr(node,'stop_requested',False):
             if node.process.poll() is not None:raise RuntimeError('Shared localization launch exited')
             rclpy.spin_once(node,timeout_sec=.1)

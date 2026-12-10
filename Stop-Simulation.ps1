@@ -7,13 +7,13 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'scripts/ros/windows-host-tools.ps1')
-$linuxRoot = (& $wslExe -d $Distro -- wslpath -a -u ($PSScriptRoot.Replace('\','/')) | Out-String).Trim()
-if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve repository path in WSL.' }
+# WSL resolves the Windows working directory itself. No shell startup or
+# preliminary wslpath invocation is needed, including for paths with spaces.
 # Stop owned mission sessions first, then the independent simulator.
-& $wslExe -d $Distro -- python3 $linuxRoot/scripts/simulation/stop-test-sessions.py
-if ($LASTEXITCODE -ne 0) { throw 'Mission session cleanup failed.' }
-& $wslExe -d $Distro -- bash $linuxRoot/scripts/simulation/stop-simulation.sh
-if ($LASTEXITCODE -ne 0) { throw 'Simulation cleanup failed.' }
+& $wslExe -d $Distro --cd $PSScriptRoot --exec python3 'scripts/simulation/stop-test-sessions.py'
+if ($LASTEXITCODE -ne 0) { throw "WSL mission cleanup failed (exit $LASTEXITCODE). See the WSL error above; cleanup has not been confirmed." }
+& $wslExe -d $Distro --cd $PSScriptRoot --exec bash scripts/simulation/stop-simulation.sh
+if ($LASTEXITCODE -ne 0) { throw "WSL simulation cleanup failed (exit $LASTEXITCODE). See the WSL error above; cleanup has not been confirmed." }
 
 if ($KeepTerminals) { return }
 $processes = @(Get-CimInstance Win32_Process)

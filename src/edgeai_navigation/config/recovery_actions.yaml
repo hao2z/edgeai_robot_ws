@@ -1,0 +1,24 @@
+# SelectRecovery候选幅度：平移m、旋转rad；列表中的正幅值自动生成正反方向。
+distances: [0.05, 0.10]
+angles: [0.20, 0.35]
+occupied_distances: [0.02, 0.035, 0.05, 0.075, 0.10, 0.15, 0.20]
+occupied_angles: [0.10, 0.20, 0.35, 0.50, 0.60]
+# 单次候选幅度边界，与behavior_server逃脱上限分别约束选择和执行。
+max_distance: 0.20
+max_angle: 0.60
+# unchecked按顺序尝试；每次完成后由全局规划器复核起点。
+unchecked_distance: 0.10
+unchecked_angle: 0.35
+# 普通平移（含自行退让）使用原生BackUp/DriveOnHeading检查。
+ordinary_linear_speed: 0.06
+ordinary_translation_time_allowance: 4.0
+# 普通平移持续无位移时提前切换下一候选，仍保留同方向其他幅度；使用ROS时间。
+no_progress_timeout_s: 1.5
+no_progress_distance_m: 0.005
+# 实际移动达到此距离后，同一动作可在新位置重新尝试。
+retry_progress_m: 0.03
+# occupied与unchecked平移分别调速，共用平移时限；所有恢复旋转共用旋转时限。
+occupied_linear_speed: 0.03
+unchecked_linear_speed: 0.03
+translation_time_allowance: 10.0
+rotation_time_allowance: 6.0

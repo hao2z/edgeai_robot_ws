@@ -16,9 +16,12 @@
   <depend>nav2_behavior_tree</depend>
   <depend>behaviortree_cpp</depend>
   <depend>nav2_msgs</depend>
+  <depend>rclcpp_action</depend>
   <depend>nav2_rotation_shim_controller</depend>
   <exec_depend>nav2_smac_planner</exec_depend>
   <exec_depend>nav2_bringup</exec_depend>
+  <exec_depend>nav2_common</exec_depend>
+  <exec_depend>rclcpp_components</exec_depend>
   <depend>nav2_regulated_pure_pursuit_controller</depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>tf2_ros</exec_depend>

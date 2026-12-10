@@ -12,26 +12,33 @@ import numpy as np
 DEFAULTS = dict(enabled=False, candidate_pool_size=24, yaw_samples=8,
                 direction_bins=4, sample_step_m=.2, max_samples=2500,
                 near_m=.25, far_m=2.5, heights_m=[.2,.35,.5],
-                travel_weight=.5, turn_weight=.15)
+                travel_weight=.5, turn_weight=.15, record_coverage=False,
+                coverage_sample_hz=4., coverage_max_views_per_robot=160,
+                coverage_yaw_bins=24, coverage_seed_views_per_robot=48)
 
 
 def settings(values):
     if not isinstance(values,dict) or set(values)-set(DEFAULTS):
         raise ValueError('Unknown or invalid search_frustum settings')
     c = dict(DEFAULTS, **values)
-    if not isinstance(c['enabled'], bool):
-        raise ValueError('search_frustum.enabled must be boolean')
+    for name in ('enabled', 'record_coverage'):
+        if not isinstance(c[name], bool):
+            raise ValueError('search_frustum.'+name+' must be boolean')
     for name,low,high in [('candidate_pool_size',1,30),('yaw_samples',4,32),
-                          ('direction_bins',2,16),('max_samples',100,10000)]:
+                          ('direction_bins',2,16),('max_samples',100,10000),
+                          ('coverage_max_views_per_robot',16,512),('coverage_yaw_bins',8,72),
+                          ('coverage_seed_views_per_robot',1,512)]:
         v=c[name]
         if isinstance(v,bool) or not isinstance(v,int) or not low<=v<=high:
             raise ValueError('Invalid search_frustum.'+name)
-    for name in ('near_m','far_m','sample_step_m','travel_weight','turn_weight'):
+    for name in ('near_m','far_m','sample_step_m','travel_weight','turn_weight','coverage_sample_hz'):
         v=c[name]
         if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or v<0:
             raise ValueError('Invalid search_frustum.'+name)
     if c['far_m']<=c['near_m'] or c['sample_step_m']<.1:
         raise ValueError('Invalid frustum range or sampling step (<0.1 m)')
+    if not .5 <= c['coverage_sample_hz'] <= 10.:
+        raise ValueError('search_frustum.coverage_sample_hz must be between 0.5 and 10')
     heights=c['heights_m']
     if not isinstance(heights,(list,tuple)) or not 1<=len(heights)<=8 or any(
             isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or v<0 for v in heights):
@@ -87,13 +94,13 @@ def line_clear(data, width, height, start, end):
 
 
 class FrustumPlanner:
-    """Propose one untried XY/yaw; only completed sweeps change coverage.
+    """Propose one untried XY/yaw using recorded, occlusion-checked views.
 
     Inputs: plain grid, camera model, candidate XY positions and settings.
     Outputs: dictionaries with XY/yaw, directional gain and score. No ROS,
     navigation, rescue IDs, world truth or perception pipeline dependencies.
     """
-    def __init__(self,data,width,height,resolution,origin,positions,camera,config=None):
+    def __init__(self,data,width,height,resolution,origin,positions,camera,config=None,*,rank_sweeps=False):
         self.c=settings(config or {})
         if resolution<=0 or len(data)!=width*height:
             raise ValueError('Invalid frustum occupancy map')
@@ -101,6 +108,7 @@ class FrustumPlanner:
         self.res,self.origin=resolution,origin
         self.positions=[tuple(p) for p in positions[:self.c['candidate_pool_size']]]
         self.camera=camera
+        self.rank_sweeps=rank_sweeps
         self.covered=set();self.attempted=set();self._features={}
         stride=max(1,math.ceil(self.c['sample_step_m']/resolution))
         stride=max(stride,math.ceil(math.sqrt(width*height/self.c['max_samples'])))
@@ -110,35 +118,49 @@ class FrustumPlanner:
         self.xy=np.column_stack([origin[0]+(self.cells[:,0]+.5)*resolution,
                                  origin[1]+(self.cells[:,1]+.5)*resolution])
         self.sample_area=(stride*resolution)**2/len(self.c['heights_m'])
+        self.surface_keys=set()
+        if rank_sweeps:
+            grid=np.asarray(data).reshape(height,width)
+            reach=max(1,stride//2)
+            keys_per_cell=len(self.c['heights_m'])*self.c['direction_bins']
+            for i,(x,y) in enumerate(cells):
+                patch=grid[max(0,y-reach):y+reach+1,max(0,x-reach):x+reach+1]
+                if (patch>0).any():
+                    self.surface_keys.update(range(i*keys_per_cell,(i+1)*keys_per_cell))
         for i,(x,y) in enumerate(self.positions):
+            sweep=set()
             for j in range(self.c['yaw_samples']):
                 angle=-math.pi+j*2*math.pi/self.c['yaw_samples']
-                self._features[i,j]=self.visible_keys((x,y,angle))
+                keys=self.visible_keys((x,y,angle))
+                if rank_sweeps:sweep.update(keys)
+                else:self._features[i,j]=keys
+            if rank_sweeps:self._features[i,0]=sweep
 
     @property
     def has_views(self):
         return any(self._features.values())
 
-    def visible_keys(self,view):
+    def visible_keys(self,view,camera=None):
+        camera=camera or self.camera
         x,y,angle=view
         c,s=math.cos(angle),math.sin(angle)
         rotation=np.array([[c,-s],[s,c]])
-        camera_xy=np.array([x,y])+rotation@np.array(self.camera.position[:2])
+        camera_xy=np.array([x,y])+rotation@np.array(camera.position[:2])
         dx=self.xy-np.array([x,y])
-        local_xy=dx@rotation-np.array(self.camera.position[:2])
-        r=np.array(self.camera.rotation).reshape(3,3)
+        local_xy=dx@rotation-np.array(camera.position[:2])
+        r=np.array(camera.rotation).reshape(3,3)
         visible=[]
         near,far=self.c['near_m'],self.c['far_m']
         for h in self.c['heights_m']:
-            base=np.column_stack([local_xy,np.full(len(dx),h-self.camera.position[2])])
+            base=np.column_stack([local_xy,np.full(len(dx),h-camera.position[2])])
             optical=base@r
             z=optical[:,2]
             safe_z=np.maximum(z,1e-8)
-            u=self.camera.fx*optical[:,0]/safe_z+self.camera.cx
-            v=self.camera.fy*optical[:,1]/safe_z+self.camera.cy
+            u=camera.fx*optical[:,0]/safe_z+camera.cx
+            v=camera.fy*optical[:,1]/safe_z+camera.cy
             distance=np.linalg.norm(base,axis=1)
             visible.append((z>0)&(distance>=near)&(distance<=far)&
-                (u>=0)&(u<self.camera.width)&(v>=0)&(v<self.camera.height))
+                (u>=0)&(u<camera.width)&(v>=0)&(v<camera.height))
         visible=np.array(visible)
         candidates=np.flatnonzero(visible.any(axis=0))
         start=(math.floor((camera_xy[0]-self.origin[0])/self.res),
@@ -161,10 +183,13 @@ class FrustumPlanner:
             if i in self.attempted or not keys:
                 continue
             x,y=self.positions[i];angle=-math.pi+j*2*math.pi/self.c['yaw_samples']
-            gain=len(keys-self.covered)*self.sample_area
+            unseen=keys-self.covered
+            gain=len(unseen)*self.sample_area
+            if self.rank_sweeps:angle=robot[2]
             distance=math.hypot(x-robot[0],y-robot[1])
             turn=abs(math.atan2(math.sin(angle-robot[2]),math.cos(angle-robot[2])))
-            score=gain/(1+self.c['travel_weight']*distance+self.c['turn_weight']*turn)
+            surface_gain=len(unseen & self.surface_keys)*self.sample_area if self.rank_sweeps else 0.
+            score=(gain+surface_gain)/(1+self.c['travel_weight']*distance+self.c['turn_weight']*turn)
             choices.append((score,gain,-distance,-turn,-i,-j,i,x,y,angle))
         if not choices:
             return None
@@ -179,3 +204,6 @@ class FrustumPlanner:
         for j in range(self.c['yaw_samples']):
             self.covered.update(self.visible_keys((actual_pose[0],actual_pose[1],
                 actual_pose[2]+j*2*math.pi/self.c['yaw_samples'])))
+
+    def record_view(self,pose,camera):
+        self.covered.update(self.visible_keys(pose,camera))

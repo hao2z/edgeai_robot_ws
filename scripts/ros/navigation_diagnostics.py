@@ -57,14 +57,14 @@ class NavigationDiagnostics(Node):
         self.declare_parameter('log_directory', '')
         self.declare_parameter('cooperative', False)
         directory = self.get_parameter('log_directory').value
-        self.runtime_directory = Path(directory)/robot if directory and robot=='robot2' else None
-        self.settings = runtime_settings(self.runtime_directory if robot=='robot2' else directory)
+        self.runtime_directory = Path(directory)/robot if directory and robot!='robot1' else None
+        self.settings = runtime_settings(self.runtime_directory if robot!='robot1' else directory)
         if self.settings:
             self.runtime_directory = None
         self.cooperative = self.get_parameter('cooperative').value
         self.static_map_active = False
         self.mission_display = ''
-        # Both robots use the same global /tf stream and the same executor.
+        # All robots use the same global /tf stream and the same executor.
         # Decode/store it once; each panel still queries its own frame names.
         self.buffer = tf_buffer if tf_buffer is not None else Buffer(cache_time=Duration(seconds=15))
         self.listener = None if tf_buffer is not None else TransformListener(self.buffer, self)
@@ -128,7 +128,7 @@ class NavigationDiagnostics(Node):
         self.initial_map_odom = None
         self.last_status = None
         self.last_log = 0.0
-        self.audit = ((Path(directory)/('alignment-'+robot+'.jsonl' if robot=='robot2' else 'alignment.jsonl')).open('a', encoding='utf-8', buffering=1)
+        self.audit = ((Path(directory)/('alignment-'+robot+'.jsonl' if robot!='robot1' else 'alignment.jsonl')).open('a', encoding='utf-8', buffering=1)
                       if directory else None)
         self.stopping_file = Path(directory)/'stopping' if directory else None
         # Continue to report paused simulation clocks and dead sensor publishers.
@@ -159,7 +159,7 @@ class NavigationDiagnostics(Node):
             pass
 
     def warning_log(self, message):
-        if message.name.startswith('robot2.') != (self.robot=='robot2'):
+        if not message.name.startswith(self.robot+'.'):
             return
         if message.level >= Log.WARN and any(name in message.name for name in
                 ('controller_server','planner_server','bt_navigator','behavior_server','local_costmap')):
@@ -308,7 +308,7 @@ class NavigationDiagnostics(Node):
             problems.append('TF at comparison time unavailable; no latest fallback')
 
         stopping = self.stopping_file is not None and self.stopping_file.exists()
-        standby = bool(self.robot=='robot2' and self.authority_received is None and not self.settings)
+        standby = bool(self.robot!='robot1' and self.authority_received is None and not self.settings)
         status = ('STOPPING' if stopping else 'STANDBY' if standby else
                   'WAIT/STALE' if stale or problems else 'TIME CHECK OK')
         odometry = self.messages.get('odom')
@@ -334,8 +334,7 @@ class NavigationDiagnostics(Node):
             goal = (goal.header.frame_id,p.x,p.y,math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z)))
         snapshot = dict(authority=self.authority,authority_age=authority_age, settings=self.settings,
             ages=ages,wall_ages=wall_ages,rates=rates,standby=standby,static_map=static_map,
-            camera_available=not (self.cooperative and self.robot == 'robot2'
-                                  and os.environ.get('EDGEAI_JOINT_MAPPING') != 'true'),
+            camera_available=True,
             velocities=velocities,goal=goal,tracking=self.json_messages.get('tracking'),
             tracking_age=wall-self.wall_received.get('tracking',0.),
             rotating=self.messages['rotating'].data if 'rotating' in self.messages else None,
@@ -349,14 +348,12 @@ class NavigationDiagnostics(Node):
         rendered = self.rendered = render(snapshot)
         if self.status_publisher is not None:
             body, details, legend = rendered['body'], rendered['details'], rendered['legend']
-            if self.peer is not None:
-                peer = self.peer.rendered
-                body = '<h3>机器人 1</h3>'+rendered['summary']+'<hr/><h3>机器人 2</h3>'+(
-                    peer['summary'] if peer else '<p>等待机器人 2 诊断数据</p>')
-                details = '<h2>机器人 1</h2>'+rendered['body']+details+'<hr/><h2>机器人 2</h2>'+(
-                    peer['body']+peer['details'] if peer else '')
-                legend += ('<p>机器人 2：橙色全局路径、紫色局部轨迹和前视点、浅蓝色目标与局部轮廓、'
-                           '蓝色雷达。两车显示项分别开关；当前仿真仅机器人 1 有 RGB-D。</p>')
+            if getattr(self,'peers',None):
+                panels=[(self.robot,rendered)]+[(peer.robot,peer.rendered) for peer in self.peers]
+                body='<hr/>'.join('<h3>'+escape(robot)+'</h3>'+(panel['summary'] if panel else '<p>Waiting for diagnostic data</p>')
+                                 for robot,panel in panels)
+                details='<hr/>'.join('<h2>'+escape(robot)+'</h2>'+(panel['body']+panel['details'] if panel else '<p>Missing diagnostic data</p>')
+                                    for robot,panel in panels)
             if self.mission_display:
                 body = '<p><b>任务调度：</b>'+escape(self.mission_display)+'</p>'+body
             self.status_publisher.publish(String(data=localize(body+'<!--DETAILS-->'+details+'<!--LEGEND-->'+legend)))
@@ -385,9 +382,12 @@ def main():
     node = NavigationDiagnostics()
     executor = SingleThreadedExecutor()
     executor.add_node(node)
-    if node.get_parameter('cooperative').value:
-        node.peer = NavigationDiagnostics('robot2', tf_buffer=node.buffer)
-        executor.add_node(node.peer)
+    configured=node.declare_parameter('robots',os.environ.get('EDGEAI_ROBOT_NAMES','robot1')).value
+    robots=[name.strip() for name in configured.split(',') if name.strip()]
+    if not robots or robots[0]!='robot1' or len(set(robots))!=len(robots):
+        raise ValueError('Expected configured fleet starting with robot1')
+    node.peers=[NavigationDiagnostics(robot,tf_buffer=node.buffer) for robot in robots[1:]]
+    for peer in node.peers:executor.add_node(peer)
     try:
         executor.spin()
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
@@ -397,8 +397,7 @@ def main():
             raise
     finally:
         executor.shutdown()
-        if node.peer is not None:
-            node.peer.destroy_node()
+        for peer in node.peers:peer.destroy_node()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

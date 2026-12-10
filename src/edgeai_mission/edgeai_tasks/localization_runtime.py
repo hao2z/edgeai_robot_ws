@@ -21,29 +21,15 @@ from std_msgs.msg import String
 from std_srvs.srv import SetBool, Trigger, Empty
 from lifecycle_msgs.srv import ChangeState, GetState
 from lifecycle_msgs.msg import State, Transition
-from nav2_msgs.action import NavigateToPose, ComputePathToPose, Spin, DriveOnHeading, BackUp
+from nav2_msgs.action import NavigateToPose, Spin, DriveOnHeading, BackUp
 from nav2_msgs.srv import ManageLifecycleNodes
 from tf2_ros import Buffer, TransformListener, TransformException
 import yaml
 
-from edgeai_tasks.cooperative_policy import relative, cell
+from edgeai_tasks.cooperative_policy import relative
+from edgeai_tasks.fleet_telemetry import quality_ratio, scan_map_ratio
 from edgeai_nav.fleet_config import namespaced_config, configure_peer_costmaps
 
-
-
-def validate_preplan_recovery(settings):
-    if not settings.get('enabled',False):return
-    for key in ('speed_mps','time_allowance_s','action_timeout_s','min_progress_m','min_progress_rad'):
-        if not math.isfinite(float(settings.get(key,0.))) or settings.get(key,0.)<=0:
-            raise ValueError('Invalid preplan_recovery.'+key)
-    motions=settings.get('motions',[])
-    if not motions:raise ValueError('preplan_recovery.motions is empty')
-    for motion in motions:
-        kind=motion.get('kind')
-        if kind not in ('spin','backup','forward','escape'):raise ValueError('Unknown preplan recovery motion')
-        value=float(motion.get('angle_rad' if kind=='spin' else 'distance_m',0.))
-        if not math.isfinite(value) or value==0 or (kind=='backup' and value>0) or (kind=='forward' and value<0):
-            raise ValueError('Invalid preplan recovery motion direction/distance')
 
 
 def pose_value(p):
@@ -55,12 +41,28 @@ class LocalizationRuntime(Node):
     def __init__(self,directory,config,*,node_name='localization_runtime'):
         super().__init__(node_name)
         self.directory,self.c=Path(directory),config
-        self.localization_namespaces=tuple(config.get('localization_namespaces',('robot1','robot2')))
+        self.backend=config.get('backend','amcl')
+        if self.backend not in ('slam','amcl'):
+            raise ValueError('Unknown localization backend: '+self.backend)
+        self.localizer_name='slam_localization' if self.backend=='slam' else 'amcl'
+        pose_topic='localization_pose' if self.backend=='slam' else 'amcl_pose'
+        pose_qos=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.joint_mapping=bool(config.get('joint_mapping',False)) or os.environ.get('EDGEAI_JOINT_MAPPING')=='true'
         # Task adapters pass rescue tuning separately from the coordinator config.
         mission_config=self.directory/'mission-runtime.json'
+        mission={}
         if mission_config.is_file():
-            self.joint_mapping=self.joint_mapping or bool(json.loads(mission_config.read_text()).get('joint_mapping',False))
+            mission=json.loads(mission_config.read_text())
+            self.joint_mapping=self.joint_mapping or bool(mission.get('joint_mapping',False))
+        self.localization_namespaces=tuple(config.get('localization_namespaces') or
+                                          mission['fleet']['localization_robots'])
+        self.remote_execution=bool(config.get('remote_execution',mission.get('remote_execution',False)))
+        self.remote_quality={};self.remote_quality_received={}
+        self.telemetry_session_id=self.directory.name
+        self.quality_max_age=float(config.get('telemetry_quality_max_age_s',
+            mission.get('telemetry',{}).get('quality_max_age_s',2.)))
+        if not math.isfinite(self.quality_max_age) or self.quality_max_age<=0:
+            raise ValueError('Invalid telemetry_quality_max_age_s')
         margin=float(config.get('settle_margin_s',0.))
         if not math.isfinite(margin) or margin<0:raise ValueError('Invalid settle_margin_s')
         self.buffer=Buffer();self.listener=TransformListener(self.buffer,self)
@@ -73,25 +75,29 @@ class LocalizationRuntime(Node):
         self.measurement_after=0.
         self.state_pub=self.create_publisher(String,'/cooperative_rescue/state',
             QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        self.initial_pubs={};self.nav={};self.plan={};self.spin={};self.manual={};self.stop={}
-        self.escape={};self.unchecked_escape={};self.backup={};self.preplan_blocked={};self.preplan_recovery_history={}
+        self.initial_pubs={};self.nav={};self.spin={};self.manual={};self.stop={}
+        self.escape={};self.unchecked_escape={};self.backup={}
         self.peer_poses_enabled=False;self.peer_pubs={}
         for ns in self.localization_namespaces:
             topic=lambda name:'/'+(ns+'/' if ns else '')+name
             self.initialization_subscriptions.append(self.create_subscription(Odometry,topic('odom'),
                 lambda m,n=ns:self.receive_odom(n,m),qos_profile_sensor_data))
-            self.initialization_subscriptions.append(self.create_subscription(LaserScan,topic('scan'),
-                lambda m,n=ns:self.receive_scan(n,m),qos_profile_sensor_data))
-            self.create_subscription(PoseWithCovarianceStamped,topic('amcl_pose'),
-                lambda m,n=ns:self.localization.update({n:m}),QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            if self.remote_execution:
+                self.create_subscription(String,topic('localization_quality'),
+                    lambda m,n=ns:self.receive_quality(n,m),1)
+            else:
+                self.initialization_subscriptions.append(self.create_subscription(LaserScan,topic('scan'),
+                    lambda m,n=ns:self.receive_scan(n,m),qos_profile_sensor_data))
+            self.create_subscription(PoseWithCovarianceStamped,topic(pose_topic),
+                lambda m,n=ns:self.localization.update({n:m}),pose_qos)
             self.initialization_subscriptions.append(self.create_subscription(String,topic('navigation_authority/state'),
                 lambda m,n=ns:self.receive_state(n,m),
                 QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)))
-            self.initial_pubs[ns]=self.create_publisher(PoseWithCovarianceStamped,topic('initialpose'),1)
-            if len(self.localization_namespaces)>1 and self.c.get('peer_costmap',{}).get('enabled',True):
+            if not self.remote_execution:
+                self.initial_pubs[ns]=self.create_publisher(PoseWithCovarianceStamped,topic('initialpose'),1)
+            if not self.remote_execution and len(self.localization_namespaces)>1 and self.c.get('peer_costmap',{}).get('enabled',True):
                 self.peer_pubs[ns]=self.create_publisher(PoseStamped,'/cooperative_rescue/peer_pose/'+(ns or 'robot1'),1)
             self.nav[ns]=ActionClient(self,NavigateToPose,topic('navigation/cooperative_to_pose'))
-            self.plan[ns]=ActionClient(self,ComputePathToPose,topic('navigation_backend/compute_path_to_pose'))
             self.spin[ns]=ActionClient(self,Spin,topic('navigation_backend/spin'))
             self.escape[ns]=ActionClient(self,DriveOnHeading,topic('navigation_backend/escape_occupied'))
             self.unchecked_escape[ns]=ActionClient(self,DriveOnHeading,topic('navigation_backend/escape_occupied_unchecked'))
@@ -100,12 +106,13 @@ class LocalizationRuntime(Node):
             self.advance[ns]=ActionClient(self,DriveOnHeading,topic('navigation_backend/drive_on_heading'))
             self.manual[ns]=self.create_client(SetBool,topic('navigation_authority/set_manual'))
             self.stop[ns]=self.create_client(Trigger,topic('navigation_authority/stop'))
-            self.nomotion[ns]=self.create_client(Empty,topic('request_nomotion_update'))
-        self.initialization_subscriptions.append(self.create_subscription(OccupancyGrid,'/map',lambda m:setattr(self,'map',m),
-            QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)))
+            if not self.remote_execution and self.backend=='amcl':self.nomotion[ns]=self.create_client(Empty,topic('request_nomotion_update'))
+        if not self.remote_execution:
+            self.initialization_subscriptions.append(self.create_subscription(OccupancyGrid,'/map',lambda m:setattr(self,'map',m),
+                QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)))
         interval=float(config.get('nomotion_update_interval_s',.25))
         if not math.isfinite(interval) or interval<=0:raise ValueError('Invalid nomotion_update_interval_s')
-        self.nomotion_timer=self.create_timer(interval,self.update_at_rest)
+        self.nomotion_timer=self.create_timer(interval,self.update_at_rest) if self.nomotion else None
         if self.peer_pubs:self.create_timer(.10,self.publish_peer_poses)
 
 
@@ -116,9 +123,7 @@ class LocalizationRuntime(Node):
         for ns,pub in self.peer_pubs.items():
             sample=self.localization.get(ns)
             if sample is None:continue
-            cov=sample.pose.covariance
-            if not (all(0<=cov[i]<=self.c['max_std_xy_m']**2 for i in (0,7)) and
-                    0<=cov[35]<=self.c['max_std_yaw_rad']**2):continue
+            if not self.covariance_ok(sample):continue
             try:tf=self.buffer.lookup_transform('map',(ns+'/' if ns else '')+'base_footprint',Time())
             except TransformException:continue
             stamp=Time.from_msg(tf.header.stamp)
@@ -145,11 +150,15 @@ class LocalizationRuntime(Node):
 
 
     def finish_initialization(self):
-        """Mission owner keeps TF/AMCL peer poses and launch supervision only."""
-        self.localizing=False;self.nomotion_timer.cancel()
+        """Mission owner keeps localization poses, TF and launch supervision."""
+        if getattr(self,'initialization_released',False):return
+        if self.handles:
+            raise RuntimeError('Cannot release localization initialization with active actions')
+        self.localizing=False
+        if self.nomotion_timer is not None:self.nomotion_timer.cancel()
         for subscription in self.initialization_subscriptions:self.destroy_subscription(subscription)
         self.initialization_subscriptions.clear()
-        for group in (self.nav,self.plan,self.spin,self.escape,self.unchecked_escape,self.backup,self.advance):
+        for group in (self.nav,self.spin,self.escape,self.unchecked_escape,self.backup,self.advance):
             for client in group.values():client.destroy()
             group.clear()
         for group in (self.manual,self.stop,self.nomotion):
@@ -158,6 +167,7 @@ class LocalizationRuntime(Node):
         self.nomotion_pending.clear();self.scan.clear();self.scan_matches.clear()
         self.odom.clear();self.states.clear();self.state_received.clear();self.map=None
         for history in self.scan_history.values():history.clear()
+        self.initialization_released=True
 
 
 
@@ -171,6 +181,14 @@ class LocalizationRuntime(Node):
 
     def receive_scan(self,ns,msg):
         self.scan[ns]=msg;self.scan_history[ns].append(msg)
+
+
+    def receive_quality(self,ns,msg):
+        try:
+            value=json.loads(msg.data)
+            if value.get('session_id')!=self.telemetry_session_id:return
+        except (ValueError,AttributeError):return
+        self.remote_quality[ns]=value;self.remote_quality_received[ns]=time.monotonic()
 
 
     def event(self,phase,**data):
@@ -213,9 +231,12 @@ class LocalizationRuntime(Node):
         self.event('AUTHORITY_ACQUIRED',robot=ns or 'robot1',sequence=expected)
 
 
-    def wait(self,predicate,timeout=15.,ownership=False):
-        end=min(self.deadline,time.monotonic()+timeout)
-        while rclpy.ok() and time.monotonic()<end:
+    def wait(self,predicate,timeout=15.,ownership=False,*,ros_time=False):
+        clock=self.now if ros_time else time.monotonic
+        end=clock()+timeout
+        while rclpy.ok() and clock()<end:
+            if not self.closing and self.now()>=self.deadline:
+                raise RuntimeError('Task execution budget exhausted (ROS time)')
             if getattr(self,'stop_requested',False) and not self.closing:raise KeyboardInterrupt()
             rclpy.spin_once(self,timeout_sec=.05)
             if ownership:self.check_owner()
@@ -236,6 +257,8 @@ class LocalizationRuntime(Node):
 
 
     def stop_slam(self,name=None):
+        if getattr(self,'remote_execution',False):
+            raise RuntimeError('Remote tasks cannot stop local localization')
         name=name or '/slam_toolbox'
         state_client=self.create_client(GetState,name+'/get_state')
         change_client=self.create_client(ChangeState,name+'/change_state')
@@ -268,6 +291,14 @@ class LocalizationRuntime(Node):
 
 
     def laser_match(self,ns,*,require_data=False):
+        if getattr(self,'remote_execution',False):
+            try:
+                if time.monotonic()-self.remote_quality_received.get(ns,0)>self.quality_max_age:
+                    raise ValueError('Localization quality relay unavailable or stale')
+                return quality_ratio(self.remote_quality.get(ns),self.now(),self.quality_max_age)
+            except (ValueError,KeyError,TypeError) as error:
+                if require_data:raise ValueError(ns+' '+str(error)) from error
+                return 0.
         if self.map is None:
             if require_data:raise ValueError(ns+' localization map unavailable')
             return 0.
@@ -286,43 +317,36 @@ class LocalizationRuntime(Node):
         if scan is None:
             if require_data:raise ValueError(ns+' fresh scan/TF pair unavailable')
             return 0.
-        matched=total=0;step=max(1,len(scan.ranges)//60)
-        resolution=self.map.info.resolution
-        reach=math.ceil(self.c['scan_match_distance_m']/resolution)
-        offsets=[(i*resolution,j*resolution) for i in range(-reach,reach+1) for j in range(-reach,reach+1)
-                 if math.hypot(i*resolution,j*resolution)<=self.c['scan_match_distance_m']]
-        for i in range(0,len(scan.ranges),step):
-            distance=scan.ranges[i]
-            if not math.isfinite(distance) or not scan.range_min<distance<scan.range_max:continue
-            angle=p[2]+scan.angle_min+i*scan.angle_increment
-            x,y=p[0]+distance*math.cos(angle),p[1]+distance*math.sin(angle)
-            total+=1
-            matched+=any(cell(self.map,x+dx,y+dy)>=65 for dx,dy in offsets)
-        ratio=matched/total if total>=15 else 0.
+        ratio=scan_map_ratio(scan,self.map,p,self.c['scan_match_distance_m'])
         self.scan_matches[ns]=(key,ratio)
         return ratio
 
+
+    def covariance_ok(self,sample):
+        cov=sample.pose.covariance
+        xy,yaw=(self.c.get('slam_max_std_xy_m',.5),self.c.get('slam_max_std_yaw_rad',.35)) if self.backend=='slam' else (
+            self.c['max_std_xy_m'],self.c['max_std_yaw_rad'])
+        return all(0<=cov[i]<=xy**2 for i in (0,7)) and 0<=cov[35]<=yaw**2
 
     def localized(self,ns,*,require_data=False):
         def unavailable(reason):
             if require_data:raise ValueError(ns+' '+reason)
             return False
         sample=self.localization.get(ns)
-        if sample is None:return unavailable('AMCL pose unavailable')
+        if sample is None:return unavailable('Localization pose unavailable')
         stamp=Time.from_msg(sample.header.stamp).nanoseconds/1e9
-        cov=sample.pose.covariance
-        # AMCL need not republish amcl_pose while stationary. Validate the
-        # live TF and laser instead of forcing particle updates to refresh it.
+        # The localizer can keep its last estimate while stationary. Validate
+        # the live TF and laser, which must still agree with the shared map.
         age=self.now()-stamp
-        if age<0 or (self.localizing and age>self.c['max_data_age_s']):
-            return unavailable('AMCL sample time unavailable')
-        if not (all(0<=cov[i]<=self.c['max_std_xy_m']**2 for i in (0,7)) and
-                0<=cov[35]<=self.c['max_std_yaw_rad']**2):return False
-        try:tf=self.buffer.lookup_transform('map',(ns+'/' if ns else '')+'base_footprint',Time())
-        except TransformException:return unavailable('localization TF unavailable')
-        age=self.now()-Time.from_msg(tf.header.stamp).nanoseconds/1e9
-        if not 0<=age<=self.c['max_data_age_s']:return unavailable('localization TF time unavailable')
-        return self.laser_match(ns,require_data=require_data)>=self.c['min_scan_match_ratio']
+        if age<0 or (self.backend=='amcl' and self.localizing and age>self.c['max_data_age_s']):
+            return unavailable('Localization sample time unavailable')
+        if not self.covariance_ok(sample):return unavailable('Localization covariance exceeds limits')
+        # laser_match selects a fresh scan with TF at that exact timestamp.
+        # A separate latest-TF age check can reject a valid pair when the
+        # localizer publishes a future-dated transform or callbacks arrive apart.
+        if self.laser_match(ns,require_data=require_data)<self.c['min_scan_match_ratio']:
+            return unavailable('Fresh scan/map match below threshold')
+        return True
 
 
     def action(self,client,request,timeout):
@@ -336,10 +360,10 @@ class LocalizationRuntime(Node):
         if not handle.accepted:raise RuntimeError('Cooperative action rejected')
         self.handles.append(handle)
         result=handle.get_result_async()
-        try:self.wait(result.done,timeout,True)
+        try:self.wait(result.done,timeout,True,ros_time=True)
         except BaseException:
             canceled=handle.cancel_goal_async()
-            old_deadline=self.deadline;self.deadline=max(self.deadline,time.monotonic()+8.)
+            old_deadline=self.deadline;self.deadline=max(self.deadline,self.now()+8.)
             try:
                 self.wait(lambda:canceled.done() and result.done(),8.)
                 self.handles.remove(handle)
@@ -367,23 +391,34 @@ class LocalizationRuntime(Node):
         finally:self.destroy_client(client)
 
 
-    def start_localization(self,root_pose,second):
-        folder=self.directory/'robot2';folder.mkdir(exist_ok=True)
+    def start_localization(self,root_pose,second,*additional):
+        if getattr(self,'remote_execution',False):
+            raise RuntimeError('Remote tasks consume local telemetry; localization is owned locally')
         nav=yaml.safe_load((self.directory/'nav2-runtime.yaml').read_text())
-        single=len(self.localization_namespaces)==1
-        if self.joint_mapping:
-            if not (folder/'nav2-runtime.yaml').is_file():
-                raise RuntimeError('Joint mapping requires the running robot2 nav2-runtime.yaml')
-        elif not single:
-            nav2=namespaced_config(nav,'robot2',source_namespace='robot1')
-            configure_peer_costmaps(nav2,'robot2',self.c.get('peer_costmap',{}))
-            (folder/'nav2-runtime.yaml').write_text(yaml.safe_dump(nav2,sort_keys=False))
+        robots=self.localization_namespaces
+        reused=self.c.get('reused_navigation', list(robots) if self.joint_mapping else list(robots[:1]))
+        if not set(reused).issubset(robots):
+            raise ValueError('Reused navigation contains robots outside the localization fleet')
+        for robot in robots[1:]:
+            folder=self.directory/robot;folder.mkdir(exist_ok=True)
+            path=folder/'nav2-runtime.yaml'
+            if robot in reused:
+                if not path.is_file():
+                    raise RuntimeError(f'Missing running navigation configuration for {robot}')
+                continue
+            config=namespaced_config(nav,robot,source_namespace='robot1')
+            configure_peer_costmaps(config,robot,self.c.get('peer_costmap',{}),robots)
+            path.write_text(yaml.safe_dump(config,sort_keys=False))
         self.log=(self.directory/'cooperative-nav.log').open('w')
         os.environ.setdefault('CYCLONEDDS_URI','<CycloneDDS><Domain><Discovery><ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>120</MaxAutoParticipantIndex></Discovery></Domain></CycloneDDS>')
-        launch_args=['directory:='+str(self.directory)]
-        if self.c.get('reuse_robot2_navigation',self.joint_mapping) or single:
-            launch_args.append('reuse_robot2_navigation:=true')
-        if single:launch_args.append('enable_robot2:=false')
+        launch_args=['directory:='+str(self.directory),'localization_backend:='+self.backend,
+                     'robots:='+','.join(robots),'reused_navigation:='+','.join(reused)]
+        if 'navigation_robots' in self.c:
+            launch_args.append('navigation_robots:='+','.join(self.c['navigation_robots']))
+        poses=(root_pose,second,*additional)
+        if self.backend=='slam':
+            seeds=dict(zip(robots,poses))
+            (self.directory/'slam-localization-seeds.json').write_text(json.dumps(seeds))
         if getattr(self,'defer_localization_initialization',False):launch_args.append('localization_autostart:=false')
         self.process=subprocess.Popen(['ros2','launch','edgeai_navigation','fleet_localization.launch.py',
             *launch_args],stdout=self.log,stderr=subprocess.STDOUT,start_new_session=True)
@@ -393,19 +428,24 @@ class LocalizationRuntime(Node):
             owned=dict(pid=self.process.pid,start_ticks=Path(f'/proc/{self.process.pid}/stat').read_text().split()[21])
             path=self.directory/'mission-owned-navigation.json';tmp=path.with_suffix('.tmp')
             tmp.write_text(json.dumps(owned));tmp.replace(path)
-        self.localization_initial_poses=(root_pose,second)
+        self.localization_initial_poses=poses
         if getattr(self,'defer_localization_initialization',False):
-            for ns in self.localization_namespaces:self.acquire_manual(ns)
+            for ns in self.c.get('navigation_robots', self.localization_namespaces):self.acquire_manual(ns)
             return
         self.initialize_localization()
 
 
     def initialize_localization(self):
+        if getattr(self,'remote_execution',False):
+            raise RuntimeError('Remote tasks cannot initialize local localization')
         if self.initialized:return
         for ns,pose in zip(self.localization_namespaces,self.localization_initial_poses):
-            state_client=self.create_client(GetState,'/'+(ns+'/' if ns else '')+'amcl/get_state')
-            try:self.wait_amcl_active(state_client)
+            state_client=self.create_client(GetState,'/'+(ns+'/' if ns else '')+self.localizer_name+'/get_state')
+            try:self.wait_localizer_active(state_client)
             finally:self.destroy_client(state_client)
+            if self.backend=='slam':
+                if ns in self.c.get('navigation_robots', self.localization_namespaces) and ns not in self.sequences:self.acquire_manual(ns)
+                continue
             self.wait(lambda n=ns:self.initial_pubs[n].get_subscription_count()>0,30.)
             self.wait(lambda:self.now()>0 and ns in self.odom and self.map is not None,20.)
             msg=PoseWithCovarianceStamped();msg.header.frame_id='map';msg.header.stamp=self.get_clock().now().to_msg()
@@ -415,11 +455,13 @@ class LocalizationRuntime(Node):
             self.initial_pubs[ns].publish(msg)
             self.event('INITIAL_POSE_SENT',robot=ns or 'robot1',pose=pose,
                        std_xy_m=self.c['initial_std_xy_m'],std_yaw_rad=self.c['initial_std_yaw_rad'])
-            if ns not in self.sequences:self.acquire_manual(ns)
+            if ns in self.c.get('navigation_robots', self.localization_namespaces) and ns not in self.sequences:self.acquire_manual(ns)
         self.initialized=True
 
 
     def localization_transition(self,command):
+        if getattr(self,'remote_execution',False):
+            raise RuntimeError('Remote tasks cannot change local localization lifecycle')
         managers=['/shared_localization_manager/manage_nodes']
         managers+=['/'+ns+'/localization_manager/manage_nodes'
                    for ns in self.localization_namespaces if ns]
@@ -430,8 +472,10 @@ class LocalizationRuntime(Node):
             client=self.create_client(ManageLifecycleNodes,manager)
             try:
                 self.event('LOCALIZATION_TRANSITION',command=int(command),manager=manager)
-                self.service(client,ManageLifecycleNodes.Request(command=command),
-                             self.c.get('localization_startup_timeout_s',40.))
+                result=self.service(client,ManageLifecycleNodes.Request(command=command),
+                                    self.c.get('localization_startup_timeout_s',40.))
+                if not result.success:
+                    raise RuntimeError(f'Localization lifecycle command {command} failed: {manager}')
             finally:self.destroy_client(client)
 
 
@@ -448,10 +492,9 @@ class LocalizationRuntime(Node):
         self.initialized=False;self.localization.clear();self.scan_matches.clear()
 
 
-    def wait_amcl_active(self,client):
-        # The first GetState response may be lost while AMCL is being configured.
-        # Retry read-only discovery within one budget, before publishing initialpose.
-        active_by=min(self.deadline,time.monotonic()+40.)
+    def wait_localizer_active(self,client):
+        # Retry read-only discovery within one budget while the localizer loads its map.
+        active_by=time.monotonic()+self.c.get('localization_startup_timeout_s',40.)
         last='state unavailable'
         while time.monotonic()<active_by:
             future=None
@@ -461,7 +504,7 @@ class LocalizationRuntime(Node):
                 self.wait(future.done,min(2.,max(0.,active_by-time.monotonic())))
                 state=future.result().current_state
                 if state.id==State.PRIMARY_STATE_ACTIVE:
-                    self.event('AMCL_ACTIVE',service=client.srv_name)
+                    self.event('LOCALIZER_ACTIVE',backend=self.backend,service=client.srv_name)
                     return
                 last=state.label
             except RuntimeError as error:
@@ -472,18 +515,19 @@ class LocalizationRuntime(Node):
             pause=min(.2,max(0.,active_by-time.monotonic()))
             next_poll=time.monotonic()+pause
             if pause:self.wait(lambda:time.monotonic()>=next_poll,pause+.1)
-        raise RuntimeError(f'AMCL activation timeout: {client.srv_name}; last={last}')
+        raise RuntimeError(f'Localization activation timeout: {client.srv_name}; last={last}')
 
 
     def wait_navigation_active(self,timeout=45.):
         """Action discovery and authority IDLE do not imply lifecycle activation."""
-        names=['/map_server']+[
+        names=['/map_server']+['/'+ns+'/'+self.localizer_name for ns in self.localization_namespaces]+[
             '/'+(ns+'/' if ns else '')+name
-            for ns in self.localization_namespaces
-            for name in ('amcl','controller_server','planner_server','behavior_server',
-                         'velocity_smoother','collision_monitor','bt_navigator')]
+            for ns in self.c.get('navigation_robots', self.localization_namespaces)
+            for name in ('controller_server','planner_server','behavior_server',
+                         'velocity_smoother','collision_monitor','bt_navigator',
+                         'recovery_costmap/recovery_costmap')]
         clients={name:self.create_client(GetState,name+'/get_state') for name in names}
-        deadline=min(self.deadline,time.monotonic()+timeout);waiting=None
+        deadline=time.monotonic()+timeout;waiting=None
         def budget():
             remaining=deadline-time.monotonic()
             if remaining<=0:raise RuntimeError('Cooperative navigation activation timeout')
@@ -514,14 +558,15 @@ class LocalizationRuntime(Node):
     def _localize(self):
         self.peer_poses_enabled=False
         self.event('LOCALIZING')
-        stable=None;last=None;last_poses=None;begin=time.monotonic();next_motion=begin+5.
-        while time.monotonic()-begin<self.c['localization_timeout_s']:
+        stable=None;last=None;last_poses=None;begin=self.now();next_motion=begin+5.
+        readiness={}
+        while self.now()-begin<self.c['localization_timeout_s']:
             self.wait(lambda:True,1.,True)
             now=self.now()
-            # Ask AMCL to consume scans at rest as well; this does not move the robot.
             if now-self.last_report>=.5:
                 self.last_report=now
-                good=all(self.localized(ns) for ns in self.localization_namespaces)
+                readiness={ns:self.localized(ns) for ns in self.localization_namespaces}
+                good=all(readiness.values())
                 poses=[pose_value(self.localization[n].pose.pose) for n in self.localization_namespaces] if good else None
                 moved=poses is not None and last_poses is not None and any(
                     math.dist(a[:2],b[:2])>.05 or abs(relative(a,b)[2])>.08 for a,b in zip(last_poses,poses))
@@ -531,13 +576,17 @@ class LocalizationRuntime(Node):
                 if stable is not None and now-stable>=self.c['localization_stable_s']:
                     self.peer_poses_enabled=True;self.publish_peer_poses()
                     self.event('LOCALIZED',poses=poses,scan_match=[self.laser_match(n) for n in self.localization_namespaces]);return
-            motion_ns='robot2' if 'robot2' in self.localization_namespaces else 'robot1'
-            if time.monotonic()>=next_motion and not self.localized(motion_ns):
-                next_motion=time.monotonic()+10.
+            if self.now()>=next_motion:
+                motion_ns=next((ns for ns in reversed(self.localization_namespaces)
+                                if ns in self.c.get('navigation_robots', self.localization_namespaces)
+                                and not readiness.get(ns,False)),None)
+                if motion_ns is None:continue
+                next_motion=self.now()+10.
                 # Native Spin retains full swept-footprint collision checking.
                 request=Spin.Goal(target_yaw=.35);request.time_allowance.sec=6
                 terminal=self.action(self.spin[motion_ns],request,12.)
-                self.event('LOCALIZATION_MOTION',status=terminal.status,error=terminal.result.error_code)
+                self.event('LOCALIZATION_MOTION',robot=motion_ns,status=terminal.status,
+                           error=terminal.result.error_code)
         diagnostics=self.localization_diagnostics()
         self.event('LOCALIZATION_FAILED',robots=diagnostics)
         raise RuntimeError('Laser localization did not converge: '+json.dumps(diagnostics))
@@ -547,20 +596,23 @@ class LocalizationRuntime(Node):
         result={}
         for ns in self.localization_namespaces:
             sample=self.localization.get(ns);scan=self.scan.get(ns)
-            row=dict(amcl_pose=sample is not None,scan=scan is not None)
+            row=dict(backend=self.backend,localization_pose=sample is not None,scan=scan is not None)
             if sample is not None:
                 row.update(pose=pose_value(sample.pose.pose),
                     age_s=self.now()-Time.from_msg(sample.header.stamp).nanoseconds/1e9,
                     std_xy_m=[math.sqrt(max(0.,sample.pose.covariance[i])) for i in (0,7)],
                     std_yaw_rad=math.sqrt(max(0.,sample.pose.covariance[35])))
-            try:row['scan_match']=self.laser_match(ns) if scan is not None else None
+            try:row['scan_match']=self.laser_match(ns,require_data=True) if getattr(self,'remote_execution',False) or scan is not None else None
             except (TransformException,ValueError,RuntimeError) as error:row['scan_match_error']=str(error)
+            try:row['ready']=self.localized(ns,require_data=True)
+            except (TransformException,ValueError,RuntimeError) as error:
+                row.update(ready=False,reason=str(error))
             result[ns or 'robot1']=row
         return result
 
 
     def close(self):
-        self.closing=True;self.deadline=time.monotonic()+35.
+        self.closing=True;self.deadline=self.now()+35.
         for handle in self.handles:
             try:
                 future=handle.cancel_goal_async();self.wait(future.done,5.)
@@ -573,7 +625,9 @@ class LocalizationRuntime(Node):
                               self.states[n].get('mode')=='STOPPED',5.)
                 except Exception:pass
         if self.process is not None and self.process.poll() is None:
-            os.killpg(self.process.pid,signal.SIGINT)
+            # Launch delivers shutdown to its children. Signaling the entire
+            # group here would also interrupt them partway through cleanup.
+            self.process.send_signal(signal.SIGINT)
             try:self.process.wait(timeout=12.)
             except subprocess.TimeoutExpired:
                 os.killpg(self.process.pid,signal.SIGTERM);self.process.wait(timeout=8.)

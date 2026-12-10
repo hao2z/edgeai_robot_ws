@@ -30,7 +30,7 @@ map_basename=${2:-}
 controller=${3:-dwb}
 export EDGEAI_CONTROLLER=$controller
 arena=${4:-midterm}
-profile=${5:-baseline}
+profile=${5:-rectangle}
 if [[ $controller == mppi && ( $EDGEAI_ROS_BACKEND == pixi || ${EDGEAI_MPPI_USE_SOURCE:-false} == true ) ]]; then
     if ! grep -qx 'ec1c42d36e85f70574aaa21a9f587585d1de3258' "$cache/mppi-install/edgeai-mppi-backport" 2>/dev/null; then
         echo 'MPPI requires the low-acceleration backport: bash scripts/setup/build-mppi-runtime.sh' >&2
@@ -48,14 +48,13 @@ gui=${EDGEAI_GUI:-true}
 rviz=${EDGEAI_RVIZ:-true}
 navigation_test=${EDGEAI_NAVIGATION_TEST:-false}
 cooperative_default=false
-if [[ ( $arena == midterm || $arena == competition || $arena == rooms_* ) && $navigation_test != true && ${EDGEAI_TURN_TEST:-false} != true && ${EDGEAI_SCAN360:-false} != true && ${EDGEAI_RECOVERY_TEST:-false} != true ]]; then
+if [[ ( $arena == midterm || $arena == competition || $arena == rooms || $arena == obstacle_rooms ) && $navigation_test != true && ${EDGEAI_TURN_TEST:-false} != true && ${EDGEAI_SCAN360:-false} != true && ${EDGEAI_RECOVERY_TEST:-false} != true ]]; then
     cooperative_default=true
 fi
 cooperative=${EDGEAI_COOPERATIVE_RESCUE:-$cooperative_default}
-joint_mapping=${EDGEAI_JOINT_MAPPING:-false}
 export EDGEAI_COOPERATIVE_RESCUE=$cooperative
 
-if [[ $cooperative == true && ( ( $arena != midterm && $arena != competition && $arena != rooms_* ) || $navigation_test == true || ${EDGEAI_TURN_TEST:-false} == true || ${EDGEAI_SCAN360:-false} == true || ${EDGEAI_RECOVERY_TEST:-false} == true ) ]]; then
+if [[ $cooperative == true && ( ( $arena != midterm && $arena != competition && $arena != rooms && $arena != obstacle_rooms ) || $navigation_test == true || ${EDGEAI_TURN_TEST:-false} == true || ${EDGEAI_SCAN360:-false} == true || ${EDGEAI_RECOVERY_TEST:-false} == true ) ]]; then
     echo 'Cooperative rescue requires an integrated rescue arena.' >&2; exit 2
 fi
 check_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -64,16 +63,21 @@ mission_config_dir="$PROJECT_ROOT/src/edgeai_mission/config"
 sim_dir="$PROJECT_ROOT/src/edgeai_simulation"
 exploration_dir="$PROJECT_ROOT/src/edgeai_exploration"
 robots_file="$sim_dir/config/robots.yaml"
-if [[ ( $joint_mapping == true || $cooperative == true ) && $arena != midterm ]]; then
-    robots_file="$sim_dir/config/robots_joint_development.yaml"
+if [[ $arena == competition || $arena == rooms ]]; then
+    robots_file="$sim_dir/config/robots_rooms.yaml"
 fi
 targets_config="$sim_dir/config/targets.yaml"
 use_robot_pose=false
 camera_pose='3.8 -4.35 6 0 0.80 2.288'
 if [[ $arena == competition ]]; then
     targets_config="$sim_dir/config/targets_competition.yaml"
-elif [[ $arena == rooms_* ]]; then
+elif [[ $arena == rooms ]]; then
     targets_config="$sim_dir/config/targets_rooms.yaml"
+elif [[ $arena == obstacle_rooms ]]; then
+    robots_file="$sim_dir/config/robots_obstacle_rooms.yaml"
+    targets_config="$sim_dir/config/targets_obstacle_rooms.yaml"
+    use_robot_pose=true
+    camera_pose='0 -4.8 9.5 0 1.10 1.57079632679'
 elif [[ $arena == midterm ]]; then
     robots_file="$sim_dir/config/robots_midterm.yaml"
     targets_config="$sim_dir/config/targets_midterm.yaml"
@@ -83,6 +87,29 @@ elif [[ $arena == midterm ]]; then
 elif [[ $arena != simple ]]; then
     echo "Unknown arena: $arena" >&2; exit 2
 fi
+robots_file=${EDGEAI_ROBOTS_FILE:-$robots_file}
+if [[ $navigation_test != true && ${EDGEAI_TURN_TEST:-false} != true && ${EDGEAI_RECOVERY_TEST:-false} != true ]]; then
+    counts=$(python3 -c 'import sys,yaml; a=yaml.safe_load(open(sys.argv[1])); n=a.get("robot_count","auto"); n=len(a["robots"]) if n=="auto" else n
+if type(n) is not int or n not in (1,2,3,4): sys.exit("robot_count must be auto, 1, 2, 3 or 4")
+names=[r["name"] for r in a["robots"][:n]]
+m=a["mapping_robots"]
+for key in ("mapping_robots","search_robots","rescue_robots"):
+ group=a[key]
+ if not isinstance(group,list) or not group or len(set(group))!=len(group) or not set(group)<=set(names): sys.exit(key+" must explicitly list unique registered names")
+print(n,len(m),",".join(m))' "$robots_file")
+    read -r robot_count mapping_robot_count mapping_robot_names <<< "$counts"
+else
+    robot_count=1
+    mapping_robot_count=1
+    mapping_robot_names=robot1
+fi
+if [[ $robot_count == 1 ]]; then cooperative=false; fi
+joint_mapping=false
+if (( mapping_robot_count > 1 )); then joint_mapping=true; fi
+export EDGEAI_COOPERATIVE_RESCUE=$cooperative EDGEAI_JOINT_MAPPING=$joint_mapping EDGEAI_MISSION_ROBOT_COUNT=$robot_count
+export EDGEAI_MAPPING_ROBOT_COUNT=$mapping_robot_count
+EDGEAI_ROBOT_NAMES=$(python3 -c 'import sys,yaml; print(",".join(r["name"] for r in yaml.safe_load(open(sys.argv[1]))["robots"][:int(sys.argv[2])]))' "$robots_file" "$robot_count")
+export EDGEAI_ROBOT_NAMES
 camera_config=$(python3 -c 'import sys,yaml; a=yaml.safe_load(open(sys.argv[1])); print(a["dictionary"], a["marker_size_m"], a["panel_size_m"])' "$targets_config")
 read -r marker_dictionary marker_size suspect_panel_size <<< "$camera_config"
 perception_args=(-p "dictionary:=$marker_dictionary" -p "marker_size_m:=$marker_size")
@@ -92,7 +119,7 @@ case "$controller" in
     *) echo "Unknown controller: $controller" >&2; exit 2 ;;
 esac
 case "$profile" in
-    baseline|rectangle|conservative|safe) ;;
+    rectangle) ;;
     *) echo "Unknown profile: $profile" >&2; exit 2 ;;
 esac
 export EDGEAI_NAV_PROFILE=$profile
@@ -125,6 +152,9 @@ record = dict(pid=int(pid), start_ticks=pathlib.Path(f'/proc/{pid}/stat').read_t
               arena=arena, profile=profile, duration=int(duration))
 record['language'] = os.environ.get('EDGEAI_LANGUAGE', 'zh')
 record['runtime_profile'] = os.environ.get('EDGEAI_RUNTIME_PROFILE', 'debug')
+record['coordinator_host'] = os.environ.get('EDGEAI_COORDINATOR_HOST', 'r1')
+record['robot_count'] = int(os.environ['EDGEAI_MISSION_ROBOT_COUNT'])
+record['mapping_robot_count'] = int(os.environ['EDGEAI_MAPPING_ROBOT_COUNT'])
 record['mode'] = 'isolated_turn_check' if os.environ.get('EDGEAI_TURN_TEST') == 'true' else 'exploration'
 if os.environ.get('EDGEAI_RECOVERY_TEST') == 'true':
     record['mode'] = 'native_recovery_check'
@@ -139,6 +169,7 @@ python3 -u "$PROJECT_ROOT/scripts/ros/stream_session_logs.py" "$temp_dir" 2>"$te
 tail_pid=$!
 sim_pid='' nav_pid='' explore_pid='' rviz_pid='' monitor_pid='' diagnostic_pid='' authority_pid='' command_probe_pid='' perception_pid='' scan_pid='' joint_pid=''
 mission_pid=''
+stage_manager_pid=''
 cleanup() {
     result=$?
     trap - EXIT INT TERM
@@ -150,10 +181,18 @@ cleanup() {
         done
     fi
     touch "$temp_dir/stopping"
-    [[ -z $joint_pid ]] || timeout 5s ros2 service call /robot2/navigation_authority/stop std_srvs/srv/Trigger '{}' >"$temp_dir/robot2/authority-stop.log" 2>&1 || true
+    if [[ -n $joint_pid ]]; then
+        local index robot
+        for robot in ${mapping_robot_names//,/ }; do
+            [[ ! -d "$temp_dir/$robot" ]] || timeout 5s ros2 service call "/$robot/navigation_authority/stop" \
+                std_srvs/srv/Trigger '{}' >"$temp_dir/$robot/authority-stop.log" 2>&1 || true
+        done
+    fi
     event "正在关闭本次测试的仿真、导航与探索进程（退出码 $result），日志保留在 $temp_dir"
     [[ -z $mission_pid ]] || kill -TERM "$mission_pid" 2>/dev/null || true
     [[ -z $mission_pid ]] || wait "$mission_pid" 2>/dev/null || true
+    [[ -z $stage_manager_pid ]] || kill -TERM "$stage_manager_pid" 2>/dev/null || true
+    [[ -z $stage_manager_pid ]] || wait "$stage_manager_pid" 2>/dev/null || true
     [[ -z $monitor_pid ]] || kill -INT "$monitor_pid" 2>/dev/null || true
     [[ -z $diagnostic_pid ]] || kill -TERM "$diagnostic_pid" 2>/dev/null || true
     [[ -z $command_probe_pid ]] || kill -TERM "$command_probe_pid" 2>/dev/null || true
@@ -203,11 +242,12 @@ trap 'exit 143' TERM
 event "启动测试：ROS 域 $ROS_DOMAIN_ID，场地 $arena，轮廓 $profile；所有原始输出实时保存"
 # Use the installed native GUI plugin configuration; change only the view.
 world_source="$sim_dir/worlds/empty.sdf"
-[[ $arena != competition && $arena != rooms_* ]] || world_source="$sim_dir/worlds/competition_rooms.sdf"
+[[ $arena != competition && $arena != rooms ]] || world_source="$sim_dir/worlds/competition_rooms.sdf"
 [[ $arena != midterm ]] || world_source="$sim_dir/worlds/midterm.sdf"
+[[ $arena != obstacle_rooms ]] || world_source="$sim_dir/worlds/obstacle_rooms.sdf"
 room_args=()
-if [[ $arena == rooms_* ]]; then
-    room_args=("$sim_dir/config/room_arenas.yaml" "$arena")
+if [[ $arena == rooms ]]; then
+    room_args=("$sim_dir/config/obstacles_rooms.yaml")
 fi
 python3 "$PROJECT_ROOT/src/edgeai_simulation/tools/prepare_observation_world.py" "$world_source" "$temp_dir/observation.sdf" \
     "$EDGEAI_GZ_GUI_CONFIG" "$camera_pose" "${room_args[@]}"
@@ -239,38 +279,45 @@ else
 fi
 
 export EDGEAI_TRUTH_DIRECTORY="$temp_dir"
-fleet_args=('multi_robot:=false' 'robot_count:=1')
-if [[ $cooperative == true ]]; then
-    fleet_args=('multi_robot:=true' 'robot_count:=2')
-fi
-if [[ $joint_mapping == true ]]; then
-    fleet_args=('multi_robot:=true' 'robot_count:=2')
-fi
-if [[ $joint_mapping == true ]]; then perception_args+=(-p 'camera_robots:=robot1,robot2'); else perception_args+=(-p 'camera_robots:=robot1'); fi
+fleet_args=("robot_count:=$robot_count")
+cameras=$mapping_robot_names
+perception_args+=(-p "camera_robots:=$cameras")
 # The mission node starts early to capture the mapping-start relative reference.
-# The shell owns process launch and cleanup; mission scheduling belongs to the coordinator.
+# The shell owns infrastructure; stage_manager owns requested robot profiles.
 mission_enabled=true
 if [[ $navigation_test == true || ${EDGEAI_TURN_TEST:-false} == true || ${EDGEAI_RECOVERY_TEST:-false} == true ]]; then
     mission_enabled=false
 fi
 if [[ $mission_enabled == true ]]; then
+    simulation_slam=false
     mission_rescue=${EDGEAI_RESCUE_CONFIG:-$mission_config_dir/single_rescue.yaml}
     python3 "$PROJECT_ROOT/src/edgeai_mission/scripts/prepare_mission.py" \
         --root "$PROJECT_ROOT" --directory "$temp_dir" --rescue "$mission_rescue" \
         --map "${map_basename:-$temp_dir/map}" --duration "$duration" --backend "$backend" \
         --cooperative "$cooperative" --rescue-enabled "${EDGEAI_RESCUE:-true}" \
-        --robots-file "$robots_file" --targets-file "$targets_config"
+        --robots-file "$robots_file" --robot-count "$robot_count" --targets-file "$targets_config"
     target_types=$(python3 -c 'import json,sys; rows=json.load(open(sys.argv[1]))["required_targets"]; print(",".join(str(t["id"])+":"+t["type"] for t in rows))' "$temp_dir/mission-runtime.json")
     perception_args+=(-p "target_types:=$target_types")
     mission_executable="$(ros2 pkg prefix edgeai_mission)/lib/edgeai_mission/mission_coordinator"
-    "$mission_executable" --ros-args -p use_sim_time:=true -p "config:=$temp_dir/mission-runtime.json" \
-        >"$temp_dir/mission.log" 2>&1 9>&- &
+    python3 -u "$PROJECT_ROOT/src/edgeai_mission/scripts/stage_manager.py" \
+        --config "$temp_dir/mission-runtime.json" --ros-args -p use_sim_time:=true \
+        >"$temp_dir/stage-manager.log" 2>&1 9>&- &
+    stage_manager_pid=$!
+    if [[ ${EDGEAI_COORDINATOR_HOST:-r1} == r1 ]]; then
+        python3 -u "$PROJECT_ROOT/scripts/remote/session_client.py" \
+            --config "$temp_dir/mission-runtime.json" --domain "$ROS_DOMAIN_ID" \
+            >"$temp_dir/edge-session.log" 2>&1 9>&- &
+    else
+        "$mission_executable" --ros-args -p use_sim_time:=true -p "config:=$temp_dir/mission-runtime.json" \
+            >"$temp_dir/mission.log" 2>&1 9>&- &
+    fi
     mission_pid=$!
     event '固定规则任务树已启动；阶段调度与结果见 mission.log / mission-result.json'
 fi
 setsid ros2 launch edgeai_simulation simulation_real.launch.py \
-    "${fleet_args[@]}" gui:="$gui" rviz:=false slam:="$simulation_slam" depth_obstacles:="$depth_obstacles" "${arena_args[@]}" >"$temp_dir/sim.log" 2>&1 9>&- &
+    "${fleet_args[@]}" gui:="$gui" headless_rendering:="${EDGEAI_HEADLESS_RENDERING:-false}" rviz:=false slam:="$simulation_slam" depth_obstacles:="$depth_obstacles" "${arena_args[@]}" >"$temp_dir/sim.log" 2>&1 9>&- &
 sim_pid=$!
+if [[ $mission_enabled != true ]]; then
 setsid ros2 launch edgeai_navigation managed_navigation.launch.py use_sim_time:=true \
     params_file:="$nav_config" mppi_invert_linear:="${EDGEAI_MPPI_INVERT_LINEAR:-false}" >"$temp_dir/nav.log" 2>&1 9>&- &
 nav_pid=$!
@@ -311,6 +358,7 @@ if [[ ${EDGEAI_TARGET_SEARCH:-true} == true ]]; then
     perception_pid=$!
     event '目标寻找已启动：ArUco图像检测、多帧确认和地图定位；详见 perception.log、targets.json'
 fi
+fi
 if [[ $rviz == true ]]; then
     rviz_config="$exploration_dir/rviz/exploration.rviz"
     # Generate all modes so the depth display follows the actual runtime switch.
@@ -323,8 +371,13 @@ if [[ $rviz == true ]]; then
     rviz_pid=$!
 fi
 ready=false
-for _ in {1..60}; do
-    if ! kill -0 "$sim_pid" 2>/dev/null || ! kill -0 "$nav_pid" 2>/dev/null; then break; fi
+for _ in {1..150}; do
+    if ! kill -0 "$sim_pid" 2>/dev/null || ! kill -0 "${nav_pid:-$stage_manager_pid}" 2>/dev/null; then break; fi
+    if [[ $mission_enabled == true ]]; then
+        if [[ -f $temp_dir/ready ]]; then ready=true; break; fi
+        sleep 1
+        continue
+    fi
     if timeout 3s ros2 lifecycle get /robot1/bt_navigator 2>/dev/null | grep -q '^active '; then
         ready=true
         break
@@ -342,7 +395,7 @@ if ! $ready; then
     tail -n 80 "$temp_dir/nav.log" >&2
     exit 1
 fi
-if [[ $joint_mapping == true ]]; then
+if [[ $joint_mapping == true && $mission_enabled != true ]]; then
     python3 "$PROJECT_ROOT/scripts/ros/wait_joint_mapping.py" "$temp_dir" \
         >"$temp_dir/joint-startup.log" 2>&1 || { cat "$temp_dir/joint-startup.log" >&2; exit 1; }
 fi
@@ -367,7 +420,9 @@ if [[ ${EDGEAI_SCAN360:-false} == true ]]; then
     wait "$scan_pid"
     scan_pid=''
 fi
-if [[ $navigation_test == true && ${EDGEAI_TURN_TEST:-false} != true ]]; then
+if [[ $mission_enabled == true ]]; then
+    : # Mapping/navigation/perception/explorer processes belong to the local runtime.
+elif [[ $navigation_test == true && ${EDGEAI_TURN_TEST:-false} != true ]]; then
     setsid sleep "$duration" &
 elif [[ ${EDGEAI_RECOVERY_TEST:-false} == true ]]; then
     setsid python3 -u "$PROJECT_ROOT/tests/exploration/navigation_recovery_check.py" \
@@ -390,15 +445,15 @@ else
         --params-file "$frontier_params" "${frontier_remaps[@]}" >"$temp_dir/explore.log" 2>&1 9>&- &
 
 fi
-explore_pid=$!
+if [[ $mission_enabled != true ]]; then explore_pid=$!; fi
 # Only OS process supervision remains here. The coordinator selects all mission stages.
 rescue_status=0
 if [[ $mission_enabled == true ]]; then
-    python3 - "$temp_dir/mission-processes.json" "$sim_pid" "$nav_pid" "$authority_pid" "$explore_pid" "$joint_pid" <<'PROCESS_IDENTITIES'
+    python3 - "$temp_dir/mission-processes.json" "$sim_pid" "$nav_pid" "$authority_pid" "$explore_pid" "$joint_pid" "$stage_manager_pid" <<'PROCESS_IDENTITIES'
 import json,sys
 from pathlib import Path
 record={}
-for name,pid in zip(('simulator','navigation','authority','explorer','joint_mapping'),sys.argv[2:]):
+for name,pid in zip(('simulator','navigation','authority','explorer','joint_mapping','stage_manager'),sys.argv[2:]):
     if not pid:continue
     record[name]=dict(pid=int(pid),start_ticks=Path('/proc/'+pid+'/stat').read_text().split()[21])
 p=Path(sys.argv[1]);tmp=p.with_suffix('.tmp');tmp.write_text(json.dumps(record));tmp.replace(p)

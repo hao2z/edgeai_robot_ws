@@ -1,0 +1,13 @@
+# Session-local lifecycle operations. No paths or shell commands accepted.
+# quiesce, save_map, supplement_mapping, resume_exploration,
+# start_mapping, stop_mapping, start_localization, stop_localization
+string operation
+# Zero selects the local runtime's configured timeout (wall-clock seconds).
+float64 timeout_sec
+---
+bool success
+string reason
+string details_json
+---
+string phase
+string details_json

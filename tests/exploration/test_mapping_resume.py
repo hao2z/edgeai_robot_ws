@@ -11,24 +11,25 @@ from mapping_supplement import resume_exploration
 
 
 class ResumeProtocol(unittest.TestCase):
-    def exercise(self,scenario='success',joint=True):
+    def exercise(self,scenario='success',robots=('robot1','robot2')):
         import json
-        now=[100.];requests=[];callback=[None];destroyed=[]
+        now=[100.];requests=[];callbacks={};destroyed=[]
         initial=dict(command_sequence=7,mode='STOPPED',phase='IDLE',explorer_paused=True)
         node=SimpleNamespace(state=dict(initial),state_received=now[0])
         def request(name,req):
             self.assertFalse(hasattr(req,'data'))
             requests.append(name)
-            success=not (name=='robot2' and scenario=='rejected')
+            success=not (name==robots[-1] and scenario=='rejected')
             return SimpleNamespace(done=lambda:True,result=lambda:SimpleNamespace(success=success))
         def client(name):
             return SimpleNamespace(service_is_ready=lambda:True,call_async=lambda req:request(name,req))
         node.manual=client('robot1')
         node.stop=client('robot1')
-        node.create_client=lambda *args:client('robot2')
+        node.create_client=lambda _,topic:client(topic.split('/')[1])
         def subscribe(message,topic,receive,qos):
-            self.assertEqual(topic,'/robot2/navigation_authority/state')
-            callback[0]=receive;return 'subscription'
+            robot=topic.split('/')[1]
+            self.assertIn(robot,robots[1:])
+            callbacks[robot]=receive;return 'subscription'
         node.create_subscription=subscribe
         node.destroy_subscription=lambda s:destroyed.append(s)
         node.destroy_client=lambda c:destroyed.append('client')
@@ -41,29 +42,34 @@ class ResumeProtocol(unittest.TestCase):
                     state.update(command_sequence=8,mode='STOPPED',
                         phase='IDLE',owner='',explorer_paused=True)
                 node.state=dict(state);node.state_received=now[0]
-                if callback[0] is not None:
+                for receive in callbacks.values():
                     if requests and scenario=='superseded':state['command_sequence']=9
                     if requests and scenario=='unknown':state['phase']='UNKNOWN'
                     if requests and scenario=='canceling':state.update(phase='CANCELING',cancel_requested=True)
                     if requests and scenario=='old_sequence':state['command_sequence']=7
                     # A retained baseline alone is never a task resume acknowledgement.
                     if not requests or scenario!='missing_ack':
-                        callback[0](SimpleNamespace(data=json.dumps(state)))
+                        receive(SimpleNamespace(data=json.dumps(state)))
                 if predicate():return
             raise RuntimeError('Timed out waiting for task transition')
         node.wait=wait
         with patch('mapping_supplement.time.monotonic',side_effect=lambda:now[0]):
             try:
-                result=resume_exploration(node,joint=joint,timeout_s=.8)
+                result=resume_exploration(node,robots,timeout_s=.8)
                 self.assertEqual(result['status'],'ready_for_exploration_task')
             finally:
                 self.assertLessEqual(now[0]-100.,.9)
-                self.assertEqual(requests,['robot1','robot2'] if joint else ['robot1'])
-                self.assertEqual(destroyed,['subscription','client'] if joint else [])
+                self.assertEqual(requests,list(robots))
+                self.assertEqual(destroyed,['subscription']*(len(robots)-1)+['client']*(len(robots)-1))
 
     def test_joint_release_confirms_both_stopped(self):self.exercise()
 
-    def test_single_mode_only_resumes_primary(self):self.exercise(joint=False)
+    def test_single_mode_only_resumes_primary(self):self.exercise(robots=('robot1',))
+
+    def test_three_robot_release_includes_third(self):
+        self.exercise(robots=('robot1','robot2','robot3'))
+        with self.assertRaisesRegex(RuntimeError,'robot3: authority rejected'):
+            self.exercise('rejected',robots=('robot1','robot2','robot3'))
 
     def test_robot2_rejected_resume_fails(self):
         with self.assertRaisesRegex(RuntimeError,'robot2: authority rejected'):self.exercise('rejected')

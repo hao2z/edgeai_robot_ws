@@ -1,6 +1,5 @@
 # 单机救援导航；与协作救援独立。任务范围/停留仍在single_rescue_midterm.yaml。
 require_heading: true
-allow_reverse: true
-controller: {}
-planner: {}
+controller: {allow_reversing: true}
+planner: {allow_reverse_expansion: true}
 goal_checker: {}

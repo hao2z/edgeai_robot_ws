@@ -5,6 +5,11 @@ import sys,yaml,os
 from copy import deepcopy
 source,output=map(Path,sys.argv[1:3]);config=yaml.safe_load(source.read_text())
 manager=config['Visualization Manager']
+view_frame='map' if os.environ.get('EDGEAI_NAVIGATION_TEST')=='true' else 'arena'
+manager['Global Options']['Fixed Frame']=view_frame
+manager['Views']['Current']={
+    'Class':'rviz_default_plugins/TopDownOrtho', 'Name':'North up',
+    'Target Frame':view_frame, 'Angle':0.0, 'X':0.0, 'Y':0.0, 'Scale':80.0}
 frame_rate=int(os.environ.get('EDGEAI_RVIZ_FPS','30'))
 if not 1 <= frame_rate <= 120:
     raise SystemExit('EDGEAI_RVIZ_FPS must be 1..120')
@@ -13,10 +18,10 @@ nav=yaml.safe_load(Path(sys.argv[5]).read_text())
 local=nav['local_costmap']['local_costmap']['ros__parameters']
 depth_enabled='depth_layer' in local['plugins'] and local['depth_layer'].get('enabled',True)
 joint_mapping=os.environ.get('EDGEAI_JOINT_MAPPING')=='true'
-if sys.argv[3]=='true':manager['Views']['Current']['Focal Point'].update(X=2.5,Y=2.5)
 for display in manager['Displays']:
     if display.get('Name')=='Depth costmap input (cyan)':
-        display['Enabled']=depth_enabled;display['Value']=depth_enabled
+        display['Enabled']=depth_enabled and display.get('Enabled',False)
+        display['Value']=display['Enabled']
     if sys.argv[3]=='true' and display.get('Name')=='SLAM map (occupancy)':
         display['Name']='True map (world coordinates)'
     if sys.argv[4]=='rpp' and display.get('Name')=='Local trajectory (pink)':
@@ -26,69 +31,55 @@ if sys.argv[4]=='rpp':
         'Name':'RPP lookahead point','Enabled':True,'Value':True,
         'Color':'255; 190; 0','Radius':0.05,'History Length':1,
         'Topic':{'Value':'/lookahead_point','Depth':1,'Reliability Policy':'Reliable','Durability Policy':'Volatile'}})
-if os.environ.get('EDGEAI_COOPERATIVE_RESCUE')=='true' or joint_mapping:
-    robots=[[],[]]
-    colors={'/plan':'255; 170; 0','/local_plan':'190; 100; 255','/lookahead_arc':'190; 100; 255',
-            '/scan':'80; 170; 255',
-            '/navigation_authority/dispatched_goal':'80; 200; 255',
-            '/lookahead_point':'190; 100; 255'}
+configured_names=nav['bt_navigator']['ros__parameters'].get('recovery_robot_names') or ['robot1']
+names=os.environ.get('EDGEAI_ROBOT_NAMES', ','.join(configured_names)).split(',')
+primary=names[0]
+if len(names)>1:
+    path_colors=('90; 255; 125','255; 240; 80','110; 235; 255','255; 120; 210')
     shared=[]
-    for display in list(manager['Displays']):
+    groups=[[] for _ in names]
+    for display in manager['Displays']:
         field='Description Topic' if display.get('Class')=='rviz_default_plugins/RobotModel' else 'Topic'
         topic=display.get(field,{}).get('Value','')
         if topic in ('','/map','/targets/markers','/explore/frontiers'):
             shared.append(display)
             continue
-        robots[0].append(display)
-        if topic.startswith('/camera/') and not (depth_enabled or joint_mapping):
-            continue
-        second=deepcopy(display)
-        second[field]['Value']='/robot2'+topic
-        if display.get('Update Topic',{}).get('Value','').startswith('/'):
-            second['Update Topic']['Value']='/robot2'+display['Update Topic']['Value']
-        if topic in colors:
-            second['Color']=colors[topic]
-        # Both costmaps remain available; avoid two layers covering each other on startup.
-        if topic.endswith('/costmap'):
-            for item in (display,second):
+        for index,(robot,group) in enumerate(zip(names,groups)):
+            if index and topic.startswith('/camera/') and not (depth_enabled or joint_mapping):
+                continue
+            item=deepcopy(display)
+            item[field]['Value']='/'+robot+topic
+            update=item.get('Update Topic',{})
+            if update.get('Value','').startswith('/'):
+                update['Value']='/'+robot+update['Value']
+            if topic in ('/plan','/local_plan','/lookahead_arc'):
+                item['Color']=path_colors[index % len(path_colors)]
+                label='Global path' if topic=='/plan' else 'Local path / arc'
+                item['Name']=label+' · '+robot
+                if topic=='/plan':
+                    item['Line Style']='Lines'
+                    item['Line Width']=.025
+            if topic.endswith('/costmap'):
                 item['Enabled']=item['Value']=False
-        if topic=='/diagnostics/navigation':
-            for item in (display,second):
-                item['Name']='Aligned footprints and pose correction'
-        if topic=='/plan':
-            second['Name']='Global path (orange)'
-        if topic=='/scan':
-            second['Name']='Laser scan (blue)'
-        if topic=='/navigation_authority/dispatched_goal':
-            second['Name']='Dispatched goal (light blue)'
-        if topic in ('/local_plan','/lookahead_arc'):
-            second['Name']=second['Name'].replace('pink','purple')
-        if topic=='/truth/markers':
-            second['Name']='Simulation truth (robot 2 aligned)'
-        robots[1].append(second)
+            if topic=='/truth/markers':
+                item['Name']='Simulation truth overlay · '+robot
+            group.append(item)
     manager['Displays']=shared+[
-        {'Class':'rviz_common/Group','Name':f'Robot {i}','Enabled':True,'Displays':displays}
-        for i,displays in enumerate(robots,1)]
+        {'Class':'rviz_common/Group','Name':robot,'Enabled':True,'Displays':group}
+        for robot,group in zip(names,groups)]
 if joint_mapping:
-    def joint_displays(displays,robot=''):
-        for display in displays:
-            name=display.get('Name','')
-            current=robot
-            if name=='Robot 1':current='robot1'
-            elif name=='Robot 2':current='robot2'
-            field='Description Topic' if display.get('Class')=='rviz_default_plugins/RobotModel' else 'Topic'
-            topic=display.get(field,{})
-            if current=='robot1' and topic.get('Value') in ('/robot_description','/truth/markers'):
-                topic['Value']='/robot1'+topic['Value']
-            if topic.get('Value')=='/explore/frontiers':topic['Value']='/robot1/explore/frontiers'
-            if display.get('Displays'):joint_displays(display['Displays'],current)
-    joint_displays(manager['Displays'])
+    for display in manager['Displays']:
+        if display.get('Topic',{}).get('Value')=='/explore/frontiers':
+            display['Topic']['Value']='/'+primary+'/explore/frontiers'
+shared_prefixes=tuple('/'+r+'/' for r in names)+(
+    '/map','/targets/','/mission/','/joint_mapping/','/exploration/',
+    '/target_search/','/single_rescue/','/cooperative_rescue/')
 def scope_primary(value):
     if isinstance(value,dict):return {k:scope_primary(v) for k,v in value.items()}
     if isinstance(value,list):return [scope_primary(v) for v in value]
     if isinstance(value,str):
-        if value in ('base_link','base_footprint','odom','camera_optical_frame'):return 'robot1/'+value
-        if value.startswith('/') and not value.startswith(('/robot1/','/robot2/','/map','/targets/','/mission/','/joint_mapping/','/exploration/','/target_search/','/single_rescue/','/cooperative_rescue/')):return '/robot1'+value
+        if value in ('base_link','base_footprint','odom','camera_optical_frame'):return primary+'/'+value
+        if value.startswith('/') and not value.startswith(shared_prefixes):return '/'+primary+value
     return value
 config=scope_primary(config)
 output.write_text(yaml.safe_dump(config,sort_keys=False))

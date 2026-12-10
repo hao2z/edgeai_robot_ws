@@ -1,66 +1,62 @@
-# 调参顺序：先看【优先调整】，再按具体现象看【按需调整】；其余通常保持默认。
-# 修改后重启；实际参数见会话nav2-runtime.yaml。地图、车身和速度平滑器沿用所选导航配置。
+# 修改后重启。运行时配置见会话 nav2-runtime.yaml，速度限幅见 motion-limits.json。
+# Rotation Shim 的专用参数在 rotation_shim.yaml，任务覆盖在 navigation_tasks/。
 FollowPath:
+  plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
 
-  # ── 优先调整：路径跟踪最关键的三个参数 ──
-  # ① 固定前视距离，m：仅在下方use_velocity_scaled_lookahead_dist=false时生效。
-  # 减小更贴合急弯但可能抖动；增大更平顺但可能切弯。自适应开启时调下方min/max/time。
-  lookahead_dist: 0.6
-  # ② 巡航速度，m/s：先验证路线，再逐步提速；仍受转弯减速和底盘限幅。
+  # ── 巡航与倒车 ──
+  # 巡航速度和倒车速度上限，单位 m/s，仍受公共速度平滑器限制。
+  # 倒车许可可在各任务的 controller 中覆盖。
   desired_linear_vel: 0.3
-  # ③ 曲率减速半径阈值，m：实际转弯半径小于它时减速；增大可让更多弯道慢行。
-  regulated_linear_scaling_min_radius: 1.0
-
-  # ── 按需调整：U弯跳段、原地转向、末段慢行 ──
-  # U弯跳到另一侧路径时检查此项：沿路径搜索最近点的范围，m；不是前视距离。
-  max_robot_pose_search_dist: 0.6
-  # 各用途共用的起步Shim触发阈值，rad；1.57约90°，增大减少触发。
-  angular_dist_threshold: 1.57
-  # 终点前爬行过长时检查这两项：减速距离(m)、最低接近速度(m/s)；提速过多可能过冲。
-  approach_velocity_scaling_dist: 0.4
-  min_approach_linear_velocity: 0.05
-  # 倒车偏好上限(m/s)：启动时与公共min_velocity取较小值，在RPP碰撞预测前生效。
-  reverse_velocity_limit: 0.2
-
-  # ── 支撑配置：通常不动；不通过关闭碰撞检查解决停滞 ──
-  plugin: nav2_rotation_shim_controller::RotationShimController
-  # 普通到点/前沿的起步Shim可在navigation_tasks/*.yaml单独开关；救援保留末端转向。
-  primary_controller: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
-  angular_disengage_threshold: 0.10
-  forward_sampling_distance: 0.3
-  # 对齐速度(rad/s)及角加速度(rad/s²)；启动时自动不超过公共速度平滑器对应边界。
-  rotate_to_heading_angular_vel: 0.9
-  max_angular_accel: 2.0
-  simulate_ahead_time: 1.5
-  # 重规划后复查路径航向，避免单次TF缺口导致整个目标跳过对齐。
-  rotate_to_heading_once: false
-  # 带朝向的导航（含救援）在满足XY容差后由Shim转向。
-  rotate_to_goal_heading: true
-  # 使用Lattice车身朝向；启动时将局部地图帧联动到map，保证Jazzy原生Shim比较同一帧的yaw。
-  use_path_orientations: true
-  closed_loop: true
-  transform_tolerance: 0.3
-  use_collision_detection: false
-  # 碰撞预测时间上限，s；减小会缩短预警时间，范围还受前视点限制。
-  max_allowed_time_to_collision_up_to_carrot: 0.3
-  use_regulated_linear_velocity_scaling: true
-  regulated_linear_scaling_min_speed: 0.05
-  # 原地转向由Shim处理，RPP沿路径跟踪。
-  use_rotate_to_heading: false
-  # 公共默认；各用途的倒车许可在navigation_tasks/*.yaml的allow_reverse独立配置。
   allow_reversing: true
-  rotate_to_heading_min_angle: 0.3
-  stateful: true
-  # 启动时三个RPP实例统一使用MatchedRPP；motion_*边界自动派生，不在此重复填写。
-  # 改公共速度/加速度后重启；会话motion-limits.json记录有效值与联动警告。
+  # 项目的倒车速度上限，取该值与速度平滑器倒车限值中较小者，再用于碰撞预测。
+  reverse_velocity_limit: 0.3
 
-  # ── 按需调整：速度自适应前视（当前开启，优先于上面的lookahead_dist） ──
-  # 前视=速度幅值×lookahead_time，限制在min/max之间；关闭后使用lookahead_dist。
+  # ── 路径跟踪与前视距离 ──
+  # 启用速度自适应时，前视距离为速度幅值乘以 lookahead_time，再限制在 min/max 之间。
+  # 关闭自适应时使用固定的 lookahead_dist。
   use_velocity_scaled_lookahead_dist: true
+  # 自适应前视时间（s），增大会看得更远。
+  lookahead_time: 1.0
   min_lookahead_dist: 0.2
   max_lookahead_dist: 0.60
-  lookahead_time: 1.0
-  use_cost_regulated_linear_velocity_scaling: true
-  # 独立曲率前视关闭，curvature_lookahead_dist当前不生效。
+  lookahead_dist: 0.6
+  # 沿全局路径累计的最近点搜索距离（m），过大可能在 U 弯跳到另一侧路径。
+  max_robot_pose_search_dist: 0.6
+
+  # ── 弯道与障碍附近减速 ──
+  # 曲率减速半径阈值越大，越多弯道会减速。独立曲率前视开启后才使用 curvature_lookahead_dist。
+  use_regulated_linear_velocity_scaling: true
+  regulated_linear_scaling_min_radius: 1.0
+  # 弯道和障碍代价减速的速度下限（m/s），终点减速另用接近速度下限。
+  regulated_linear_scaling_min_speed: 0.05
   use_fixed_curvature_lookahead: false
+  # 独立的曲率估计距离（m），用于减速计算，跟踪点仍由上面的前视参数决定。
   curvature_lookahead_dist: 0.60
+  # 根据局部代价图在车身参考点的代价减速，靠近障碍时更容易触发。
+  use_cost_regulated_linear_velocity_scaling: true
+  cost_scaling_dist: 0.5  # m；估计障碍距离小于此值时减速，减小可缩小减速范围；不超过局部膨胀半径。
+  cost_scaling_gain: 1.0  # (0,1]；越小减速越强，1.0为原生默认。
+  inflation_cost_scaling_factor: 4.0  # 代价换算障碍距离所用系数，须与 nav2_common.yaml 局部 inflation_layer.cost_scaling_factor 一致。
+
+  # ── 终点接近与减速 ──
+  # 接近距离用 m，最低接近速度用 m/s。stateful 在 RPP 判断达到 XY 容差后保留到位状态。
+  # 剩余路径进入该距离（m）时开始降低接近速度。
+  approach_velocity_scaling_dist: 0.4
+  min_approach_linear_velocity: 0.05
+  stateful: true
+
+  # ── RPP 原地转向 ──
+  # RPP 用前视点判断路径转向。use_rotate_to_heading 与 allow_reversing 不可同时为 true。
+  # 转向速度和加速度与外层 Rotation Shim 共用运行时限值，并受速度平滑器约束。
+  use_rotate_to_heading: false
+  # RPP 原地对齐路径的触发角度（rad），0.5 约为 28.6°。
+  rotate_to_heading_min_angle: 0.785
+  rotate_to_heading_angular_vel: 0.9
+  max_angular_accel: 2.0
+
+  # ── 碰撞预测与坐标变换 ──
+  # 启用 RPP 碰撞预测后，预测时间还受前视点距离限制。
+  use_collision_detection: false
+  max_allowed_time_to_collision_up_to_carrot: 0.1
+  # TF 坐标变换的等待容差（s）。
+  transform_tolerance: 0.5

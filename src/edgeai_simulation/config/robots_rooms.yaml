@@ -1,0 +1,15 @@
+# Rooms fleet and Gazebo world poses; simple/competition shared-start missions also use this file.
+# Checked against all three layouts, including full padded-body rotation clearance.
+robot_count: 3
+mapping_robots: [robot1, robot2, robot3]
+search_robots: [robot1, robot2, robot3]
+rescue_robots: [robot1, robot2, robot3]
+robots:
+  - name: robot1
+    pose: [-1.25, -1.55, 0.01, 0.0, 0.0, 0.0]
+  - name: robot2
+    pose: [-1.25, -0.75, 0.01, 0.0, 0.0, 0.0]
+  - name: robot3
+    pose: [-2.05, -1.90, 0.01, 0.0, 0.0, 0.0]
+  - name: robot4
+    pose: [-0.35, -0.95, 0.01, 0.0, 0.0, 0.0]

@@ -13,7 +13,7 @@
 
 专题资料按需查阅，不承担逐次改动同步：
 
-- 建图与目标：[联合建图](joint-mapping.md)、[目标地图绑定](target-map-anchoring.md)。
+- 建图与目标：[联合建图与车队配置](fleet-task-coordination.md)、[目标地图绑定](target-map-anchoring.md)。
 - 调试：[运动测试](navigation-test-environment.md)、[控制器诊断](controller-diagnostics.md)、[性能](simulation-performance.md)。
 - Task 2B：[R1 推理与执行接口](r1-task2b.md)。
 - 比赛：[原始文档与要求](competition/)、[中期验收归档](history/README.md#中期验收)。

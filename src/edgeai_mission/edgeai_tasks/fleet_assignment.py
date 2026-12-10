@@ -2,7 +2,6 @@
 import math
 
 
-ROBOTS = ('robot1', 'robot2')
 DEFAULTS = dict(reservation_radius_m=.7, completion_hold_s=2.,
                 max_candidate_age_s=1.5, max_navigation_attempts=2,
                 failure_cooldown_s=10., max_retry_rounds=2,
@@ -39,7 +38,7 @@ class AssignmentPolicy:
     never reset: each cooldown unlocks one bounded retry round, then the
     neighborhood becomes exhausted for this task.
     """
-    def __init__(self, settings=None):
+    def __init__(self, settings=None, *, robots):
         self.c = dict(DEFAULTS, **(settings or {}))
         for key, value in self.c.items():
             if (key in DEFAULTS or key == 'history_match_radius_m') and (not math.isfinite(float(value)) or float(value) <= 0):
@@ -47,8 +46,8 @@ class AssignmentPolicy:
         for key in ('max_navigation_attempts', 'max_retry_rounds', 'max_candidate_arrivals'):
             if int(self.c[key]) != self.c[key]:
                 raise ValueError(key+' must be an integer')
-        self.history = {r: [] for r in ROBOTS}
-        self.arrivals = {r: [] for r in ROBOTS}
+        self.history = {robot: [] for robot in robots}
+        self.arrivals = {robot: [] for robot in robots}
 
     @property
     def radius(self):
@@ -114,7 +113,7 @@ class AssignmentPolicy:
             h['retry_after'] = wall+self.c['failure_cooldown_s']
         return h
 
-    def allocate(self, candidates, poses, reserved, wall, limit=None):
+    def allocate(self, candidates, poses, reserved, wall, limit=None, *, priority=None):
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
             raise ValueError('Assignment limit must be a positive integer')
         chosen = {}
@@ -123,7 +122,8 @@ class AssignmentPolicy:
                        for robot, pose in poses.items() if robot not in reserved
                        for goal in candidates.get(robot, [])
                        if self.eligibility(robot, goal, wall) == 'eligible'),
-                       key=lambda edge: edge[:4])
+                       key=lambda edge: edge[:4] if priority is None else
+                       (priority(edge[4], edge[0]), *edge[:4]))
         for _, robot, _, _, goal in edges:
             if robot in chosen or any(min(distance(goal, p), frontier_distance(goal, p)) < self.radius for p in occupied):
                 continue

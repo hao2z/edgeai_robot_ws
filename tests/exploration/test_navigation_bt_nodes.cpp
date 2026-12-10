@@ -1,3 +1,6 @@
+#include <fstream>
+#include <iterator>
+#include "recovery_history.hpp"
 #include <chrono>
 #include <thread>
 #include <atomic>
@@ -11,6 +14,8 @@
 #include "nav_msgs/msg/path.hpp"
 #include "tf2_ros/buffer.h"
 #include "std_msgs/msg/string.hpp"
+#include "nav2_msgs/action/navigate_to_pose.hpp"
+#include "rclcpp_action/rclcpp_action.hpp"
 
 class NavigationBT : public ::testing::Test
 {
@@ -24,8 +29,8 @@ protected:
     bb=BT::Blackboard::create();bb->set("node",node);bb->set("tf_buffer",tf);
     geometry_msgs::msg::PoseStamped goal;goal.header.frame_id="odom";goal.pose.position.x=3.;goal.pose.orientation.w=1.;bb->set("goal",goal);
     factory.registerFromPlugin(TEST_PLUGIN_PATH);
-    map_pub=node->create_publisher<nav2_msgs::msg::Costmap>("local_costmap/costmap_raw",1);
-    foot_pub=node->create_publisher<geometry_msgs::msg::PolygonStamped>("local_costmap/published_footprint",1);
+    map_pub=node->create_publisher<nav2_msgs::msg::Costmap>("recovery_costmap/costmap_raw",1);
+    foot_pub=node->create_publisher<geometry_msgs::msg::PolygonStamped>("recovery_costmap/published_footprint",1);
   }
   void TearDown() override
   {if(server_thread.joinable()){server_executor.cancel();server_thread.join();}}
@@ -83,7 +88,7 @@ protected:
     return state;
   }
   BT::Tree selector()
-  {return factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><SelectRecovery goal="{goal}" kind="{kind}" distance="{distance}" angle="{angle}"/></BehaviorTree></root>)",bb);}
+  {return factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><SelectRecovery max_distance="0.20" max_angle="0.60" distances="0.05;0.10" angles="0.20;0.35" occupied_distances="0.02;0.035;0.05;0.075;0.10;0.15;0.20" occupied_angles="0.10;0.20;0.35;0.50;0.60" goal="{goal}" kind="{kind}" distance="{distance}" angle="{angle}"/></BehaviorTree></root>)",bb);}
   rclcpp::Node::SharedPtr node;
   std::shared_ptr<tf2_ros::Buffer> tf;
   BT::Blackboard::Ptr bb;
@@ -105,13 +110,47 @@ TEST_F(NavigationBT, SelectsForwardWhenBackupSweepBlocked)
   EXPECT_EQ(bb->get<std::string>("kind"),"forward");EXPECT_GT(bb->get<double>("distance"),0.);
 }
 
+TEST_F(NavigationBT, TranslationWatchdogUsesRosTimeAndRefreshesOnMeasuredProgress)
+{
+  auto clock=node->get_clock()->get_clock_handle();
+  ASSERT_EQ(rcl_enable_ros_time_override(clock),RCL_RET_OK);
+  auto set_time=[&](double seconds) {
+    ASSERT_EQ(rcl_set_ros_time_override(clock,static_cast<int64_t>(seconds*1e9)),RCL_RET_OK);
+    publish();
+  };
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><RecoveryMotionProgress robot_frame="base_footprint" odom_frame="odom" timeout_s="1.5" distance_m="0.005"><Sleep msec="100000"/></RecoveryMotionProgress></BehaviorTree></root>)",bb);
+  set_time(100.); EXPECT_EQ(tree.tickOnce(),BT::NodeStatus::RUNNING);
+  set_time(101.); EXPECT_EQ(tree.tickOnce(),BT::NodeStatus::RUNNING);
+  robot_x+=.006;
+  set_time(101.4); EXPECT_EQ(tree.tickOnce(),BT::NodeStatus::RUNNING);
+  set_time(102.8); EXPECT_EQ(tree.tickOnce(),BT::NodeStatus::RUNNING);
+  set_time(103.); EXPECT_EQ(tree.tickOnce(),BT::NodeStatus::FAILURE);
+  // A new attempt starts with a fresh progress budget.
+  set_time(104.); EXPECT_EQ(tree.tickOnce(),BT::NodeStatus::RUNNING);
+  tree.haltTree();
+}
+
+TEST_F(NavigationBT, TranslationWatchdogPreservesSuccessAndDoesNotTreatMissingTfAsImmobility)
+{
+  auto clock=node->get_clock()->get_clock_handle();
+  ASSERT_EQ(rcl_enable_ros_time_override(clock),RCL_RET_OK);
+  ASSERT_EQ(rcl_set_ros_time_override(clock,100000000000),RCL_RET_OK);
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><RecoveryMotionProgress robot_frame="missing_robot" odom_frame="odom" timeout_s="1.5" distance_m="0.005"><Sleep msec="100000"/></RecoveryMotionProgress></BehaviorTree></root>)",bb);
+  EXPECT_EQ(tree.tickOnce(),BT::NodeStatus::RUNNING);
+  ASSERT_EQ(rcl_set_ros_time_override(clock,103000000000),RCL_RET_OK);
+  EXPECT_EQ(tree.tickOnce(),BT::NodeStatus::RUNNING);
+  tree.haltTree();
+  auto success=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><RecoveryMotionProgress robot_frame="base_footprint" odom_frame="odom" timeout_s="1.5" distance_m="0.005"><AlwaysSuccess/></RecoveryMotionProgress></BehaviorTree></root>)",bb);
+  publish(); EXPECT_EQ(success.tickOnce(),BT::NodeStatus::SUCCESS);
+}
+
 TEST_F(NavigationBT, GloballyOccupiedStartCanSelectTwentyCentimetresOnClearLocalSweep)
 {
   bb->set<uint16_t>("planner_error",205);
   factory.registerSimpleAction("RequireLongMotion",[this](BT::TreeNode &){
     return bb->get<double>("distance") > .10 ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
   });
-  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><RetryUntilSuccessful num_attempts="8"><Sequence><SelectRecovery goal="{goal}" planner_error="{planner_error}" kind="{kind}" distance="{distance}" angle="{angle}"/><RequireLongMotion/></Sequence></RetryUntilSuccessful></BehaviorTree></root>)",bb);
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><RetryUntilSuccessful num_attempts="8"><Sequence><SelectRecovery max_distance="0.20" max_angle="0.60" distances="0.05;0.10" angles="0.20;0.35" occupied_distances="0.02;0.035;0.05;0.075;0.10;0.15;0.20" occupied_angles="0.10;0.20;0.35;0.50;0.60" goal="{goal}" planner_error="{planner_error}" kind="{kind}" distance="{distance}" angle="{angle}"/><RequireLongMotion/></Sequence></RetryUntilSuccessful></BehaviorTree></root>)",bb);
   ASSERT_EQ(run(tree),BT::NodeStatus::SUCCESS);
   EXPECT_EQ(bb->get<std::string>("kind"),"forward");
   EXPECT_DOUBLE_EQ(bb->get<double>("distance"),.20);
@@ -124,34 +163,59 @@ TEST_F(NavigationBT, RejectedRecoveryTriesAnotherMotionWithoutWaiting)
     attempts.push_back({bb->get<std::string>("kind"),bb->get<double>("distance")});
     return attempts.size()==1 ? BT::NodeStatus::FAILURE : BT::NodeStatus::SUCCESS;
   });
-  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><RetryUntilSuccessful num_attempts="8"><Sequence><SelectRecovery goal="{goal}" kind="{kind}" distance="{distance}" angle="{angle}"/><TestRecovery/></Sequence></RetryUntilSuccessful></BehaviorTree></root>)",bb);
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><RetryUntilSuccessful num_attempts="8"><Sequence><SelectRecovery max_distance="0.20" max_angle="0.60" distances="0.05;0.10" angles="0.20;0.35" occupied_distances="0.02;0.035;0.05;0.075;0.10;0.15;0.20" occupied_angles="0.10;0.20;0.35;0.50;0.60" goal="{goal}" kind="{kind}" distance="{distance}" angle="{angle}"/><TestRecovery/></Sequence></RetryUntilSuccessful></BehaviorTree></root>)",bb);
   ASSERT_EQ(run(tree),BT::NodeStatus::SUCCESS);
   ASSERT_EQ(attempts.size(),2u);EXPECT_NE(attempts[0],attempts[1]);
+  // Failure at the larger amplitude must leave the shorter same-direction exit available.
+  EXPECT_EQ(attempts[0].first,"forward");EXPECT_EQ(attempts[1].first,"forward");
+  EXPECT_GT(attempts[0].second,attempts[1].second);
 }
 
 TEST_F(NavigationBT, AllRejectedRecoveriesTerminateWithBoundedAttempts)
 {
   size_t attempts=0;
   factory.registerSimpleAction("RejectRecovery",[&](BT::TreeNode &){++attempts;return BT::NodeStatus::FAILURE;});
-  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><RetryUntilSuccessful num_attempts="8"><Sequence><SelectRecovery goal="{goal}" kind="{kind}" distance="{distance}" angle="{angle}"/><RejectRecovery/></Sequence></RetryUntilSuccessful></BehaviorTree></root>)",bb);
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><RetryRecovery num_attempts="30" exhausted="{exhausted}"><Sequence><SelectRecovery max_distance="0.20" max_angle="0.60" distances="0.05;0.10" angles="0.20;0.35" occupied_distances="0.02;0.035;0.05;0.075;0.10;0.15;0.20" occupied_angles="0.10;0.20;0.35;0.50;0.60" goal="{goal}" exhausted="{exhausted}" kind="{kind}" distance="{distance}" angle="{angle}"/><RejectRecovery/></Sequence></RetryRecovery></BehaviorTree></root>)",bb);
   ASSERT_EQ(run(tree),BT::NodeStatus::FAILURE);
-  EXPECT_GT(attempts,1u);EXPECT_LE(attempts,8u);
+  EXPECT_EQ(attempts,2u);
 }
 TEST_F(NavigationBT, StaleDataCannotAuthorizeMotion)
 {
   auto tree=selector();EXPECT_EQ(run(tree,true),BT::NodeStatus::FAILURE);
 }
+TEST_F(NavigationBT, SelfYieldReadsOwnedFleetNamesAndChecksMultiplePeers)
+{
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><SelectRecovery max_distance="0.20" max_angle="0.60" distances="0.05;0.10" angles="0.20;0.35" occupied_distances="0.02;0.035;0.05;0.075;0.10;0.15;0.20" occupied_angles="0.10;0.20;0.35;0.50;0.60" self_yield_only="true" goal="{goal}" kind="{kind}" distance="{distance}" angle="{angle}"/></BehaviorTree></root>)",bb);
+  const std::vector<std::string> peers={
+    "unavailable_peer_with_long_namespace", "nearby_peer_with_long_namespace",
+    "another_peer_with_long_namespace"};
+  node->set_parameter(rclcpp::Parameter("recovery_robot_names",peers));
+  for(size_t i=1;i<peers.size();++i){
+    geometry_msgs::msg::TransformStamped transform;
+    transform.header.frame_id="odom";
+    transform.child_frame_id=peers[i]+"/base_footprint";
+    transform.header.stamp=node->now();
+    transform.transform.translation.x=1.5;
+    transform.transform.translation.y=2.+.1*i;
+    transform.transform.rotation.w=1.;
+    tf->setTransform(transform,"test",false);
+  }
+  ASSERT_EQ(run(tree),BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(bb->get<std::string>("kind"),"forward");
+  EXPECT_GT(bb->get<double>("distance"),0.);
+}
 TEST_F(NavigationBT, OccupiedStartCannotAuthorizeMotion)
 {
   auto tree=selector();EXPECT_EQ(run(tree,false,true),BT::NodeStatus::FAILURE);
 }
-TEST_F(NavigationBT, RecoveryHistorySurvivesTenCentimetreTranslation)
+TEST_F(NavigationBT, RecoveryProgressUsesMeasuredPoseRatherThanActionSuccess)
 {
-  auto tree=selector();ASSERT_EQ(run(tree),BT::NodeStatus::SUCCESS);
-  const auto first_kind=bb->get<std::string>("kind");const auto first_distance=bb->get<double>("distance");
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><SelectRecovery max_distance="0.20" max_angle="0.60" distances="0.05;0.10" angles="0.20;0.35" occupied_distances="0.02;0.035;0.05;0.075;0.10;0.15;0.20" occupied_angles="0.10;0.20;0.35;0.50;0.60" goal="{goal}" made_progress="{progress}" kind="{kind}" distance="{distance}" angle="{angle}"/></BehaviorTree></root>)",bb);
+  ASSERT_EQ(run(tree),BT::NodeStatus::SUCCESS);
+  EXPECT_FALSE(bb->get<bool>("progress"));
   tree.haltTree();robot_x=2.1;
   ASSERT_EQ(run(tree),BT::NodeStatus::SUCCESS);
-  EXPECT_TRUE(bb->get<std::string>("kind")!=first_kind || bb->get<double>("distance")!=first_distance);
+  EXPECT_TRUE(bb->get<bool>("progress"));
 }
 TEST_F(NavigationBT, NewRppProgressEpochResetsHistory)
 {
@@ -173,7 +237,7 @@ TEST_F(NavigationBT, NewRppProgressEpochResetsHistory)
 }
 TEST_F(NavigationBT, PaddingOnlyOccupancySelectsDedicatedSignedExit)
 {
-  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><SelectRecovery goal="{goal}" actual_footprint="[[0.1125,0.165],[-0.3125,0.165],[-0.3125,-0.165],[0.1125,-0.165]]" kind="{kind}" distance="{distance}" angle="{angle}"/></BehaviorTree></root>)",bb);
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><SelectRecovery max_distance="0.20" max_angle="0.60" distances="0.05;0.10" angles="0.20;0.35" occupied_distances="0.02;0.035;0.05;0.075;0.10;0.15;0.20" occupied_angles="0.10;0.20;0.35;0.50;0.60" goal="{goal}" actual_footprint="[[0.1125,0.165],[-0.3125,0.165],[-0.3125,-0.165],[0.1125,-0.165]]" kind="{kind}" distance="{distance}" angle="{angle}"/></BehaviorTree></root>)",bb);
   BT::NodeStatus result=BT::NodeStatus::RUNNING;
   for(int i=0;i<100 && result==BT::NodeStatus::RUNNING;++i){
     const auto now=node->now();geometry_msgs::msg::TransformStamped t;
@@ -196,7 +260,7 @@ TEST_F(NavigationBT, PaddingOnlyOccupancySelectsDedicatedSignedExit)
 }
 TEST_F(NavigationBT, ActualBodyOccupancySelectsDedicatedSignedExit)
 {
-  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><SelectRecovery goal="{goal}" actual_footprint="[[0.1125,0.165],[-0.3125,0.165],[-0.3125,-0.165],[0.1125,-0.165]]" kind="{kind}" distance="{distance}" angle="{angle}"/></BehaviorTree></root>)",bb);
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><SelectRecovery max_distance="0.20" max_angle="0.60" distances="0.05;0.10" angles="0.20;0.35" occupied_distances="0.02;0.035;0.05;0.075;0.10;0.15;0.20" occupied_angles="0.10;0.20;0.35;0.50;0.60" goal="{goal}" actual_footprint="[[0.1125,0.165],[-0.3125,0.165],[-0.3125,-0.165],[0.1125,-0.165]]" kind="{kind}" distance="{distance}" angle="{angle}"/></BehaviorTree></root>)",bb);
   BT::NodeStatus result=BT::NodeStatus::RUNNING;
   for(int i=0;i<100 && result==BT::NodeStatus::RUNNING;++i){
     const auto now=node->now();geometry_msgs::msg::TransformStamped t;
@@ -249,4 +313,125 @@ TEST_F(NavigationBT, PlannerErrorCodeMatchesNativeUint16Port)
   auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><PlannerStartOccupied error_code="{code}"/></BehaviorTree></root>)",bb);
   EXPECT_EQ(tree.tickOnce(),BT::NodeStatus::SUCCESS);bb->set<uint16_t>("code",208);
   EXPECT_EQ(tree.tickOnce(),BT::NodeStatus::FAILURE);
+}
+
+TEST_F(NavigationBT, MissingOptionalPeerServiceDoesNotPreventTreeLoadingOrLocalRecovery)
+{
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><Fallback>
+    <OptionalPeerAction server_name="/missing_robot/navigation/check_peer_blockage" goal="{goal}" connect_timeout_s="0.05"/>
+    <AlwaysSuccess/>
+  </Fallback></BehaviorTree></root>)",bb);
+  EXPECT_EQ(run(tree),BT::NodeStatus::SUCCESS);
+}
+
+TEST_F(NavigationBT, OptionalPeerActionCanRecoverWhenServiceReturns)
+{
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main">
+    <OptionalPeerAction server_name="/test_peer_check" goal="{goal}" connect_timeout_s="0.05"/>
+  </BehaviorTree></root>)",bb);
+  EXPECT_EQ(run(tree),BT::NodeStatus::FAILURE);
+  using Action=nav2_msgs::action::NavigateToPose;
+  using Handle=rclcpp_action::ServerGoalHandle<Action>;
+  server=rclcpp::Node::make_shared("optional_peer_test_server");
+  auto action=rclcpp_action::create_server<Action>(server,"/test_peer_check",
+    [](const rclcpp_action::GoalUUID &,std::shared_ptr<const Action::Goal>){
+      return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;},
+    [](std::shared_ptr<Handle>){return rclcpp_action::CancelResponse::ACCEPT;},
+    [](std::shared_ptr<Handle> handle){handle->succeed(std::make_shared<Action::Result>());});
+  server_executor.add_node(server);server_thread=std::thread([this]{server_executor.spin();});
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  tree.haltTree();
+  EXPECT_EQ(run(tree),BT::NodeStatus::SUCCESS);
+}
+
+TEST_F(NavigationBT, BusyOptionalPeerFallsBackWithoutRetryingWholeNavigation)
+{
+  using Action=nav2_msgs::action::NavigateToPose;
+  using Handle=rclcpp_action::ServerGoalHandle<Action>;
+  server=rclcpp::Node::make_shared("busy_peer_test_server");
+  auto action=rclcpp_action::create_server<Action>(server,"/busy_peer_check",
+    [](const rclcpp_action::GoalUUID &,std::shared_ptr<const Action::Goal>){
+      return rclcpp_action::GoalResponse::REJECT;},
+    [](std::shared_ptr<Handle>){return rclcpp_action::CancelResponse::ACCEPT;},
+    [](std::shared_ptr<Handle>){});
+  server_executor.add_node(server);server_thread=std::thread([this]{server_executor.spin();});
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><Fallback>
+    <OptionalPeerAction server_name="/busy_peer_check" goal="{goal}"/>
+    <AlwaysSuccess/>
+  </Fallback></BehaviorTree></root>)",bb);
+  EXPECT_EQ(run(tree),BT::NodeStatus::SUCCESS);
+}
+
+// Exercise the actual shared XML check, including repeated motion after a 205.
+TEST_F(NavigationBT, RecoveryUsesPlannerStartResultInsteadOfMotionSuccess)
+{
+  std::ifstream source(TEST_RECOVERY_TREE);
+  const std::string xml((std::istreambuf_iterator<char>(source)), {});
+  const auto begin = xml.find("<BehaviorTree ID=\"RecoveryStartCheck\">");
+  ASSERT_NE(begin, std::string::npos);
+  const auto end = xml.find("</BehaviorTree>", begin);
+  ASSERT_NE(end, std::string::npos);
+  uint16_t result = 205;
+  int remaining_occupied = 0, motions = 0, probes = 0;
+  factory.registerSimpleAction("ComputePathToPose", [&](BT::TreeNode & action) {
+    ++probes;
+    const uint16_t code = remaining_occupied-- > 0 ? 205 : result;
+    action.setOutput("error_code_id", code);
+    return code == 0 ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+  }, {BT::InputPort<geometry_msgs::msg::PoseStamped>("goal"),
+    BT::InputPort<std::string>("planner_id"), BT::OutputPort<nav_msgs::msg::Path>("path"),
+    BT::OutputPort<uint16_t>("error_code_id")});
+  factory.registerSimpleAction("MoveRecovery", [&](BT::TreeNode &) {
+    ++motions; return BT::NodeStatus::SUCCESS;
+  });
+  factory.registerBehaviorTreeFromText("<root BTCPP_format=\"4\">" +
+    xml.substr(begin, end + std::string("</BehaviorTree>").size() - begin) + "</root>");
+  bb->set("selected_planner", std::string("GridBasedFrontier"));
+  const std::string caller = R"(<root BTCPP_format="4"><BehaviorTree ID="Main">
+    <RetryUntilSuccessful num_attempts="3"><Sequence><MoveRecovery/>
+      <SubTree ID="RecoveryStartCheck" _autoremap="true"/>
+    </Sequence></RetryUntilSuccessful></BehaviorTree></root>)";
+  // Successful movements cannot hide a persistent occupied start.
+  auto tree = factory.createTreeFromText(caller, bb);
+  EXPECT_EQ(run(tree), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(motions, 3); EXPECT_EQ(probes, 3);
+  // Continue recovering until the global planner actually accepts the start.
+  motions = probes = 0; result = 0; remaining_occupied = 2;
+  tree = factory.createTreeFromText(caller, bb);
+  EXPECT_EQ(run(tree), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(motions, 3); EXPECT_EQ(probes, 3);
+  // An unreachable goal is handed back to navigation, not treated as occupancy.
+  motions = probes = 0; result = 208; remaining_occupied = 0;
+  tree = factory.createTreeFromText(caller, bb);
+  EXPECT_EQ(run(tree), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(motions, 1); EXPECT_EQ(probes, 1);
+}
+
+TEST_F(NavigationBT, OccupiedRecoveryCanContinueAfterMeasuredProgressWithoutForgettingOldPose)
+{
+  edgeai_navigation::RecoveryHistory history;
+  const edgeai_navigation::RecoveryPose start{1., 2., 0.};
+  const edgeai_navigation::RecoveryMotion motion{"forward", .05};
+  history.add(start, motion);
+  EXPECT_TRUE(history.tried({1.01,2.,0.}, motion, .03));
+  EXPECT_FALSE(history.tried({1.05,2.,0.}, motion, .03));
+  EXPECT_TRUE(history.tried(start, motion, .03));
+}
+
+TEST_F(NavigationBT, RecoveryProgressRefreshesBudgetButNoProgressTerminates)
+{
+  int calls = 0;
+  bool progress = true;
+  factory.registerSimpleAction("AttemptRecovery", [&](BT::TreeNode &) {
+    bb->set("progress", progress); bb->set("exhausted", false);
+    return ++calls == 5 ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+  });
+  const std::string xml = R"(<root BTCPP_format="4"><BehaviorTree ID="Main">
+    <RetryRecovery num_attempts="2" exhausted="{exhausted}" made_progress="{progress}">
+      <AttemptRecovery/>
+    </RetryRecovery></BehaviorTree></root>)";
+  auto tree = factory.createTreeFromText(xml,bb);
+  EXPECT_EQ(run(tree),BT::NodeStatus::SUCCESS); EXPECT_EQ(calls,5);
+  calls=0; progress=false;tree=factory.createTreeFromText(xml,bb);
+  EXPECT_EQ(run(tree),BT::NodeStatus::FAILURE); EXPECT_EQ(calls,2);
 }

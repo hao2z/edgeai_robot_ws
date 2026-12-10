@@ -2,9 +2,10 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'src/edgeai_mission'))
-from edgeai_tasks.exploration import AssignmentPolicy, candidate_snapshot, shared_frontiers
+from edgeai_tasks.exploration import AssignmentPolicy, ExplorationUnits, candidate_snapshot, shared_frontiers
 
 
 def point(x, y=0.):
@@ -12,8 +13,73 @@ def point(x, y=0.):
 
 
 class AssignmentTests(unittest.TestCase):
+    def test_delayed_authority_refresh_keeps_three_robot_assignments(self):
+        units = ExplorationUnits.__new__(ExplorationUnits)
+        units.robots = ('robot1', 'robot2', 'robot3')
+        units.fatal_reason = None
+        units.deadline = float('inf')
+        units.now_ns = lambda: 0
+        units.node = Mock(stop_requested=False)
+        units.settings = dict(authority_max_age_s=2.)
+        units.expected = dict.fromkeys(units.robots, 1)
+        units.states = {r: dict(command_sequence=1, mode='MANUAL', explorer_paused=True,
+                               phase='ACTIVE') for r in units.robots}
+        units.state_received = dict.fromkeys(units.robots, 0.)
+        units.event = Mock()
+        units._fresh_state = lambda robot: robot != 'robot3'
+        units._wait = Mock()
+        units.pending = dict(robot3=dict(record=dict(state='ACTIVE')))
+        units.states['robot3']['command_sequence'] = 0  # Old cached state is inconclusive.
+        units.check_owner()
+        units.check_owner()
+        units._wait.assert_not_called()
+        self.assertIn('robot3', units.pending)
+        units.event.assert_called_once_with('AUTHORITY_AVAILABILITY',
+                                            unavailable=['robot3'], recovered=[])
+        units._fresh_state = lambda robot: True
+        units.states['robot3']['command_sequence'] = 1
+        units.check_owner()
+        units.event.assert_called_with('AUTHORITY_AVAILABILITY',
+                                       unavailable=[], recovered=['robot3'])
+        units.states['robot3']['command_sequence'] = 2
+        units.fail = Mock(side_effect=RuntimeError('ownership changed'))
+        with self.assertRaisesRegex(RuntimeError, 'ownership changed'):
+            units.check_owner()
+        units.fail.assert_called_once()
+
+    def test_stale_idle_robot_does_not_receive_a_new_frontier(self):
+        units = ExplorationUnits.__new__(ExplorationUnits)
+        units.robots = ('robot1', 'robot2', 'robot3')
+        units.check_owner = Mock()
+        units._fresh_state = lambda robot: robot != 'robot3'
+        units.snapshots = lambda: dict.fromkeys(units.robots, [point(1)])
+        units.pending = {}
+        units.now_ns = lambda: 10
+        units.settle_until = {}
+        units.states = {r: dict(phase='IDLE') for r in units.robots}
+        units.nav = {r: Mock() for r in units.robots}
+        units.pose = Mock(return_value=point(0))
+        units.policy = Mock()
+        units.policy.allocate.return_value = {}
+        units._report = Mock()
+        units.dispatch()
+        self.assertEqual(set(units.policy.allocate.call_args.args[1]), {'robot1', 'robot2'})
+
+    def test_third_robot_can_receive_frontier_and_track_its_own_attempts(self):
+        robots = ('robot1', 'robot2', 'robot3')
+        policy = AssignmentPolicy(dict(max_navigation_attempts=1), robots=robots)
+        goal = point(2)
+        poses = dict(robot1=point(0), robot2=point(1), robot3=point(2))
+        candidates = {robot: [goal] for robot in robots}
+        self.assertEqual(policy.allocate(candidates, poses, {}, 0.), {'robot3': goal})
+        policy.failed('robot3', goal, 0., 'no path')
+        self.assertEqual(policy.eligibility('robot3', goal, 0.), 'suppressed')
+        self.assertEqual(policy.eligibility('robot2', goal, 0.), 'eligible')
+        policy.reached('robot3', goal, 1.)
+        self.assertEqual(len(policy.arrivals['robot3']), 1)
+
     def test_frontier_planning_failure_switches_approach_before_cooldown(self):
-        policy = AssignmentPolicy(dict(max_navigation_attempts=1, max_retry_rounds=2))
+        policy = AssignmentPolicy(dict(max_navigation_attempts=1, max_retry_rounds=2), robots=('robot1','robot2'))
         goal = dict(point(1), frontier_anchor=point(1), approaches=[point(1), point(1.05), point(1.3)])
         payload = dict(frame_id='map', available=True, stamp_ns=1, candidates=[goal])
         goal, = candidate_snapshot(payload, 1, 1.)
@@ -29,7 +95,7 @@ class AssignmentTests(unittest.TestCase):
         self.assertEqual(policy.frontier_goal('robot2', goal), goal)
 
     def test_rescue_minimizes_longest_approach_and_keeps_targets_distinct(self):
-        policy = AssignmentPolicy(dict(max_navigation_attempts=1))
+        policy = AssignmentPolicy(dict(max_navigation_attempts=1), robots=('robot1','robot2'))
         near, far = dict(point(1), target_id=1), dict(point(-2), target_id=2)
         poses = dict(robot1=point(0), robot2=point(3))
         candidates = {robot: [near, far] for robot in poses}
@@ -41,19 +107,19 @@ class AssignmentTests(unittest.TestCase):
                          dict(robot1=near, robot2=far))
 
     def test_history_spacing_is_independent_of_concurrent_reservations(self):
-        p=AssignmentPolicy(dict(history_match_radius_m=.1,max_navigation_attempts=1))
+        p=AssignmentPolicy(dict(history_match_radius_m=.1,max_navigation_attempts=1), robots=('robot1','robot2'))
         p.failed('robot1',point(1),0.,'blocked')
         self.assertEqual(p.eligibility('robot1',point(1.05),1.),'suppressed')
         self.assertEqual(p.eligibility('robot1',point(1.2),1.),'eligible')
         self.assertEqual(p.allocate(dict(robot1=[point(1.2)]),dict(robot1=point(0)),
                                     dict(robot2=point(1)),1.),{})
         for radius in (0.,float('nan'),-1.):
-            with self.assertRaises(ValueError):AssignmentPolicy(dict(history_match_radius_m=radius))
+            with self.assertRaises(ValueError):AssignmentPolicy(dict(history_match_radius_m=radius), robots=('robot1','robot2'))
 
     def test_single_task_uses_same_nearest_rule_and_switches_robot_after_failure(self):
         from edgeai_tasks.fleet_assignment import AssignmentPolicy as SharedPolicy
         self.assertIs(SharedPolicy, AssignmentPolicy)
-        policy = SharedPolicy(dict(max_navigation_attempts=1, reservation_radius_m=.15))
+        policy = SharedPolicy(dict(max_navigation_attempts=1, reservation_radius_m=.15),robots=('robot1','robot2'))
         candidates = dict(robot1=[point(2)], robot2=[point(2)])
         poses = dict(robot1=point(1), robot2=point(4))
         self.assertEqual(policy.allocate(candidates, poses, {}, 0., limit=1),dict(robot1=point(2)))
@@ -62,7 +128,7 @@ class AssignmentTests(unittest.TestCase):
         self.assertEqual(policy.history['robot1'][0]['attempts'],1)
 
     def test_two_distinct_nearest_goals_and_deterministic_ties(self):
-        p = AssignmentPolicy()
+        p = AssignmentPolicy(robots=('robot1','robot2'))
         candidates = {r: [point(1), point(4)] for r in ('robot1', 'robot2')}
         poses = dict(robot1=point(0), robot2=point(5))
         self.assertEqual(p.allocate(candidates, poses, {}, 0),
@@ -74,24 +140,24 @@ class AssignmentTests(unittest.TestCase):
         self.assertEqual(a, p.allocate({r: list(reversed(v)) for r, v in candidates.items()}, poses, {}, 0))
 
     def test_active_and_sending_reservations_win_over_nearer_free_robot(self):
-        p = AssignmentPolicy()
+        p = AssignmentPolicy(robots=('robot1','robot2'))
         candidates = dict(robot1=[point(1)], robot2=[point(1.1), point(10)])
         chosen = p.allocate(candidates, dict(robot1=point(0), robot2=point(1)),
                             dict(robot1=point(1)), 0)
         self.assertEqual(chosen, dict(robot2=point(10)))
 
     def test_no_geographic_partition_and_configured_endpoint_separation(self):
-        p = AssignmentPolicy(dict(reservation_radius_m=.2))
+        p = AssignmentPolicy(dict(reservation_radius_m=.2), robots=('robot1','robot2'))
         chosen = p.allocate(dict(robot1=[point(10)], robot2=[point(10.3)]),
                             dict(robot1=point(0), robot2=point(11)), {}, 0)
         self.assertEqual(len(chosen), 2)
-        p = AssignmentPolicy(dict(reservation_radius_m=1.))
+        p = AssignmentPolicy(dict(reservation_radius_m=1.), robots=('robot1','robot2'))
         chosen = p.allocate(dict(robot2=[point(10.3), point(15)]),
                             dict(robot2=point(11)), dict(robot1=point(10)), 0)
         self.assertEqual(chosen['robot2'], point(15))
 
     def test_neighborhood_failures_persist_and_are_per_robot(self):
-        p = AssignmentPolicy(dict(failure_cooldown_s=10.))
+        p = AssignmentPolicy(dict(failure_cooldown_s=10.), robots=('robot1','robot2'))
         p.failed('robot1', point(1), 0, 'aborted')
         self.assertEqual(p.eligibility('robot1', point(1.2), 1), 'eligible')
         p.failed('robot1', point(1.2), 1, 'rejected')
@@ -105,7 +171,7 @@ class AssignmentTests(unittest.TestCase):
         self.assertEqual(p.allocate(dict(robot1=[point(1.1)]), dict(robot1=point(0)), {}, 10000), {})
 
     def test_suppression_does_not_block_distinct_farther_candidate(self):
-        p = AssignmentPolicy()
+        p = AssignmentPolicy(robots=('robot1','robot2'))
         for _ in range(2):
             p.failed('robot1', point(1), 0, 'failed')
         chosen = p.allocate(dict(robot1=[point(1), point(8)]), dict(robot1=point(0)), {}, 1)
@@ -115,10 +181,10 @@ class AssignmentTests(unittest.TestCase):
         for settings in (dict(reservation_radius_m=0), dict(max_retry_rounds=1.5),
                          dict(failure_cooldown_s=float('nan'))):
             with self.assertRaises(ValueError):
-                AssignmentPolicy(settings)
+                AssignmentPolicy(settings, robots=('robot1','robot2'))
 
     def test_arrival_waits_for_map_update_and_bounds_repeated_endpoints(self):
-        p = AssignmentPolicy(dict(arrival_cooldown_s=3., max_candidate_arrivals=2))
+        p = AssignmentPolicy(dict(arrival_cooldown_s=3., max_candidate_arrivals=2), robots=('robot1','robot2'))
         p.reached('robot1', point(1), 0.)
         self.assertEqual(p.eligibility('robot1', point(1.1), 1.), 'suppressed')
         self.assertEqual(p.eligibility('robot2', point(1.1), 1.), 'eligible')
@@ -136,7 +202,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_idle_car_can_take_other_exporters_goal_with_independent_retry_history(self):
         pool=shared_frontiers(dict(robot1=[],robot2=[point(2)]))
-        p=AssignmentPolicy(dict(max_navigation_attempts=1))
+        p=AssignmentPolicy(dict(max_navigation_attempts=1), robots=('robot1','robot2'))
         poses=dict(robot1=point(1),robot2=point(5))
         offers={r:pool for r in poses}
         self.assertEqual(p.allocate(offers,poses,{},0.),dict(robot1=point(2)))

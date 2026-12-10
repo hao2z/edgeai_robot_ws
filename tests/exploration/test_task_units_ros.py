@@ -38,7 +38,7 @@ class TaskUnitsROS(unittest.TestCase):
                 d=Path(temporary)
                 settings=yaml.safe_load((ROOT/'src/edgeai_mission/config/single_rescue.yaml').read_text())
                 settings.update(goal_source='map_pose',target_id=1,map_pose=[1.4 if retry else 1.,2.,0.],
-                    dwell_s=.2,alignment_enabled=correction,wall_timeout_s=25.,approach_selection=dict(enabled=False))
+                    dwell_s=.2,alignment_enabled=correction,execution_timeout_s=25.,approach_selection=dict(enabled=False))
                 if find_targets:
                     settings.update(goal_source='detected_target',search_enabled=True,search_max_positions=3,search_timeout_s=15.,search_frustum=dict(enabled=False))
                     fake.search_target_id=2;fake.search_target_type='cooperative';fake.search_discover_at=1
@@ -55,13 +55,13 @@ class TaskUnitsROS(unittest.TestCase):
                     fake.create_timer(.05,lambda:registry_pub.publish(String(data=fake.search_file.read_text())) if fake.search_file.exists() else None)
                 (d/'rescue-config.yaml').write_text(yaml.safe_dump(settings))
                 task='find_targets' if find_targets else 'single_rescue'
-                c=dict(required_targets=[dict(id=1,type='normal'),dict(id=2,type='cooperative')],directory=str(d),project_root=str(ROOT),wall_timeout_s=30.,
+                c=dict(required_targets=[dict(id=1,type='normal'),dict(id=2,type='cooperative')],directory=str(d),project_root=str(ROOT),execution_timeout_s=30.,
                     unit_worker_script=str(ROOT/'src/edgeai_mission/scripts/task_units.py'),
                     task_trees={task:str(ROOT/'src/edgeai_mission/config/tasks'/('find_targets.xml' if find_targets else 'fleet_rescue.xml'))})
                 from edgeai_tasks.mission_fleet import fleet_layout
                 from edgeai_nav.fleet_config import namespaced_config
                 from navigation_config import load_navigation
-                c['fleet']=fleet_layout(False,False,[0.,-.6,0.])
+                c['fleet']=fleet_layout(False,(dict(robot1=[0.,0.,0.],robot2=[0.0, -0.6, 0.0]) if (False) or (False) else dict(robot1=[0.,0.,0.])),(list(dict(robot1=[0.,0.,0.],robot2=[0.0, -0.6, 0.0]) if (False) or (False) else dict(robot1=[0.,0.,0.]))[:2 if False else 1]))
                 nav=namespaced_config(load_navigation(ROOT/'src/edgeai_navigation/config','rpp'),'robot1')
                 (d/'nav2-runtime.yaml').write_text(yaml.safe_dump(nav))
                 config=d/'config.json';config.write_text(json.dumps(c))
