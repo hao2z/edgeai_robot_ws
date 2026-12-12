@@ -10,7 +10,7 @@ import unittest
 import rclpy
 from rclpy.action import ActionClient
 from ament_index_python.packages import get_package_prefix
-from edgeai_mission.action import ExecuteTask
+from edgeai_interfaces.action import ExecuteTask
 from rosgraph_msgs.msg import Clock
 
 ROOT=Path(__file__).resolve().parents[2]

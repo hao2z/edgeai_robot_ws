@@ -6,7 +6,7 @@ import time
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stage', choices=('status', 'mapping', 'target_search', 'rescue', 'task2b'))
+    parser.add_argument('stage', choices=('status', 'restart', 'mapping', 'target_search', 'rescue', 'task2b'))
     parser.add_argument('--session', required=True)
     args = parser.parse_args()
     import rclpy
@@ -32,6 +32,12 @@ def main():
         finally:
             node.destroy_client(client)
     try:
+        if args.stage == 'restart':
+            status=json.loads(call('/mission/control/runtime_status'))
+            if status['session']!=args.session:
+                raise RuntimeError('Active supervisor belongs to another session')
+            print(json.dumps(dict(accepted=True,message=call('/mission/control/restart'))))
+            return 0
         status = json.loads(call('/mission/control/status'))
         if status['session'] != args.session:
             raise RuntimeError('Active coordinator belongs to another session')

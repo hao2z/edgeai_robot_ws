@@ -6,7 +6,8 @@ import json
 import math
 import time
 
-from edgeai_tasks.localization_runtime import LocalizationRuntime
+from edgeai_mapping.localization_runtime import LocalizationRuntime
+from edgeai_tasks.single_rescue import live_graph_registry
 
 
 class CooperativeRescue(LocalizationRuntime):
@@ -21,7 +22,8 @@ class CooperativeRescue(LocalizationRuntime):
         if getattr(self,'static_test',False):return False
         # Once the navigation map is frozen, AMCL errors can project a valid
         # camera detection to the wrong spot. Keep the target from that map.
-        if not self.c.get('update_target_during_rescue',False):
+        continuous = self.c.get('continuous_mapping', False)
+        if self.target.get('virtual') or (not continuous and not self.c.get('update_target_during_rescue', False)):
             self.target_ready=True
             return False
         wall=time.monotonic()
@@ -33,7 +35,11 @@ class CooperativeRescue(LocalizationRuntime):
             registry=json.loads(path.read_text())
             if registry.get('frame_id')!='map':raise ValueError('Target registry frame is not map')
             expected=getattr(self,'targets',{}).get('map_binding',{})
-            if expected.get('finalized'):
+            if continuous:
+                expected = getattr(self, 'target_graph_binding', None) or expected
+                if not live_graph_registry(registry, expected):
+                    raise ValueError('Target registry is outside the current live SLAM graph')
+            elif expected.get('finalized'):
                 binding=registry.get('map_binding',{})
                 if (binding.get('epoch')!=expected.get('epoch') or binding.get('mode')!='fixed_map'
                     or not binding.get('finalized')):raise ValueError('Target registry belongs to another or unfinished map')
@@ -52,7 +58,7 @@ class CooperativeRescue(LocalizationRuntime):
         # fixed-map landmarks must not follow that localization correction.
         observed=target.get('last_observed_ns',0)
         minimum=max(previous.get('last_observed_ns',0),getattr(self,'target_observation_floor',0))
-        if observed<=minimum:
+        if not continuous and observed<=minimum:
             if not getattr(self,'ignored_target_reprojection',False):
                 self.event('TARGET_REPROJECTION_IGNORED',target_id=target['id'],
                            last_observed_ns=observed,minimum_observation_ns=minimum,
@@ -67,5 +73,7 @@ class CooperativeRescue(LocalizationRuntime):
         if changed or not self.target_ready:
             self.event('TARGET_UPDATED',target_id=target['id'],shift_m=shift,
                        position=[target['x'],target['y']],stamp_ns=registry.get('stamp_ns'))
+        if continuous:
+            self.target_graph_binding = registry['map_binding']
         self.target=target;self.target_ready=True
         return changed

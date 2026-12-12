@@ -44,7 +44,7 @@ def main():
         from fleet_config import configure_peer_costmaps
         peer=yaml.safe_load((navigation/'config/peer_costmap.yaml').read_text())
         coop=yaml.safe_load((ROOT/'src/edgeai_mission/config/cooperative_rescue.yaml').read_text())
-        localization=yaml.safe_load((ROOT/'src/edgeai_mission/config/fleet_localization.yaml').read_text())
+        localization=yaml.safe_load((ROOT/'src/edgeai_mapping/config/fleet_localization.yaml').read_text())
         localization.update(peer_costmap=peer,backend='amcl',localization_namespaces=['robot1','robot2'],
                             reused_navigation=['robot1'])
         (directory/'fleet-localization-config.yaml').write_text(yaml.safe_dump(localization))
@@ -53,7 +53,7 @@ def main():
     src_ns='robot1' if nav['bt_navigator']['ros__parameters'].get('robot_base_frame','').startswith('robot1/') else ''
     nav=namespaced_config(nav,'robot1',source_namespace=src_ns)
     (directory/'nav2-runtime.yaml').write_text(yaml.safe_dump(nav,sort_keys=False))
-    share=ROOT/'src/edgeai_simulation';targets=share/'config/targets_midterm.yaml'
+    share=ROOT/'src/edgeai_simulation';targets=ROOT/'config/arenas/targets_midterm.yaml'
     world=directory/'truth-world.sdf';make_world(share,targets,world,share/'worlds/midterm.sdf')
     generate(world,directory/'cooperative-map')
     data=yaml.safe_load(targets.read_text())
@@ -64,7 +64,7 @@ def main():
         dict(id=t['id'],type=t['type'],x=t['pose'][0],y=t['pose'][1],yaw=t['pose'][5],
              confirmed=True,spread_m=0.,observations=1,source='specified arena coordinates')
         for t in data['targets']]),indent=2))
-    robots=yaml.safe_load((share/'config/robots_midterm.yaml').read_text())
+    robots=yaml.safe_load((ROOT/'config/arenas/robots_midterm.yaml').read_text())
     # First robot starts near the single-robot rescue position.
     if not args.filter_check:robots['robots'][0]['pose']=[1.,3.65,.01,0.,0.,1.5707963267948966]
     (directory/'robots.yaml').write_text(yaml.safe_dump(robots))
@@ -129,7 +129,7 @@ def main():
         launch('rviz',['rviz2','-d',str(directory/'cooperative.rviz'),'--ros-args','-p','use_sim_time:=true'])
         stream_process=launch('stream-errors',[],console=True)
         import rclpy
-        from edgeai_tasks.localization_runtime import LocalizationRuntime
+        from edgeai_mapping.localization_runtime import LocalizationRuntime
         rclpy.init(args=['--ros-args','-p','use_sim_time:=true']);ros_started=True
         coop=dict(coop,execution_timeout_s=min(coop['execution_timeout_s'],args.duration))
         bootstrap=LocalizationRuntime(directory,dict(localization,**coop),node_name='static_navigation_support')
@@ -140,7 +140,7 @@ def main():
                 os.dup2(bootstrap_log.fileno(),2)
                 poses=json.loads((directory/'cooperative-test-initial.json').read_text())
                 bootstrap.deadline=time.monotonic()+args.duration
-                bootstrap.start_localization(*poses)
+                bootstrap.start_localization(dict(zip(bootstrap.localization_namespaces,poses)))
                 startup_phase='navigation lifecycle readiness'
                 bootstrap.wait_navigation_active()
                 startup_phase='dual AMCL convergence'
@@ -153,7 +153,7 @@ def main():
         from ament_index_python.packages import get_package_prefix
         import rclpy
         from rclpy.action import ActionClient
-        from edgeai_mission.action import ExecuteTask
+        from edgeai_interfaces.action import ExecuteTask
         task_tree=directory/'cooperative_rescue-task.xml'
         task_tree.write_text((ROOT/'src/edgeai_mission/config/tasks/fleet_rescue.xml').read_text())
         normal_profile = ROOT/'src/edgeai_mission/config/single_rescue_midterm.yaml'
@@ -164,7 +164,7 @@ def main():
             execution_timeout_s=args.duration,task_timeout_s=dict(cooperative_rescue=args.duration),
             task_trees=dict(cooperative_rescue=str(task_tree)),
             unit_worker_script=str(ROOT/'src/edgeai_mission/scripts/task_units.py'))
-        from edgeai_tasks.mission_fleet import fleet_layout
+        from edgeai_runtime.mission_fleet import fleet_layout
         settings['fleet']=fleet_layout(True,{'robot1':[0.,0.,0.],'robot2':[0.,-.6,0.]},1)
         config=directory/'mission-runtime.json';config.write_text(json.dumps(settings,indent=2))
         binary=Path(get_package_prefix('edgeai_mission'))/'lib/edgeai_mission/task_executor'

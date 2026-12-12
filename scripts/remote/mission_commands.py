@@ -81,7 +81,7 @@ class Commands:
         settings['directory'] = str(run)
         for name in ('cooperative-targets.json', 'mission-reference.json', 'cooperative-map.yaml'):
             self.file(run, name)
-        targets = [t for t in settings['required_targets'] if t['type'] == 'normal' or settings['cooperative']]
+        targets = [t for t in settings['required_targets'] if t['type'] == 'single' or settings['cooperative']]
         return settings, targets
 
     def request_path(self, run, item):
@@ -162,6 +162,17 @@ class Commands:
                         plan=item.get('plan'), tasks=item.get('tasks'), error=item.get('error'))
 
     def dispatch(self, body, _activation_worker=False):
+        if isinstance(body,dict) and body.get('operation')=='console_status':
+            if set(body)!={'session','operation'}:raise ValueError('Invalid console status fields')
+            run=self.session(body['session'])
+            config=self.file(run,'mission-runtime.json')
+            if self.file(run,'mission-result.json').exists():return dict(state='finished',reason='Mission has ended')
+            if not config.exists():return dict(state='waiting',reason='Waiting for mission initialization')
+            if not json.loads(config.read_text()).get('task2b_interactive',False):
+                return dict(state='disabled',reason='Task 2B was disabled when this session started')
+            try:self.accepting(run)
+            except Conflict:return dict(state='waiting',reason='Waiting for the Task 2B stage')
+            return dict(state='ready',reason='Task 2B accepts instructions')
         if isinstance(body, dict) and body.get('operation') in ('runtime', 'runtime_status'):
             return self.runtime_commands.dispatch(self, body)
         if (not _activation_worker and isinstance(body, dict) and body.get('operation') == 'confirm'

@@ -34,8 +34,11 @@ if sys.argv[4]=='rpp':
 configured_names=nav['bt_navigator']['ros__parameters'].get('recovery_robot_names') or ['robot1']
 names=os.environ.get('EDGEAI_ROBOT_NAMES', ','.join(configured_names)).split(',')
 primary=names[0]
+path_colors=('90; 255; 125','255; 240; 80','110; 235; 255','255; 120; 210')
+for display in manager['Displays']:
+    if display.get('Topic',{}).get('Value')=='/local_costmap/published_footprint':
+        display.update(Name='Robot footprint',Enabled=True,Value=True,Color=path_colors[0])
 if len(names)>1:
-    path_colors=('90; 255; 125','255; 240; 80','110; 235; 255','255; 120; 210')
     shared=[]
     groups=[[] for _ in names]
     for display in manager['Displays']:
@@ -59,6 +62,9 @@ if len(names)>1:
                 if topic=='/plan':
                     item['Line Style']='Lines'
                     item['Line Width']=.025
+            if topic=='/local_costmap/published_footprint':
+                item.update(Name='Robot footprint · '+robot,Enabled=True,Value=True,
+                            Color=path_colors[index % len(path_colors)])
             if topic.endswith('/costmap'):
                 item['Enabled']=item['Value']=False
             if topic=='/truth/markers':

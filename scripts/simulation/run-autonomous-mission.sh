@@ -29,7 +29,7 @@ duration=${1:-120}
 map_basename=${2:-}
 controller=${3:-dwb}
 export EDGEAI_CONTROLLER=$controller
-arena=${4:-midterm}
+arena=${4:-obstacle_rooms}
 profile=${5:-rectangle}
 if [[ $controller == mppi && ( $EDGEAI_ROS_BACKEND == pixi || ${EDGEAI_MPPI_USE_SOURCE:-false} == true ) ]]; then
     if ! grep -qx 'ec1c42d36e85f70574aaa21a9f587585d1de3258' "$cache/mppi-install/edgeai-mppi-backport" 2>/dev/null; then
@@ -62,25 +62,25 @@ config_dir="$PROJECT_ROOT/src/edgeai_navigation/config"
 mission_config_dir="$PROJECT_ROOT/src/edgeai_mission/config"
 sim_dir="$PROJECT_ROOT/src/edgeai_simulation"
 exploration_dir="$PROJECT_ROOT/src/edgeai_exploration"
-robots_file="$sim_dir/config/robots.yaml"
+robots_file="$PROJECT_ROOT/config/arenas/robots.yaml"
 if [[ $arena == competition || $arena == rooms ]]; then
-    robots_file="$sim_dir/config/robots_rooms.yaml"
+    robots_file="$PROJECT_ROOT/config/arenas/robots_${arena}.yaml"
 fi
-targets_config="$sim_dir/config/targets.yaml"
+targets_config="$PROJECT_ROOT/config/arenas/targets.yaml"
 use_robot_pose=false
 camera_pose='3.8 -4.35 6 0 0.80 2.288'
 if [[ $arena == competition ]]; then
-    targets_config="$sim_dir/config/targets_competition.yaml"
+    targets_config="$PROJECT_ROOT/config/arenas/targets_competition.yaml"
 elif [[ $arena == rooms ]]; then
-    targets_config="$sim_dir/config/targets_rooms.yaml"
+    targets_config="$PROJECT_ROOT/config/arenas/targets_rooms.yaml"
 elif [[ $arena == obstacle_rooms ]]; then
-    robots_file="$sim_dir/config/robots_obstacle_rooms.yaml"
-    targets_config="$sim_dir/config/targets_obstacle_rooms.yaml"
+    robots_file="$PROJECT_ROOT/config/arenas/robots_obstacle_rooms.yaml"
+    targets_config="$PROJECT_ROOT/config/arenas/targets_obstacle_rooms.yaml"
     use_robot_pose=true
     camera_pose='0 -4.8 9.5 0 1.10 1.57079632679'
 elif [[ $arena == midterm ]]; then
-    robots_file="$sim_dir/config/robots_midterm.yaml"
-    targets_config="$sim_dir/config/targets_midterm.yaml"
+    robots_file="$PROJECT_ROOT/config/arenas/robots_midterm.yaml"
+    targets_config="$PROJECT_ROOT/config/arenas/targets_midterm.yaml"
     use_robot_pose=true
     camera_pose='2.5 -3.8 7 0 0.85 1.57079632679'
     export EDGEAI_RESCUE_CONFIG=${EDGEAI_RESCUE_CONFIG:-$mission_config_dir/single_rescue_midterm.yaml}
@@ -170,6 +170,7 @@ tail_pid=$!
 sim_pid='' nav_pid='' explore_pid='' rviz_pid='' monitor_pid='' diagnostic_pid='' authority_pid='' command_probe_pid='' perception_pid='' scan_pid='' joint_pid=''
 mission_pid=''
 stage_manager_pid=''
+robot_agent_pids=()
 cleanup() {
     result=$?
     trap - EXIT INT TERM
@@ -189,10 +190,14 @@ cleanup() {
         done
     fi
     event "正在关闭本次测试的仿真、导航与探索进程（退出码 $result），日志保留在 $temp_dir"
+    # Let the coordinator cancel active tasks while robot agents still exist;
+    # its supervisor keeps the bridges alive during that cancellation.
     [[ -z $mission_pid ]] || kill -TERM "$mission_pid" 2>/dev/null || true
     [[ -z $mission_pid ]] || wait "$mission_pid" 2>/dev/null || true
     [[ -z $stage_manager_pid ]] || kill -TERM "$stage_manager_pid" 2>/dev/null || true
     [[ -z $stage_manager_pid ]] || wait "$stage_manager_pid" 2>/dev/null || true
+    for agent in "${robot_agent_pids[@]}"; do kill -TERM "$agent" 2>/dev/null || true; done
+    for agent in "${robot_agent_pids[@]}"; do wait "$agent" 2>/dev/null || true; done
     [[ -z $monitor_pid ]] || kill -INT "$monitor_pid" 2>/dev/null || true
     [[ -z $diagnostic_pid ]] || kill -TERM "$diagnostic_pid" 2>/dev/null || true
     [[ -z $command_probe_pid ]] || kill -TERM "$command_probe_pid" 2>/dev/null || true
@@ -247,7 +252,7 @@ world_source="$sim_dir/worlds/empty.sdf"
 [[ $arena != obstacle_rooms ]] || world_source="$sim_dir/worlds/obstacle_rooms.sdf"
 room_args=()
 if [[ $arena == rooms ]]; then
-    room_args=("$sim_dir/config/obstacles_rooms.yaml")
+    room_args=("$PROJECT_ROOT/config/arenas/obstacles_rooms.yaml")
 fi
 python3 "$PROJECT_ROOT/src/edgeai_simulation/tools/prepare_observation_world.py" "$world_source" "$temp_dir/observation.sdf" \
     "$EDGEAI_GZ_GUI_CONFIG" "$camera_pose" "${room_args[@]}"
@@ -297,13 +302,33 @@ if [[ $mission_enabled == true ]]; then
         --cooperative "$cooperative" --rescue-enabled "${EDGEAI_RESCUE:-true}" \
         --robots-file "$robots_file" --robot-count "$robot_count" --targets-file "$targets_config"
     target_types=$(python3 -c 'import json,sys; rows=json.load(open(sys.argv[1]))["required_targets"]; print(",".join(str(t["id"])+":"+t["type"] for t in rows))' "$temp_dir/mission-runtime.json")
+    arena_args+=("spawn_perturbation_file:=$temp_dir/initial-pose-perturbation.json")
+    EDGEAI_DEPLOYMENT_MODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["deployment"]["mode"])' "$temp_dir/mission-runtime.json")
+    export EDGEAI_DEPLOYMENT_MODE
+    # Sensor adapters and agents must use the same per-robot DDS ownership.
+    EDGEAI_ROBOT_DOMAINS=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["deployment"]["robot_domains"]))' "$temp_dir/mission-runtime.json")
+    export EDGEAI_ROBOT_DOMAINS
+    ROS_DOMAIN_ID=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["deployment"]; print(d["robot_domains"][d["session_host"]])' "$temp_dir/mission-runtime.json")
+    export ROS_DOMAIN_ID
     perception_args+=(-p "target_types:=$target_types")
     mission_executable="$(ros2 pkg prefix edgeai_mission)/lib/edgeai_mission/mission_coordinator"
+    if [[ ${EDGEAI_DEPLOYMENT_MODE:-centralized} == distributed ]]; then
+        for robot in ${EDGEAI_ROBOT_NAMES//,/ }; do
+            python3 -u "$PROJECT_ROOT/scripts/deployment/runtime.py" robot \
+                --config "$temp_dir/mission-runtime.json" --robot "$robot" \
+                --directory "$temp_dir/agents/$robot/$(basename "$temp_dir")" \
+                >"$temp_dir/$robot-agent.log" 2>&1 9>&- &
+            robot_agent_pids+=("$!")
+        done
+    fi
     python3 -u "$PROJECT_ROOT/src/edgeai_mission/scripts/stage_manager.py" \
         --config "$temp_dir/mission-runtime.json" --ros-args -p use_sim_time:=true \
         >"$temp_dir/stage-manager.log" 2>&1 9>&- &
     stage_manager_pid=$!
-    if [[ ${EDGEAI_COORDINATOR_HOST:-r1} == r1 ]]; then
+    if [[ ${EDGEAI_EMBEDDED_COORDINATOR:-false} == true ]]; then
+        python3 -u "$PROJECT_ROOT/scripts/deployment/simulation_coordinator.py" \
+            --config "$temp_dir/mission-runtime.json" >"$temp_dir/edge-session.log" 2>&1 9>&- &
+    elif [[ ${EDGEAI_COORDINATOR_HOST:-r1} == r1 ]]; then
         python3 -u "$PROJECT_ROOT/scripts/remote/session_client.py" \
             --config "$temp_dir/mission-runtime.json" --domain "$ROS_DOMAIN_ID" \
             >"$temp_dir/edge-session.log" 2>&1 9>&- &
@@ -396,7 +421,7 @@ if ! $ready; then
     exit 1
 fi
 if [[ $joint_mapping == true && $mission_enabled != true ]]; then
-    python3 "$PROJECT_ROOT/scripts/ros/wait_joint_mapping.py" "$temp_dir" \
+    python3 "$PROJECT_ROOT/scripts/ros/wait_mapping_runtime.py" "$temp_dir" \
         >"$temp_dir/joint-startup.log" 2>&1 || { cat "$temp_dir/joint-startup.log" >&2; exit 1; }
 fi
 if [[ $navigation_test == true && ${EDGEAI_TURN_TEST:-false} != true ]]; then

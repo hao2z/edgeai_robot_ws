@@ -2,7 +2,12 @@
 # 上限按机器人和目标 ID 计算。
 max_navigation_attempts: 2  # 一次确认失败后，立即允许其他机器人接手。
 failure_cooldown_s: 5.0  # ROS时间；冷却只限制失败的机器人和目标。
-max_retry_rounds: 2  # 同一机器人对同一目标最多失败两次。
+max_retry_rounds: 3  # 同一机器人对同一目标最多失败两次。
 assignment_timeout_s: 10.0  # 无其他可派发候选时，等待位姿/空闲状态/冷却的ROS时间上限。
-navigation_timeout_s: 180.0  # 单次导航ROS时间上限；救援配置的同名参数另限制ROS时间。
+navigation_timeout_s: 90.0  # 单次导航ROS时间上限；救援配置的同名参数另限制ROS时间。
 # 单机和协作救援的修正与停留分别在 single_rescue*.yaml 和 cooperative_rescue.yaml。
+
+# 派发后导航（含Nav2恢复）的累计ROS时间；目标更新/换停车点不重置。
+assignment_navigation_timeout_s: 90.0
+# 超时取消确认后，仅冷却原机器人与该目标；其他可用车可立即接手。
+timeout_robot_cooldown_s: 15.0

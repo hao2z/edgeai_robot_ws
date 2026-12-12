@@ -246,3 +246,46 @@ TEST(RecoveryGeometry, RppShortArcDistinguishesBlockedAndRetreatedPose)
   EXPECT_TRUE(rppConnectionFree(map,body(),{1.9,2.,0.},2.5,2.,true));
   EXPECT_FALSE(rppConnectionFree(map,body(),{2.,2.,0.},1.5,2.,false));
 }
+
+TEST(AdaptiveRecovery, PreservesUsefulMotionAndPenalizesImmediateReverse)
+{
+  AdaptiveRecovery adaptive;
+  adaptive.selected({2.,2.,0.},{"spin",.35});
+  adaptive.observe({2.,2.,.30},.01,.005,0.,.1,.005,.05,.00005,.01);
+  ASSERT_TRUE(adaptive.progress);
+  EXPECT_GT(adaptive.preference({"spin",.20},3,.1,.2),0.);
+  EXPECT_LT(adaptive.preference({"spin",-.20},3,.1,.2),0.);
+  // Translation is not forbidden while useful rotation is preferred.
+  EXPECT_DOUBLE_EQ(adaptive.preference({"forward",.1},3,.1,.2),0.);
+}
+
+TEST(AdaptiveRecovery, StoppedWrongDirectionAndWorseningMotionDoNotEarnContinuation)
+{
+  AdaptiveRecovery adaptive;
+  adaptive.selected({2.,2.,0.},{"forward",.1});
+  adaptive.observe({2.,2.,0.},.01,.01,0.,0.,.005,.05,.00005,.01);
+  EXPECT_FALSE(adaptive.progress);
+  adaptive.observe({1.95,2.,0.},.01,.005,0.,.1,.005,.05,.00005,.01);
+  EXPECT_FALSE(adaptive.progress);
+  adaptive.observe({2.05,2.,0.},.01,.02,0.,0.,.005,.05,.00005,.01);
+  EXPECT_FALSE(adaptive.progress);
+  adaptive.observe({2.05,2.,0.},.01,.005,.2,0.,.005,.05,.00005,.01);
+  EXPECT_FALSE(adaptive.progress);
+  EXPECT_DOUBLE_EQ(adaptive.preference({"backup",.1},3,.1,.2),0.);
+}
+
+TEST(AdaptiveRecovery, ContinuousMotionIsBoundedAndRotationRefreshesHistory)
+{
+  AdaptiveRecovery adaptive;
+  for (int i=0;i<3;++i) {
+    adaptive.selected({2.+i*.01,2.,0.},{"forward",.1});
+    adaptive.observe({2.+(i+1)*.01,2.,0.},0.,0.,1.,1.,.005,.05,.00005,.01);
+    EXPECT_EQ(adaptive.continuationLimited({"forward",.05},3),i==2);
+  }
+  adaptive.selected({2.03,2.,0.},{"spin",.2});
+  EXPECT_EQ(adaptive.consecutive,1u);
+  RecoveryHistory history;
+  history.add({2.,2.,0.},{"spin",.2});
+  EXPECT_TRUE(history.tried({2.,2.,.04},{"spin",.2},.03,.08));
+  EXPECT_FALSE(history.tried({2.,2.,.12},{"spin",.2},.03,.08));
+}

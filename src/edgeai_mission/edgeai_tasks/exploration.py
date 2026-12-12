@@ -118,6 +118,15 @@ class ExplorationUnits:
         self.settings = self.policy.c
         self.frontier_updates = FrontierUpdates(self.settings)
         self.node = Node('fleet_'+self.task_name+'_coordinator')
+        # New task workers can start long after simulation time zero. Wait for
+        # their first /clock sample before any base or derived deadline exists.
+        from edgeai_runtime.clock_config import wait_for_clock
+        try:
+            wait_for_clock(self.node, c.get('stage_management', {}).get(
+                'connection_timeout_s', self.settings['assignment_timeout_s']))
+        except Exception:
+            self.node.destroy_node()
+            raise
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self.node)
         self.success = False
@@ -153,7 +162,9 @@ class ExplorationUnits:
                 lambda msg, r=robot: self._source(r, msg), 10))
             self.subscriptions.append(self.node.create_subscription(
                 String, prefix+'/navigation_authority/state',
-                lambda msg, r=robot: self._authority(r, msg), qos))
+                # This is a periodic heartbeat. Request live data, not a
+                # transient cache that some bridge-created writers cannot offer.
+                lambda msg, r=robot: self._authority(r, msg), QoSProfile(depth=1)))
         self.camera_coverage = None
         search_path = self.directory/'target-search-config.yaml'
         if self.task_name in ('explore', 'find_targets') and search_path.is_file():
@@ -193,6 +204,9 @@ class ExplorationUnits:
                 candidate_count=len(snapshots[robot]) if snapshots.get(robot) is not None else None)
         status=dict(stamp_ns=self.now_ns(),robots=robots, session_id=self.directory.name,
                     observed_wall_unix_s=time.time())
+        if hasattr(self, 'completed_target_ids'):
+            status.update(completed_target_ids=sorted(self.completed_target_ids()),
+                          instruction_revision=getattr(self,'instruction_revision',0))
         if hasattr(self, 'enabled_robots'):
             cooperative = self.reserved_cooperative() if hasattr(self, 'reserved_cooperative') else {}
             for robot, goal in cooperative.items():
@@ -323,16 +337,29 @@ class ExplorationUnits:
         # Issue both requests before waiting; retain ownership claims even if a
         # later acquisition fails so close() can stop a partially acquired fleet.
         futures = {}
+        acknowledged = set()
         for robot in self.robots:
             self.expected[robot] = self.states[robot]['command_sequence']+1
             futures[robot] = self.manual[robot].call_async(SetBool.Request(data=True))
         def acquired():
             for r, future in futures.items():
+                if not future.done():
+                    continue
+                response = future.result()
+                if not response.success:
+                    self.fail(r+': MANUAL request rejected')
+                if r not in acknowledged:
+                    # State topics can lag behind the service across a bridge.
+                    # The reply identifies this request's actual ownership epoch.
+                    claim = json.loads(response.message)
+                    sequence = claim['command_sequence']
+                    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+                        self.fail(r+': invalid authority ownership response')
+                    self.expected[r] = sequence
+                    acknowledged.add(r)
                 state = self.states.get(r, {})
                 if state.get('command_sequence', -1) > self.expected[r]:
                     self.fail(r+': operator changed ownership during acquisition')
-                if future.done() and not future.result().success:
-                    self.fail(r+': MANUAL request rejected')
             return all(f.done() and self._fresh_state(r)
                        and self.states[r].get('command_sequence') == self.expected[r]
                        and self.states[r].get('mode') == 'MANUAL'
@@ -522,7 +549,10 @@ class ExplorationUnits:
                 if time.monotonic()-entry['cancel_at'] >= self.settings['cancel_timeout_s']:
                     unknown.append(robot+': cancellation terminal result unknown; slot retained')
         if unknown or external_cancel:
-            self.fail('; '.join(unknown+external_cancel))
+            self.navigation_faults(unknown+external_cancel)
+
+    def navigation_faults(self, reasons):
+        self.fail('; '.join(reasons))
 
     def _report(self, snapshots):
         states = {}
@@ -616,11 +646,12 @@ class ExplorationUnits:
             return
         self.closing = True
         errors = []
+        cancel_error = None
         try:
             try:
                 self.cancel_all_navigation()
             except Exception as error:
-                errors.append(str(error))
+                cancel_error = str(error)
             # Stop only authorities still bearing our sequence. An operator's
             # newer command is never overwritten by task cleanup.
             stops = {}
@@ -632,17 +663,29 @@ class ExplorationUnits:
                 if not self.stops[r].service_is_ready():
                     errors.append(r+': stop service unavailable')
                     continue
-                stops[r] = (expected+1, self.stops[r].call_async(Trigger.Request()))
+                stops[r] = self.stops[r].call_async(Trigger.Request())
             def stopped():
                 return all(f.done() and f.result().success and self._fresh_state(r)
-                           and self.states[r].get('command_sequence') == seq
+                           # Repeated STOP deliveries may advance the epoch.
+                           # A later confirmed STOP is equally terminal; a newer
+                           # MANUAL claim still fails the mode check below.
+                           and self.states[r].get('command_sequence', -1) >= json.loads(f.result().message)['command_sequence']
                            and self.states[r].get('mode') == 'STOPPED'
                            and self.states[r].get('phase') == 'IDLE'
-                           and self.states[r].get('explorer_paused') for r, (seq, f) in stops.items())
+                           and self.states[r].get('explorer_paused') for r, f in stops.items())
             try:
                 self._wait(stopped, self.settings['cancel_timeout_s'], budget=False)
             except Exception as error:
                 errors.append(str(error))
+            if not errors:
+                # The authority's fresh STOPPED/IDLE acknowledgement supersedes
+                # a lost navigation Action result. Never supersede ownership or
+                # stop-confirmation errors.
+                self.pending.clear()
+                if cancel_error:
+                    self.event('CANCEL_RECONCILED', reason=cancel_error)
+            elif cancel_error:
+                errors.append(cancel_error)
             if errors:
                 self.success = False
                 self.fatal_reason = 'Exploration cleanup failed: '+'; '.join(errors)

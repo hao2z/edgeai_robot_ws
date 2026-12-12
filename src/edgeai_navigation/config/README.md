@@ -15,12 +15,12 @@
 | 对方车身占据和路线软代价 | `peer_costmap.yaml` |
 | 目标搜寻与观察预算 | `../../edgeai_mission/config/target_search.yaml`，中期场地用同目录的 `_midterm` 版本 |
 | 单机救援接近、修正与停留 | `../../edgeai_mission/config/single_rescue.yaml`，中期场地用同目录的 `_midterm` 版本 |
-| 车队定位接管与质量门槛 | `../../edgeai_mission/config/fleet_localization.yaml` |
+| 车队定位接管与质量门槛 | `../../edgeai_mapping/config/fleet_localization.yaml` |
 | 协作救援停车、修正与停留 | `../../edgeai_mission/config/cooperative_rescue.yaml` |
 | 救援派发重试、冷却与等待 | `../../edgeai_mission/config/rescue_dispatch.yaml` |
-| 联合建图初值、激光配准、公共图更新 | `edgeai_mapping/config/joint_mapping.yaml`（`-JointMapping` / `--joint-mapping`） |
+| 独立SLAM、跨车扫描与公共图更新 | `edgeai_mapping/config/distributed_mapping.yaml`；起点和参与车名单在场地机器人配置中 |
 | 多机器人前沿分配、超时、重试与让路 | `edgeai_mission/config/exploration.yaml` |
-| 建图时过滤停放的第二台机器人回波 | `fleet_scan_filter.yaml` |
+| 定位时过滤同伴回波 | `fleet_scan_filter.yaml`；建图过滤见 `edgeai_mapping/config/distributed_mapping.yaml` |
 | 静态地图定位的 AMCL 异常修正过滤 | `amcl_correction_guard.yaml` |
 
 加载顺序：公共配置 → 独立控制器 → 全局规划器 → 普通/朝向/救援到点策略。
@@ -60,10 +60,15 @@ Jazzy 原生代价图未注册组件且不产生 bond，因此使用原生可执
 `lifecycle_manager_recovery`（仅此管理器关闭 bond）；机器人启停同时控制两个导航管理器。
 正常控制器仍使用完整局部代价图，
 全局规划仍使用完整全局代价图。候选耗尽立即转入 unchecked，不重复空查至次数上限。
-实测位移达到 `SelectRecovery.retry_progress_m`（默认0.03m）后，
-同类动作允许在新位置重试；保留旧位置历史，避免前后往返被当成持续进展。
-`OrdinaryRecovery.num_attempts`（30）限制无进展的尝试数；有实测进展刷新预算，
-当前位姿候选耗尽或持续无进展才进入 unchecked。
+自适应恢复参数统一在 `recovery_actions.yaml`。每个动作后重新筛选并调用全局规划器核验起点。
+用同一张当前恢复代价图比较动作前后车身接触面积和软代价，实际运动达到
+`adaptive_progress_m` / `adaptive_progress_rad` 且未明显恶化时，
+`continuation_bonus` 优先延续方向、`reverse_penalty` 降低立即反向的优先级。
+`max_same_direction` 限制连续同向次数；无运动或接触变差时取消该偏好。
+`retry_progress_m` / `retry_progress_rad` 决定新位置或新朝向何时可重新尝试历史动作。
+unchecked 每次只选一个动作，下一轮先重新尝试普通筛选；跳过扫掠拒绝，不绕过下游底盘监控。
+`unchecked_attempts` 限制最终回退次数，`max_total_attempts` 限制普通恢复总次数，
+后者不会被实测进展重置。动作完成不等于脱困成功，仍以全局规划器的起点检查为准。
 
 逃脱的 `recovery_no_progress_timeout_s` 和动作 `time_allowance` 均按 ROS 时间计时；
 `recovery_progress_distance_m` 控制实测位移达到多少后刷新进展计时。
@@ -73,6 +78,7 @@ TF 等待仍由墙钟参数 `recovery_tf_wait_timeout_s` / `recovery_unchecked_t
 路径合法性由原生规划器判定，地图采样只用于软代价评分，不二次拒绝已规划路径。
 
 底盘碰撞监控位于 `nav2_common.yaml` 的 `collision_monitor.DirectionalApproach`：
+输入包含雷达 `scan` 和已有的深度采样点云 `camera/obstacle_points`，不新增深度图投影节点。深度输入高度范围和独立开关位于 `collision_monitor.depth`；`depth_obstacles.yaml.enabled` 或启动参数关闭深度障碍时，也关闭监控的深度源，避免等待不存在的数据。深度源同样遵循监控的 `source_timeout`，相机断流可能触发停车。
 采用原生 `velocity_polygon` + `approach`，按输入速度选择前行、倒车、近零平移旋转区域。
 区域从 `local_costmap.footprint` 自动生成，不含padding或预警距离：前行检查轴心前半车身，倒车检查后半车身，旋转检查当前完整车身。修改车身尺寸时自动联动，无需另改监控points。
 减速提前量独立由 `time_before_collision`（0.4s）控制，按当前线/角速度预测车身运动；例如0.3m/s直行对应车身外约0.12m预测距离。`simulation_time_step`（0.05s）控制预测精细度，不再使用固定零线速度上限。

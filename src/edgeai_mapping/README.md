@@ -1,17 +1,34 @@
 # 建图与公共定位
 
-本包包含单机/多来源SLAM、初始激光相对配准、对方车身扫描过滤、公共地图和来源关键帧图发布。它不分配任务或导航目标。
+每个建图机器人运行一个独立 SLAM Toolbox 图，经 R1 交换已接受的定位扫描。
+单车是同一条流程的特例。R1 不接收原始图像，也不重新实现跨车扫描匹配。
 
-- `config/slam_toolbox.yaml`：单机SLAM基线、图发布周期。
-- `config/joint_mapping.yaml`：双机粗略初值、配准门槛、公共图更新和扫描过滤。
-- `launch/joint_mapping.launch.py`：公共SLAM后端、初始化及传感器状态；需要已运行的双车传感器与TF。
-- `edgeai_mapping/relative_registration.py`：相对配准；`scan_mask.py`：可复用的扫描过滤几何。
-- `anchored_slam_toolbox` / `joint_slam_toolbox`：单机/公共图可执行程序。
+- `config/slam_toolbox.yaml`：基础 SLAM 参数。
+- `config/distributed_mapping.yaml`：多车扫描与关键帧更新参数。
+- `launch/robot_mapping.launch.py`：单车 SLAM 生命周期与本地 odom 初值。
+- `launch/joint_mapping.launch.py`：按车队名单请求各车 mapping profile。
+- `src/upstream/`：固定上游版本的多车实现与旧库兼容修改，来源见其 README。
+- `scripts/remote/slam_scan_router.py`：R1 有界扫描缓存和转发，接收端去重。
+- `scripts/remote/distributed_mapping_hub.py`：参考地图、图对齐、全车冻结及图导出。
 
-公共输出为 `/map`、双方 `map→robotN/odom`、`/slam_toolbox/anchor_graph` 和 `/joint_mapping/status`；冻结接口沿用 `/slam_toolbox/finalize_anchors`。目标定位通过公开图快照按来源绑定，不依赖后端内部对象。
+每车保留 `robotN/map`，R1 选择首个建图机器人为公共地图参考，通过相同来源、传感器和
+时间戳的共有扫描计算刚体变换；不假定各图优化结果完全相同。公共 `/map` 和
+`/slam_toolbox/anchor_graph` 均来自同一参考图。目标关键帧使用机器人来源标记绑定。
+冻结暂停本车与外部扫描；图通过 ROS 导出，接收主机不读取另一主机的文件路径。
+二进制图以Base64字符串传输，避免逐字节JSON整数数组的内存膨胀；部署时同步更新导出端与接收端。
 
-完整联合任务使用 `Start-Autonomous-Mission.ps1 -JointMapping` 或 `bash edgeai.sh mission --joint-mapping`，由 `edgeai_mission/launch/joint_mapping_mission.launch.py` 组合导航和独立探索器。任务分配/让路位于mission，实时对方导航障碍适配位于navigation。
+上游仍要求粗略已知起点。初始相对位置来自场景/项目配置；真机必须测量，不使用仿真真值替代。
+同伴扫描过滤使用有界缓存等待扫描时刻的 TF，不会因 TF 暂未到达而直通原始扫描。
+公共地图尚未形成时使用公共里程计与初始相对位置过滤，形成后切回地图位姿。
+等待上限、队列容量及重试周期位于 `distributed_mapping.yaml` 的 `peer_filter`；
+定位阶段对应配置位于导航包 `fleet_scan_filter.yaml` 的 `localization`。
+接口包为 `edgeai_mapping_msgs`，避免要求共享 Pixi 环境升级整个 SLAM Toolbox。
+已验证 native Jazzy / SLAM Toolbox 2.8.5 编译；其他发行版及真机 Pixi 尚需目标环境编译验证。
 
 ```bash
-bash scripts/setup/build-workspace.sh --packages-select edgeai_mapping edgeai_navigation edgeai_mission edgeai_simulation
+bash scripts/setup/build-workspace.sh --packages-up-to edgeai_mapping edgeai_mission
 ```
+
+运行入口不变。部署和桥接边界见 `docs/distributed-deployment.md`。
+
+`distributed_mapping.yaml` 的 `peer_filter.initial_pose_margin_m` 用于建图期间未运行 SLAM 的停车同伴，覆盖其粗略起点误差；有 SLAM 位姿的同伴仍使用 `margin_m`。这只过滤真实扫描回波，不直接修改地图栅格。

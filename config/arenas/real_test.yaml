@@ -1,0 +1,19 @@
+# 真机场地配置：与仿真 robots_*.yaml 一样按名称指定各阶段参与车辆。
+# pose = [x, y, z, roll, pitch, yaw]，米/弧度；运行前按现场摆放修改。
+# 这里是粗略初始位姿，不是真值。以第一台建图车为公共地图初始参考。
+session: physical-fleet
+mapping_robots: [robot1, robot2]
+search_robots: [robot1, robot2, robot3]
+rescue_robots: [robot1, robot2, robot3, robot4]
+robots:
+  - {name: robot1, pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+  - {name: robot2, pose: [0.0, 0.6, 0.0, 0.0, 0.0, 0.0]}
+  - {name: robot3, pose: [0.0, 1.2, 0.0, 0.0, 0.0, 0.0]}
+  - {name: robot4, pose: [0.0, 1.8, 0.0, 0.0, 0.0, 0.0]}
+
+# 相对本文件；只选择现场使用的标记，不提供目标位置。
+# 字典、尺寸、救援范围和停留要求继承该目录现有比赛目标配置。
+targets_file: ../../src/edgeai_mission/config/competition_targets.yaml
+target_ids: [1, 2, 3, 4, 6]
+# 可按现场要求覆盖，例如 single: {dwell_s: 2.0}。
+rescue_rules: {}

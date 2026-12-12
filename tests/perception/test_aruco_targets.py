@@ -75,7 +75,8 @@ class GeometryTests(unittest.TestCase):
         from aruco_targets import Targets
         from rclpy.parameter import Parameter
         rclpy.init()
-        node = Targets(parameter_overrides=[Parameter('map_anchoring',value='map')])
+        node = Targets(parameter_overrides=[Parameter('map_anchoring',value='map'),
+            Parameter('marker_size_m',value=.20)])  # This synthetic fixture uses a 200 mm square.
         try:
             info = CameraInfo(width=640, height=480)
             info.k = [600.,0.,320.,0.,600.,240.,0.,0.,1.]

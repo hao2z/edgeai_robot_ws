@@ -129,7 +129,10 @@ def managed_trees(source, directory, namespace=""):
                  'ordinary_linear_speed','ordinary_translation_time_allowance',
                  'occupied_linear_speed','unchecked_linear_speed',
                  'translation_time_allowance','rotation_time_allowance',
-                 'no_progress_timeout_s','no_progress_distance_m','retry_progress_m'}
+                 'no_progress_timeout_s','no_progress_distance_m','retry_progress_m',
+                 'retry_progress_rad','adaptive_progress_m','adaptive_progress_rad',
+                 'adaptive_contact_tolerance_m2','adaptive_cost_tolerance','contact_weight',
+                 'continuation_bonus','reverse_penalty','max_same_direction','max_total_attempts','unchecked_attempts'}
     if not isinstance(actions,dict) or set(actions) != list_keys | scalar_keys:
         raise ValueError('Recovery action settings must contain exactly the documented keys')
     for key,value in actions.items():
@@ -138,6 +141,8 @@ def managed_trees(source, directory, namespace=""):
         values=value if isinstance(value,list) else [value]
         if not values or any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or v <= 0 for v in values):
             raise ValueError('Invalid recovery action setting: '+key)
+    for key in ('max_same_direction','max_total_attempts','unchecked_attempts'):
+        if not isinstance(actions[key],int):raise ValueError('Recovery count must be an integer: '+key)
     for key,limit in (('distances','max_distance'),('occupied_distances','max_distance'),
                       ('angles','max_angle'),('occupied_angles','max_angle'),
                       ('unchecked_distance','max_distance'),('unchecked_angle','max_angle')):
@@ -183,13 +188,20 @@ def managed_trees(source, directory, namespace=""):
                 parent.set('actual_footprint',actual)
                 for key in ('distances','angles','occupied_distances','occupied_angles'):
                     parent.set(key,';'.join(map(str,actions[key])))
-                for key in ('max_distance','max_angle','retry_progress_m'):
+                for key in ('max_distance','max_angle','retry_progress_m','retry_progress_rad',
+                            'adaptive_progress_m','adaptive_progress_rad','adaptive_contact_tolerance_m2',
+                            'adaptive_cost_tolerance','contact_weight','continuation_bonus','reverse_penalty',
+                            'max_same_direction','unchecked_distance','unchecked_angle'):
                     parent.set(key,str(actions[key]))
                 for port,value in tf_timing.items():parent.set(port,value)
+            if parent.tag == 'RetryRecovery':
+                parent.set('max_total_attempts',str(actions['max_total_attempts']))
+                if parent.get('name') == 'UncheckedRecovery':
+                    parent.set('num_attempts',str(actions['unchecked_attempts']))
+                    parent.set('max_total_attempts',str(actions['unchecked_attempts']))
             if parent.tag == 'Spin':
                 parent.set('time_allowance',str(actions['rotation_time_allowance']))
-                if parent.get('server_name') == 'spin_occupied_unchecked':
-                    parent.set('spin_dist',str(actions['unchecked_angle'] * (-1 if parent.get('name') == 'UncheckedRight' else 1)))
+
             elif parent.tag in ('BackUp','DriveOnHeading'):
                 unchecked=parent.get('server_name') == 'escape_occupied_unchecked'
                 occupied=parent.get('server_name') == 'escape_occupied'
@@ -197,8 +209,7 @@ def managed_trees(source, directory, namespace=""):
                 time_key='translation_time_allowance' if unchecked or occupied else 'ordinary_translation_time_allowance'
                 parent.set('backup_speed' if parent.tag == 'BackUp' else 'speed',str(actions[speed_key]))
                 parent.set('time_allowance',str(actions[time_key]))
-                if unchecked:
-                    parent.set('dist_to_travel',str(actions['unchecked_distance'] * (-1 if parent.get('name') == 'UncheckedReverse' else 1)))
+
             if parent.tag in ('SelectRecovery','PathNearRobot'):
                 parent.set('robot_frame',robot_frame)
         # Occupied/unchecked servers already implement their own progress watchdog.

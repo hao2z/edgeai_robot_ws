@@ -1,8 +1,8 @@
-# Start with the two independent targets. TC1 waits only for T1.
+# Start with the two independent targets. C1 waits only for S1.
 tasks:
   - target_id: 1
     requires_success: []
-  - target_id: 3
+  - target_id: 4
     requires_success: []
-  - target_id: 10
+  - target_id: 2
     requires_success: [1]

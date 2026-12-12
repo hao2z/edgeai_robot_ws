@@ -15,6 +15,10 @@ navigation_launch:
     use_intra_process_comms: false  # 容器内消息传递；跨车及外部接口仍走ROS。
     respawn: true  # 独立导航进程异常退出后由ROS launch重拉；不会重启定位。
     respawn_delay_s: 2.0  # 墙钟时间；不对组件容器整体重载作保证。
+    lifecycle_poll_interval_s: 0.25 # 导航与恢复代价图启动前检查本地TF和状态。
+    lifecycle_retry_interval_s: 0.25 # 明确失败后重试；在途启停请求不重复发送。
+    lifecycle_query_timeout_s: 1.0 # 只读状态查询响应超时。
+    lifecycle_startup_timeout_s: 90.0 # 本车各原生生命周期管理器的启动总预算。
     optional_servers: []  # smoother_server, waypoint_follower, route_server, docking_server
 
 amcl:
@@ -98,7 +102,7 @@ controller_server:
       # 进展判定所需平移距离，米；原地旋转不计为平移进展。
       required_movement_radius: 0.1
       # 无足够平移进展的等待时间，仿真秒；超时触发失败并进入恢复。
-      movement_time_allowance: 8.0
+      movement_time_allowance: 5.0
     general_goal_checker:
       # ── 优先调整：普通点只检查位置；朝向/救援检查器由启动脚本单独派生 ──
       stateful: true
@@ -141,8 +145,8 @@ local_costmap:
         plugin: nav2_costmap_2d::InflationLayer
         # ── 优先调整：局部障碍软代价；不会缩小矩形车身的硬碰撞边界 ──
         # 衰减系数(1/m)：越大衰减越快；半径(m)：软代价向外扩展距离。
-        cost_scaling_factor: 4.0
-        inflation_radius: 1.0
+        cost_scaling_factor: 8.0
+        inflation_radius: 0.5
       # 随 map→odom 定位变换投影到滚动窗口；激光清除不擦除静态墙体。
       static_layer:
         plugin: nav2_costmap_2d::StaticLayer
@@ -171,7 +175,7 @@ local_costmap:
       footprint: '[[0.1125, 0.165], [-0.3125, 0.165], [-0.3125, -0.165], [0.1125,
         -0.165]]'
       # 统一车身硬边距，m：全局、局部、对方车身及救援筛选共用；软膨胀单独调节。
-      footprint_padding: &body_padding 0.01
+      footprint_padding: &body_padding 0.02
 # 全局地图：静态地图 + 运行时加入的同伴层，最后统一膨胀；激光层默认关闭。
 global_costmap:
   global_costmap:
@@ -212,7 +216,7 @@ global_costmap:
         plugin: nav2_costmap_2d::InflationLayer
         # ── 优先调整：全局路线离墙偏好，配合smac_lattice.yaml的cost_penalty ──
         # 系数越小，离墙较远处仍有明显代价；半径须覆盖期望的离墙范围。
-        cost_scaling_factor: 4.0
+        cost_scaling_factor: 8.0
         inflation_radius: 1.0
       always_send_full_costmap: true
       use_sim_time: true
@@ -431,9 +435,9 @@ collision_monitor:
       type: velocity_polygon
       action_type: approach
       # 减速提前量与车身形状分开：0.3m/s时，0.4s约对应车身外0.12m预测距离。
-      time_before_collision: 0.4  # s；增大则更早减速，不扩大下方车身points。
-      simulation_time_step: 0.1 # s；碰撞预测采样步长，减小会更细但增加计算量。
-      min_points: 10
+      time_before_collision: 1.0  # s；增大则更早减速，不扩大下方车身points。
+      simulation_time_step: 0.05 # s；碰撞预测采样步长，减小会更细但增加计算量。
+      min_points: 8
       visualize: false
       enabled: true
       holonomic: false
@@ -464,12 +468,19 @@ collision_monitor:
     # 本层传感器输入 ID 列表；每个 ID 在下方有独立配置。
     observation_sources:
     - scan
+    - depth
     scan:
       type: scan
       topic: scan
       min_height: -0.1
       max_height: 0.5
       enabled: true  # 启用雷达碰撞检测；局部和全局代价图仍使用雷达。
+    depth:
+      type: pointcloud
+      topic: camera/obstacle_points  # 复用局部/恢复代价图的采样点云，各车使用自身命名空间。
+      min_height: 0.04  # base_footprint坐标高度，排除地面。
+      max_height: 0.45
+      enabled: true  # 同时受depth_obstacles.yaml总开关控制。
     enable_stamped_cmd_vel: false
 # 充电靠桩参数；当前没有配置充电桩任务，不控制救援目标接近。
 docking_server:

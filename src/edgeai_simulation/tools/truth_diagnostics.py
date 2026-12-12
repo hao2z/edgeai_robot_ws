@@ -75,7 +75,7 @@ class TruthDiagnostics(Node):
         self.summary = self.create_publisher(String, 'truth/summary', qos)
         self.create_subscription(TFMessage, 'truth/poses', self.receive_truth, qos_profile_sensor_data)
         self.create_subscription(PoseStamped, 'navigation_authority/dispatched_goal', self.receive_goal, qos)
-        self.create_subscription(String, 'navigation_authority/state', self.receive_state, qos)
+        self.create_subscription(String, 'navigation_authority/state', self.receive_state, QoSProfile(depth=1))
         self.create_timer(1.0, self.tick)
         self.get_logger().info('Truth diagnostics: 2 Hz pose input, 1 Hz robot-aligned overlay/audit; no navigation TF writes')
 

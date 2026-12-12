@@ -57,6 +57,9 @@ def load_navigation(resource_dir, controller='dwb', profile='rectangle', depth_o
     enabled = depth['enabled'] if depth_obstacles is None else depth_obstacles
     if not isinstance(enabled, bool):
         raise ValueError('depth_obstacles must be a boolean')
+    monitor_depth = config['collision_monitor']['ros__parameters']['depth']
+    monitor_depth['enabled'] = enabled and monitor_depth.get('enabled', True)
+    monitor_depth['topic'] = depth['filter']['output_topic']
     local = config['local_costmap']['local_costmap']['ros__parameters']
     # Insert before inflation so new lethal cells receive the same soft margin.
     if enabled:

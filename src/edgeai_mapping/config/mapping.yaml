@@ -1,0 +1,14 @@
+# 协调器建图完成门槛；按原始 /map 的已知栅格统计，不使用地图外接矩形面积。
+continuous: false # 所有注册车辆持续SLAM；mapping_robots只选择前沿探索车辆。保存地图不切换定位。
+initial_pose_perturbation: # 仅仿真：扰动Gazebo实际起点，建图使用标称先验；参考车固定。
+  enabled: true
+  translation_m: 0.10 # 平移误差模长上限，不是每轴上限；待实测的鲁棒性范围。
+  yaw_deg: 10.0
+  translation_std_m: 0.05 # X/Y独立零均值高斯的每轴标准差，单位m。
+  yaw_std_deg: 3.33 # 零均值高斯朝向标准差，单位度；超过上限重采样。
+  seed: null # null每轮随机；填整数可复现，实际种子和误差保存到实验目录。
+  max_attempts: 100 # 避免与静态障碍或其他车辆重叠；无合法位置时明确报错。
+min_known_area_m2: 20.0
+# 无前沿且面积不足时，最多换位补充探索 3 次，然后报告建图不完整。
+supplement_attempts: 3
+reposition_timeout_s: 60.0

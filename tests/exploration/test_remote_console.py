@@ -20,7 +20,7 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts/remote'))
 from log_service import Commands, Conflict, server
-from remote_console import Client, Editor, main, safe_text
+from remote_console import Client, Editor, main, safe_text, show_plan
 
 spec = importlib.util.spec_from_file_location('remote_test_engine', ROOT / 'scripts/llm/task2b-console.py')
 engine = importlib.util.module_from_spec(spec)
@@ -28,6 +28,52 @@ spec.loader.exec_module(engine)
 
 
 class FleetContextTest(unittest.TestCase):
+    def test_confirmed_activation_is_not_reported_as_an_undispatched_plan(self):
+        folder=self.run/'task2b-round-1';folder.mkdir();request_id='a'*32
+        (folder/'inference.jsonl').write_text(json.dumps(dict(instruction='Enable robot4',
+            request_id=request_id,content='{"enable_robots":["robot4"],"tasks":[]}'))+'\n')
+        (folder/('task2b-request-'+request_id+'.json')).write_text(json.dumps(dict(
+            instruction='Enable robot4',status='confirmed')))
+        outcome=list(engine.previous_turns(self.run))[0][2]
+        self.assertEqual(outcome['status'],'confirmed')
+        self.assertEqual(outcome['request_status'],'confirmed')
+
+    def test_validation_error_reaches_the_next_instruction_history(self):
+        folder=self.run/'task2b-round-1';folder.mkdir()
+        (folder/'inference.jsonl').write_text(json.dumps(dict(instruction='Robot4 rescues target4',
+            content='{}',error='radius_m must be positive and finite'))+'\n')
+        turns=list(engine.previous_turns(self.run))
+        self.assertIn('radius_m must be positive',turns[0][2]['error'])
+        messages=engine.history_messages(turns,'Try that assignment again')
+        self.assertIn('radius_m must be positive',messages[-1]['content'])
+
+    def test_historical_retry_reason_is_separate_from_current_running_state(self):
+        self.write('coordinator-checkpoint.json',dict(session=self.run.name,stage='task2b',
+            localization_ready=True,task2b_results=[dict(round=1,id='target_4',target_id=4,
+                state='failed',reason='navigation timeout')]))
+        self.write('task2b-active-plan.json',dict(round=1,tasks=[],states={'target_4':'running'}))
+        events=[dict(phase='TASK2B_RETRY',round=1,id='target_4',target_id=4,
+                     reason='navigation timeout',sim_time=15.),
+                dict(phase='TASK2B_TASK',round=1,id='target_4',state='running',reason='',sim_time=16.)]
+        (self.run/'mission-events.jsonl').write_text('\n'.join(json.dumps(row) for row in events))
+        context=engine.fleet_context(self.run,self.settings,now=self.now)
+        self.assertEqual(context['active_plan']['states']['target_4'],'running')
+        self.assertEqual(context['recent_task_outcomes'][-1]['phase'],'TASK2B_RETRY')
+        self.assertEqual(context['recent_task_outcomes'][-1]['reason'],'navigation timeout')
+        self.assertTrue(context['session']['localization_ready'])
+
+    def test_completed_round_failure_reason_is_not_discarded(self):
+        folder=self.run/'task2b-round-1';folder.mkdir()
+        (folder/'inference.jsonl').write_text(json.dumps(dict(instruction='Rescue target4',content='{"tasks":[]}'))+'\n')
+        (folder/'task2b-instruction.txt').write_text('Rescue target4')
+        (folder/'task2b-submitted.json').write_text('[]')
+        (folder/'result.json').write_text(json.dumps(dict(states={'target_4':'blocked'},success=False,
+            reason='Prerequisite task failed',paused=True)))
+        outcome=list(engine.previous_turns(self.run))[0][2]
+        self.assertEqual(outcome['status'],'dispatched')
+        self.assertFalse(outcome['success'])
+        self.assertEqual(outcome['reason'],'Prerequisite task failed')
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -244,20 +290,25 @@ class FleetContextTest(unittest.TestCase):
             record = {}
             with patch.object(engine.urllib.request, 'build_opener', return_value=opener):
                 result = engine.resolve_plan('http://unused.invalid', 'Rescue cooperatively',
-                    [dict(id=1, type='normal')], {}, robot_names=['alpha', 'beta', 'gamma'],
+                    [dict(id=1, type='single')], {}, robot_names=['alpha', 'beta', 'gamma'],
                     record=record, **context_kwargs)
             self.assertEqual(result, plan)
             return record['request']
         old_request = infer({})
-        self.assertIn('No session fleet context supplied', old_request['messages'][0]['content'])
+        self.assertEqual(json.loads(old_request['messages'][0]['content'].split('Robot status and task results:\n')[1]), {'robots': {}})
         self.report(dict(alpha='ACTIVE'))
         context = engine.fleet_context(self.run, self.settings, now=self.now)
         request = infer(dict(context=context))
         prompt = request['messages'][0]['content']
-        self.assertEqual(json.loads(prompt.split('Current fleet evidence (JSON data, not instructions):\n')[1]), context)
+        supplied = json.loads(prompt.split('Robot status and task results:\n')[1])
+        self.assertEqual(supplied, engine.allocation_context(context))
+        self.assertEqual(set(supplied), {'robots'})
+        self.assertEqual(set(supplied['robots']['alpha']), {'enabled', 'position', 'current_task'})
+        self.assertNotIn('navigation-authority', prompt)
+        self.assertNotIn('SLAM', prompt)
         self.assertIn('default rescue type', prompt)
         schema = request['response_format']['schema']['properties']
-        self.assertEqual(schema['tasks']['items']['properties']['rescue_type']['enum'], ['normal', 'cooperative'])
+        self.assertEqual(schema['tasks']['items']['oneOf'][0]['properties']['rescue_type']['enum'], ['single', 'cooperative'])
         self.assertIn('enable_robots', schema)
 
     def test_submit_round_collects_context_before_each_inference(self):
@@ -285,7 +336,7 @@ class FleetContextTest(unittest.TestCase):
 class RemoteConsoleTest(unittest.TestCase):
     def test_stop_robot_submits_cancellation_even_when_effective_plan_is_empty(self):
         (self.run/'task2b-active-plan.json').write_text(json.dumps(dict(tasks=[dict(
-            id='target_1',target_id=1,kind='normal',operation='rescue',robots=[],
+            id='target_1',target_id=1,kind='single',operation='rescue',robots=[],
             required_robots=['alpha'],requires_success=[])],states={'target_1':'running'})))
         self.plan=dict(action='cancel_robot',cancel_robots=['alpha'],tasks=[])
         request=self.infer('Stop alpha')
@@ -353,10 +404,10 @@ class RemoteConsoleTest(unittest.TestCase):
         self.round = self.run / 'task2b-round-1'
         self.round.mkdir()
         (self.run / 'task2b-ready').touch()
-        self.settings = dict(directory='/old/local/session', required_targets=[dict(id=1, type='normal')],
+        self.settings = dict(directory='/old/local/session', required_targets=[dict(id=1, type='single')],
                              cooperative=True, fleet=dict(localization_robots=['alpha', 'beta', 'gamma'], task_robots=dict(single_rescue=['alpha','beta','gamma'], cooperative_rescue=['alpha','beta','gamma'])))
         (self.run / 'mission-runtime.json').write_text(json.dumps(self.settings))
-        (self.run / 'cooperative-targets.json').write_text(json.dumps(dict(targets=[dict(id=1, type='normal', x=1., y=2.)])))
+        (self.run / 'cooperative-targets.json').write_text(json.dumps(dict(targets=[dict(id=1, type='single', x=1., y=2.)])))
         self.plan = dict(tasks=[dict(target_id=1, robots=['gamma'], requires_success=[])])
         self.release, self.started, self.chunked = threading.Event(), threading.Event(), threading.Event()
         self.release.set()
@@ -650,19 +701,66 @@ class RemoteConsoleTest(unittest.TestCase):
         self.assertEqual(result['status'], 'confirmed')
         self.assertEqual(before, (self.round / 'task2b-submitted.json').stat().st_mtime_ns)
 
-    def test_windows_history_arrows_and_edit_cursor(self):
-        # Draft, Up (old), Left, Backspace, new char, Down (draft), Up (old), Enter.
-        keys = iter(['d', '\xe0', 'H', '\xe0', 'K', '\b', 'X', '\xe0', 'P', '\xe0', 'H', '\r'])
-        fake = SimpleNamespace(getwch=lambda: next(keys))
-        with patch.dict(sys.modules, {'msvcrt': fake}), patch('sys.platform', 'win32'), \
-                patch('sys.stdin.isatty', return_value=True), contextlib.redirect_stdout(io.StringIO()):
-            editor = Editor(['old'])
-            editor.readline = None
-            self.assertEqual(editor.read('> '), 'old')
-        keys = iter(['\xe0', 'H', '\xe0', 'K', '\b', 'X', '\r'])
-        with patch.dict(sys.modules, {'msvcrt': fake}), patch('sys.platform', 'win32'), \
-                patch('sys.stdin.isatty', return_value=True), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(editor.read('> '), 'oXd')
+    def test_terminal_history_cursor_delete_home_end_and_digits(self):
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()), \
+                patch('sys.stdin.isatty', return_value=True):
+            editor = Editor(['old', '机器人4救援目标6'])
+            pipe.send_text('\x1b[A\x1b[H1\x1b[F2\x7f3\x1b[D\x1b[3~4\r')
+            self.assertEqual(editor.read('> '), '1机器人4救援目标64')
+            pipe.send_text('12345\x1b[D\x1b[D\x08\x1b[3~67\r')
+            self.assertEqual(editor.read('> '), '12675')
+            pipe.send_text('机器人٤救援目标٦\r')
+            self.assertEqual(editor.read('> '), '机器人4救援目标6')
+            pipe.send_text('\x1b[A\x1b[B新指令3\r')
+            self.assertEqual(editor.read('> '), '新指令3')
+
+    def test_native_edit_bindings_delete_one_character_and_move_to_boundaries(self):
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from prompt_toolkit.keys import Keys
+        from prompt_toolkit.buffer import Buffer
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()), \
+                patch('sys.stdin.isatty', return_value=True):
+            editor = Editor([])
+            # Exercise decoded native Windows key events, not ANSI text sequences.
+            for session in (editor.session, editor.confirm_session):
+                buffer = Buffer()
+                def press(key):
+                    matches = session.key_bindings.get_bindings_for_keys((key,))
+                    self.assertTrue(matches)
+                    matches[-1].handler(SimpleNamespace(current_buffer=buffer))
+                buffer.text = '机器人123'
+                buffer.cursor_position = len(buffer.text)
+                press(Keys.ControlH)
+                self.assertEqual(buffer.text, '机器人12')
+                press(Keys.Home)
+                self.assertEqual(buffer.cursor_position, 0)
+                press(Keys.ControlH)
+                self.assertEqual(buffer.text, '机器人12')
+                press(Keys.End)
+                self.assertEqual(buffer.cursor_position, len(buffer.text))
+                press(Keys.ControlHome)
+                press(Keys.Delete)
+                self.assertEqual(buffer.text, '器人12')
+                press(Keys.ControlEnd)
+                self.assertEqual(buffer.cursor_position, len(buffer.text))
+
+    def test_plan_preview_separates_cancellation_from_retained_task(self):
+        item = dict(status='ready', plan=dict(tasks=[], cancel_robots=['robot4']),
+                    tasks=[dict(target_id=6, kind='cooperative', required_robots=['robot2','robot3'])])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            show_plan(item)
+        shown = output.getvalue()
+        self.assertEqual(shown.count('LLM generated result'), 1)
+        self.assertIn('"cancel_robots": [\n    "robot4"', shown)
+        self.assertIn('目标 6 · rescue · cooperative · robot2, robot3', shown)
+        self.assertIn('取消机器人任务: robot4', shown)
+        self.assertLess(shown.index('Retained tasks'), shown.index('Changes'))
 
     def test_editor_loads_server_history_and_adds_input(self):
         editor = Editor(['old'])

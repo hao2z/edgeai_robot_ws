@@ -56,7 +56,7 @@ class SubmissionRecordsTest(unittest.TestCase):
             negate=0, free_thresh=.25, occupied_thresh=.65, mode='trinary')),
             encoding='utf-8')
         self.json('targets.json', dict(frame_id='map', targets=[
-            dict(id=17, type='normal', x=2, y=3),
+            dict(id=17, type='single', x=2, y=3),
             dict(id=18, type='cooperative', x=3, y=4, yaw=None)]))
         export(self.run_dir, self.run_dir / 'cooperative-map.yaml')
 
@@ -174,7 +174,7 @@ class SubmissionRecordsTest(unittest.TestCase):
 
     def test_operator_hooks_and_cutoff_snapshot(self):
         self.json('mission-runtime.json', dict(fleet=dict(localization_robots=ROSTER),
-                  required_targets=[dict(id=17, type='normal')]))
+                  required_targets=[dict(id=17, type='single')]))
         self.json('mission-reference.json', dict(arena_in_map=[1.0, 2.0, 0.3]))
         self.json('submission-robots.json', dict(monotonic_s=time.monotonic(), ros_s=5, robots={}))
         self.assertEqual(begin_session_stage(self.run_dir, 1)['ros_s'], 5)
@@ -223,7 +223,9 @@ class SubmissionRecordsTest(unittest.TestCase):
         self.assertEqual((data['north']['x'], data['north']['y'], data['north']['yaw']), (4, 6, 0))
         self.assertEqual(data['north']['status'], 'unknown')
         self.assertEqual(data['south']['pose_status'], 'missing')
-        self.assertEqual(data['west']['pose_status'], 'stale')
+        # An unchanged map correction remains valid; odometry dates the pose.
+        self.assertEqual(data['west']['pose_status'], 'available')
+        self.assertEqual(data['west']['pose_stamp'], dict(sec=10, nanosec=0))
 
 
 if __name__ == '__main__':

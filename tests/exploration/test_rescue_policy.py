@@ -46,7 +46,7 @@ class RescueTests(unittest.TestCase):
 
     def test_localized_normal_without_confirmation(self):
         rows = [dict(id=10, type='cooperative', confirmed=True, yaw=0., x=1., y=2., spread_m=.01),
-                dict(id=1, type='normal', confirmed=False, yaw=0., x=1., y=2., spread_m=.01)]
+                dict(id=1, type='single', confirmed=False, yaw=0., x=1., y=2., spread_m=.01)]
         goal = select_goal(self.c, dict(frame_id='map', targets=rows))
         self.assertEqual(goal['target_id'], 1)
         self.c['require_confirmation'] = True
@@ -59,16 +59,16 @@ class RescueTests(unittest.TestCase):
         self.assertAlmostEqual(abs(goal['yaw']), 3.141592653589793)
         self.assertEqual(goal['target_id'], 1)
 
-    def test_rescue_selects_only_normal_targets_on_the_manifest(self):
+    def test_rescue_selects_only_single_targets_on_the_manifest(self):
         registry = dict(frame_id='map', targets=[
-            dict(id=marker, type='normal', x=1., y=2., yaw=0., spread_m=.01, observations=observations)
+            dict(id=marker, type='single', x=1., y=2., yaw=0., spread_m=.01, observations=observations)
             for marker, observations in ((1, 20), (2, 1), (3, 2))])
         self.c['allowed_target_ids'] = [2, 3]
         self.assertEqual(select_goal(self.c, registry)['target_id'], 3)
 
     def test_search_selects_only_requested_cooperative_id(self):
         self.c.update(target_id=2,target_type='cooperative')
-        rows=[dict(id=1,type='normal',yaw=0.,x=1.,y=2.,spread_m=.01),
+        rows=[dict(id=1,type='single',yaw=0.,x=1.,y=2.,spread_m=.01),
               dict(id=2,type='cooperative',yaw=0.,x=3.,y=2.,spread_m=.01)]
         registry=dict(frame_id='map',targets=rows)
         self.assertEqual(select_goal(self.c,registry)['target_id'],2)
@@ -91,8 +91,8 @@ class RescueTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             registry = dict(frame_id='map', stamp_ns=42, targets=[
-                dict(id=1, type='normal', confirmed=True, x=1., y=2., yaw=.3),
-                dict(id=2, type='normal', confirmed=False, x=2., y=2., yaw=.3)])
+                dict(id=1, type='single', confirmed=True, x=1., y=2., yaw=.3),
+                dict(id=2, type='single', confirmed=False, x=2., y=2., yaw=.3)])
             (directory/'targets.json').write_text(json.dumps(registry))
             (directory/'map.yaml').write_text('resolution: 0.05\norigin: [0, 0, 0]\nimage: map.pgm\n')
             export(directory, directory/'map.yaml')
@@ -130,7 +130,7 @@ class RescueTests(unittest.TestCase):
         c = yaml.safe_load(config.read_text())
         validate_config(c)
         registry = dict(frame_id='map', targets=[
-            dict(id=1, type='normal', yaw=-1.5707963267948966, x=1., y=4.1, spread_m=.01),
+            dict(id=1, type='single', yaw=-1.5707963267948966, x=1., y=4.1, spread_m=.01),
             dict(id=2, type='cooperative', yaw=0., x=4.1, y=1., spread_m=.01)])
         goal = select_goal(c, registry)
         self.assertEqual(goal['target_id'], 1)

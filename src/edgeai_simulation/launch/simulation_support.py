@@ -12,7 +12,7 @@ def load_yaml(path):
         return yaml.safe_load(stream)
 
 
-def validate_targets(config):
+def validate_targets(config, *, require_poses=True):
     size = config['marker_size_m']
     panel = config['panel_size_m']
     if not 0 < size < panel:
@@ -25,8 +25,10 @@ def validate_targets(config):
         names.add(target['name'])
         if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', target['name']):
             raise ValueError('Invalid target name')
-        if target['type'] not in ('normal', 'cooperative'):
+        if target['type'] not in ('single', 'cooperative'):
             raise ValueError('Unknown target type')
+        if not require_poses and 'pose' not in target:
+            continue  # Marker assets/catalogues need no fictitious arena coordinates.
         if len(target['pose']) != 6 or not all(math.isfinite(v) for v in target['pose']):
             raise ValueError('Target pose must contain six finite values')
         if abs(target['pose'][3]) > 1e-9 or abs(target['pose'][4]) > 1e-9:
@@ -36,7 +38,7 @@ def validate_targets(config):
 def rescue_zones(target, config):
     x, y, _, _, _, yaw = target['pose']
     geometry = config['development_rescue_geometry']
-    offsets = [0.0] if target['type'] == 'normal' else [
+    offsets = [0.0] if target['type'] == 'single' else [
         -geometry['cooperative_lateral_offset_m'], geometry['cooperative_lateral_offset_m']]
     return [[x + geometry['normal_offset_m'] * math.cos(yaw) - offset * math.sin(yaw),
              y + geometry['normal_offset_m'] * math.sin(yaw) + offset * math.cos(yaw)]
@@ -65,14 +67,14 @@ def make_world(package_share, targets_path, output_path, arena_path=None):
         # Visual-only rescue disks do not affect lidar, collision, or autonomy.
         rules = config.get('rescue_rules', {}).get(target['type'])
         if rules is not None:
-            if target['type'] == 'normal' and 'target_radius_m' not in rules:
+            if target['type'] == 'single' and 'target_radius_m' not in rules:
                 x, y, _, _, _, yaw = target['pose']
                 offset = rules['normal_offset_m']
                 zones = [[x + offset * math.cos(yaw), y + offset * math.sin(yaw)]]
                 radius = rules['position_tolerance_m']
             else:
                 zones = [target['pose'][:2]]
-                radius = rules['target_radius_m' if target['type'] == 'normal' else 'radius_m']
+                radius = rules['target_radius_m' if target['type'] == 'single' else 'radius_m']
         elif 'rescue_radius_m' in target:
             zones, radius = [target['pose'][:2]], target['rescue_radius_m']
         else:
@@ -87,7 +89,7 @@ def make_world(package_share, targets_path, output_path, arena_path=None):
             ET.SubElement(cylinder, 'radius').text = str(radius)
             ET.SubElement(cylinder, 'length').text = '0.002'
             material = ET.SubElement(visual, 'material')
-            color = '0.1 0.7 0.2 0.5' if target['type'] == 'normal' else '0.1 0.3 0.9 0.5'
+            color = '0.1 0.7 0.2 0.5' if target['type'] == 'single' else '0.1 0.3 0.9 0.5'
             ET.SubElement(material, 'ambient').text = color
             ET.SubElement(material, 'diffuse').text = color
             ET.SubElement(visual, 'transparency').text = '0.5'

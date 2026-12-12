@@ -20,5 +20,5 @@ python3 "$PROJECT_ROOT/src/edgeai_exploration/tools/prepare_frontier_runtime.py"
 bash "$PROJECT_ROOT/scripts/ros/with-ros-env.sh" env ROS_DISTRO=jazzy CMAKE_BUILD_PARALLEL_LEVEL=2 \
     colcon --log-base "$cache/frontier-log" build --base-paths "$cache/frontier-coordinated-src" \
     --build-base "$cache/frontier-coordinated-build" --install-base "$cache/frontier-install" \
-    --cmake-args -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+    --cmake-args -DBUILD_TESTING="${EDGEAI_BUILD_TESTING:-ON}" -DCMAKE_BUILD_TYPE=Release
 printf '%s\n' "$revision repeat-gain-v4-monitor" 'joint-monitor-v1' 'joint-monitor-v2-candidates' 'frontier-approaches-v1' > "$cache/frontier-install/edgeai-recovery-owner"

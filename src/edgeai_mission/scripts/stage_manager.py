@@ -1,6 +1,6 @@
 """Local stage/lifecycle owner, controlled through ROS by mission or operator."""
 import argparse
-from edgeai_nav.clock_config import ros_time_argument
+from edgeai_runtime.clock_config import ros_time_argument
 import fcntl
 import json
 import math
@@ -17,12 +17,12 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
-from edgeai_mission.action import ManageStage
+from edgeai_interfaces.action import ManageStage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from edgeai_tasks.stage_runtime import OPERATIONS, StageRuntime
-from edgeai_tasks.runtime_resources import bundle
-from edgeai_tasks.mapping_reference import MappingReference
+from edgeai_runtime.runtime_resources import bundle
+from edgeai_mapping.mapping_reference import MappingReference
 
 
 class StageManager(Node):
@@ -35,18 +35,24 @@ class StageManager(Node):
         self.prefix = '/mapping/runtime' if self.remote else '/mission/stages'
         self.reference = MappingReference(self, config) if config.get('fleet') else None
         self.telemetry = None
-        if self.remote and config.get('fleet'):
-            from edgeai_tasks.fleet_telemetry import LocalTelemetry
+        from edgeai_runtime.deployment import distributed
+        if self.remote and config.get('fleet') and not distributed(config):
+            from edgeai_runtime.fleet_telemetry import LocalTelemetry
             self.telemetry = LocalTelemetry(self, config)
         self.shutting_down = threading.Event()
         self.reservation = threading.Lock()
         group = ReentrantCallbackGroup()
         self.robots = None
         if config.get('fleet'):
-            from edgeai_tasks.robot_runtime import RobotRuntime
+            if distributed(config):
+                from edgeai_runtime.robot_runtime_client import RobotRuntimeClient as RobotRuntime
+            else:
+                from edgeai_runtime.robot_runtime import RobotRuntime
             self.robots = RobotRuntime(self, config, self.runtime, group)
         self.publisher = self.create_publisher(String, self.prefix+'/state',
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.robot_state_publisher = self.create_publisher(String, '/mapping/runtime/state',
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)) if distributed(config) and not self.remote else None
         self.action = ActionServer(self, ManageStage, self.prefix+'/manage', self.execute,
             goal_callback=self.goal, cancel_callback=lambda _: CancelResponse.ACCEPT,
             callback_group=group)
@@ -54,13 +60,16 @@ class StageManager(Node):
                                         callback_group=group)
         self.resources = self.create_service(Trigger, self.prefix+'/snapshot', self.snapshot,
                                              callback_group=group)
+        self.robot_resources = self.create_service(Trigger, '/mapping/runtime/robot_snapshot',
+            self.robot_snapshot, callback_group=group) if distributed(config) else None
         self.timer = self.create_timer(1., self.publish, callback_group=group,
                                       clock=rclpy.clock.Clock())
         self.publish()
 
     def goal(self, request):
         if (self.shutting_down.is_set() or request.operation not in OPERATIONS or
-                (self.remote and request.operation not in ('save_map', 'start_mapping', 'stop_mapping', 'start_localization', 'stop_localization')) or
+                (self.remote and request.operation not in ('save_map', 'export_targets', 'start_mapping', 'stop_mapping',
+                    'start_localization', 'stop_localization', 'activate_search', 'activate_rescue')) or
                 not math.isfinite(request.timeout_sec) or request.timeout_sec < 0):
             return GoalResponse.REJECT
         return GoalResponse.ACCEPT if self.reservation.acquire(False) else GoalResponse.REJECT
@@ -92,7 +101,9 @@ class StageManager(Node):
         return data
 
     def publish(self):
-        self.publisher.publish(String(data=json.dumps(self.state())))
+        message=String(data=json.dumps(self.state()))
+        self.publisher.publish(message)
+        if self.robot_state_publisher:self.robot_state_publisher.publish(message)
 
     def status(self, _, response):
         response.success = True
@@ -105,6 +116,15 @@ class StageManager(Node):
             response.success = True
         except (OSError, ValueError) as error:
             response.success = False
+            response.message = str(error)
+        return response
+
+    def robot_snapshot(self, _, response):
+        from edgeai_runtime.deployment import robot_bundle
+        try:
+            response.message = json.dumps(robot_bundle(self.config))
+            response.success = True
+        except (OSError, ValueError) as error:
             response.message = str(error)
         return response
 

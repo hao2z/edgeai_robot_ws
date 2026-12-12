@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path[:0]=[str(ROOT/'src/edgeai_mission'),str(ROOT/'src/edgeai_mission/scripts')]
+sys.path[:0]=[str(ROOT/'src/edgeai_mission'), str(ROOT/'src/edgeai_runtime'), str(ROOT/'src/edgeai_mapping'),str(ROOT/'src/edgeai_mission/scripts')]
 from prepare_mission import load_task2b_plan
 from edgeai_tasks.instruction_plan import prepare_instruction
 
@@ -22,14 +22,14 @@ class InstructionPlan(unittest.TestCase):
         self.temporary=tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.directory=Path(self.temporary.name)
-        self.manifest=[dict(id=1,type='normal'),dict(id=10,type='cooperative')]
+        self.manifest=[dict(id=1,type='single'),dict(id=10,type='cooperative')]
         self.config=dict(directory=str(self.directory),required_targets=self.manifest,
                          cooperative=True,
                          fleet=dict(localization_robots=['robot1','robot2','robot3','robot4'],
                             task_robots=dict(single_rescue=['robot1','robot2','robot3'],
                                             cooperative_rescue=['robot1','robot2','robot3'])))
         (self.directory/'cooperative-targets.json').write_text(json.dumps(dict(frame_id='map',
-            targets=[dict(id=1,type='normal',x=.5,y=.5,yaw=0.)])))
+            targets=[dict(id=1,type='single',x=.5,y=.5,yaw=0.)])))
         (self.directory/'mission-reference.json').write_text(json.dumps(dict(mapping_start_pose=[1.,1.,math.pi/2])))
         Image.new('L',(30,30),255).save(self.directory/'map.pgm')
         (self.directory/'cooperative-map.yaml').write_text('image: map.pgm\nresolution: 0.1\norigin: [0,0,0]\nfree_thresh: 0.196\n')
@@ -155,9 +155,33 @@ class InstructionPlan(unittest.TestCase):
         request=json.loads(opener.open.call_args.args[0].data)
         self.assertIn('robot1, robot2, robot3',request['messages'][0]['content'])
         self.assertIn('+X east',request['messages'][0]['content'])
-        self.assertIn('location',request['response_format']['schema']['properties']['tasks']['items']['properties'])
+        branches=request['response_format']['schema']['properties']['tasks']['items']['oneOf']
+        self.assertIn('location',branches[1]['required'])
         self.assertEqual(record['request'],request)
         self.assertEqual(record['finish_reason'],'stop')
+
+    def test_navigation_schema_requires_coordinates_or_known_target(self):
+        from jsonschema import Draft202012Validator
+        spec=importlib.util.spec_from_file_location('navigation_schema_console',ROOT/'scripts/llm/task2b-console.py')
+        console=importlib.util.module_from_spec(spec);spec.loader.exec_module(console)
+        request=json.loads((ROOT/'scripts/llm/task2b-example-request.json').read_text())
+        console.constrain_navigation_schema(request,self.manifest,
+            dict(active_plan=dict(tasks=[dict(target_id=100001)])))
+        validator=Draft202012Validator(request['response_format']['schema'])
+        def row(**fields):return dict(target_id=100000,requires_success=[],operation='navigate',**fields)
+        valid=[row(location=dict(x=1.,y=0.)),
+               row(location=dict(relative_to=1,east_m=1.,north_m=0.)),
+               dict(target_id=1,requires_success=[],operation='navigate'),
+               dict(target_id=100001,requires_success=[],operation='navigate'),
+               dict(target_id=1,requires_success=[])]
+        invalid=[row(),row(location=dict(x=1.)),row(location=dict(y=0.)),
+                 row(location=dict(relative_to=1,east_m=1.)),
+                 row(location=dict(x=1.,y=0.),dwell_s=0.),
+                 row(location=dict(x=1.,y=0.),radius_m=0.)]
+        for task in valid:
+            with self.subTest(task=task):self.assertTrue(validator.is_valid(dict(tasks=[task])))
+        for task in invalid:
+            with self.subTest(task=task):self.assertFalse(validator.is_valid(dict(tasks=[task])))
 
     def test_cancel_only_and_unrepresentable_instructions(self):
         self.assertEqual(self.compile([]),[])
@@ -171,22 +195,35 @@ class InstructionPlan(unittest.TestCase):
         registry['targets'].append(dict(id=10,type='cooperative',x=2.,y=2.,yaw=0.))
         (self.directory/'cooperative-targets.json').write_text(json.dumps(registry))
         tasks=self.compile([dict(target_id=1,rescue_type='cooperative',requires_success=[]),
-                            dict(target_id=10,rescue_type='normal',requires_success=[])])
+                            dict(target_id=10,rescue_type='single',requires_success=[])])
         config=dict(self.config,cooperative=False)
         result=prepare_instruction(config,tasks)
         self.assertTrue(result['cooperative'])
         kinds={t['id']:t['type'] for t in result['instruction_registry']['targets']}
         self.assertEqual(kinds[1],'cooperative')
-        self.assertEqual(kinds[10],'normal')
+        self.assertEqual(kinds[10],'single')
 
 
 class Task2BPlanValidation(unittest.TestCase):
+    def test_prompt_examples_are_accepted_by_the_actual_plan_interface(self):
+        import yaml
+        catalogue=yaml.safe_load((ROOT/'src/edgeai_mission/config/competition_targets.yaml').read_text())['targets']
+        examples=[json.loads(line) for line in (ROOT/'scripts/llm/task2b-prompt.txt').read_text().splitlines()
+                  if line.startswith('{"')]
+        self.assertTrue(examples)
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'example.json'
+            for index,example in enumerate(examples):
+                with self.subTest(example=index):
+                    path.write_text(json.dumps(example))
+                    load_task2b_plan(path,catalogue,['robot1','robot2','robot3','robot4'],dependency_targets=[1])
+
     def load(self, rows, *, dependency_targets=(), **envelope):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'plan.json'
             path.write_text(json.dumps(dict(tasks=rows, **envelope)), encoding='utf-8')
             return load_task2b_plan(
-                path, [dict(id=1, type='normal'), dict(id=10, type='cooperative')],
+                path, [dict(id=1, type='single'), dict(id=10, type='cooperative')],
                 ['robot1', 'robot2', 'robot3'], dependency_targets=dependency_targets,
             )
 
@@ -199,7 +236,7 @@ class Task2BPlanValidation(unittest.TestCase):
         self.assertEqual(first, dict(id='target_1', target_id=1, update='assign',
             kind='cooperative', operation='rescue', robots=[], requires_success=[],
             robot_count=3, required_robots=['robot2'], radius_m=0.8, dwell_s=12))
-        self.assertEqual(second['kind'], 'normal')
+        self.assertEqual(second['kind'], 'single')
         self.assertEqual(second['requires_success'], ['target_1'])
         self.assertNotIn('required_robots', second)
 

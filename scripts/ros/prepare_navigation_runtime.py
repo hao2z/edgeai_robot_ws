@@ -89,7 +89,7 @@ from fleet_config import configure_peer_costmaps, namespaced_config
 peer=yaml.safe_load((source.parent/'peer_costmap.yaml').read_text())
 configure_peer_costmaps(config,'robot1',peer,tuple(f'robot{i+1}' for i in range(count)))
 config=namespaced_config(config,'robot1')
-from edgeai_nav.clock_config import use_sim_time, configure_time
+from edgeai_runtime.clock_config import use_sim_time, configure_time
 simulated=use_sim_time()
 configure_time(config,simulated)
 output.write_text(yaml.safe_dump(config, sort_keys=False))

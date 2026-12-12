@@ -13,4 +13,6 @@ ament_target_dependencies(gyro_odometry rclcpp geometry_msgs nav_msgs sensor_msg
 install(TARGETS gyro_odometry DESTINATION lib/${PROJECT_NAME})
 
 install(DIRECTORY config launch worlds models maps tools scripts DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../../config/arenas/
+  DESTINATION share/${PROJECT_NAME}/config FILES_MATCHING PATTERN "*.yaml" PATTERN "real_test.yaml" EXCLUDE)
 ament_package()

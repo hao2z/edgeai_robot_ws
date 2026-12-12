@@ -10,7 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT/'src/edgeai_mission'))
 sys.path.insert(0, str(ROOT/'scripts/remote'))
-from edgeai_tasks.runtime_resources import bundle, install
+from edgeai_runtime.runtime_resources import bundle, install
 from mission_routes import routes
 
 

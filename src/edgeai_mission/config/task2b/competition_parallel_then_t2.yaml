@@ -1,8 +1,8 @@
-# T1 and T3 are independent; only T1 gates T2.
+# S1 and S3 are independent; only S1 gates S2.
 tasks:
   - target_id: 1
     requires_success: []
-  - target_id: 3
+  - target_id: 4
     requires_success: []
-  - target_id: 2
+  - target_id: 3
     requires_success: [1]

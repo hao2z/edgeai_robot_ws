@@ -10,7 +10,7 @@ import unittest
 import rclpy
 from rclpy.action import ActionClient
 from ament_index_python.packages import get_package_prefix
-from edgeai_mission.action import ExecuteTask
+from edgeai_interfaces.action import ExecuteTask
 
 WORKER = '''
 import json, signal, sys, time

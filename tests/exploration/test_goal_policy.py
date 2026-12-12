@@ -12,6 +12,20 @@ from goal_policy import managed_trees, POLICIES, CONTROLLERS
 
 
 class GoalTrees(unittest.TestCase):
+    def test_controller_failure_reaches_outer_recovery_without_local_clear(self):
+        source=ROOT/'src/edgeai_navigation/config/behavior_trees/navigate_with_recovery.xml'
+        with tempfile.TemporaryDirectory() as tmp:
+            for policy,path in managed_trees(source,tmp,namespace='/robot3').items():
+                with self.subTest(policy=policy):
+                    tree=ET.parse(path)
+                    recovery=tree.find('.//RecoveryNode[@name="NavigateRecovery"]')
+                    follow=recovery.find('./PipelineSequence/PublishActivePath/FollowPath')
+                    self.assertIsNotNone(follow)
+                    self.assertEqual(follow.get('error_code_id'),'{follow_path_error_code}')
+                    self.assertIsNotNone(recovery.find('./Fallback[@name="RecoveryFallback"]'))
+                    self.assertFalse(any(node.get('service_name')=='local_costmap/clear_entirely_local_costmap'
+                                         for node in tree.iter('ClearEntireCostmap')))
+
     def test_recovery_action_overrides_reach_every_policy_and_yield_branch(self):
         config_dir=ROOT/'src/edgeai_navigation/config'
         actions=yaml.safe_load((config_dir/'recovery_actions.yaml').read_text())
@@ -38,10 +52,12 @@ class GoalTrees(unittest.TestCase):
                     for selector in selectors:
                         for key in ('distances','angles','occupied_distances','occupied_angles'):
                             self.assertEqual(selector.get(key),';'.join(map(str,actions[key])))
-                        for key in ('max_distance','max_angle','retry_progress_m'):
+                        for key in ('max_distance','max_angle','retry_progress_m','retry_progress_rad',
+                                    'reverse_penalty','continuation_bonus','max_same_direction',
+                                    'unchecked_distance','unchecked_angle'):
                             self.assertEqual(float(selector.get(key)),actions[key])
                     guards=list(tree.iter('RecoveryMotionProgress'))
-                    self.assertGreaterEqual(len(guards),4)
+                    self.assertGreaterEqual(len(guards),3)
                     for guard in guards:
                         self.assertEqual(float(guard.get('timeout_s')),2.3)
                         self.assertEqual(float(guard.get('distance_m')),.007)
@@ -53,11 +69,7 @@ class GoalTrees(unittest.TestCase):
                     for node in tree.iter():
                         if node.tag == 'Spin':
                             self.assertEqual(float(node.get('time_allowance')),8.)
-                            if node.get('server_name') == 'spin_occupied_unchecked':
-                                self.assertEqual(float(node.get('spin_dist')),
-                                                 -.32 if node.get('name') == 'UncheckedRight' else .32)
-                            else:
-                                self.assertEqual(node.get('spin_dist'),'{recovery_angle}')
+                            self.assertEqual(node.get('spin_dist'),'{recovery_angle}')
                         elif node.tag in ('BackUp','DriveOnHeading'):
                             server=node.get('server_name','')
                             unchecked=server == 'escape_occupied_unchecked'
@@ -66,10 +78,7 @@ class GoalTrees(unittest.TestCase):
                                              .02 if unchecked else .025 if occupied else .07)
                             self.assertEqual(float(node.get('time_allowance')),12. if unchecked or occupied else 5.)
                             distance=node.get('backup_dist' if node.tag == 'BackUp' else 'dist_to_travel')
-                            if unchecked:
-                                self.assertEqual(float(distance),-.09 if node.get('name') == 'UncheckedReverse' else .09)
-                            else:
-                                self.assertEqual(distance,'{recovery_distance}')
+                            self.assertEqual(distance,'{recovery_distance}')
             # Typos, missing keys, bad shapes and unsafe bounds must fail at generation.
             for key,value in (('typo',1),('distances',.1),('max_angle',[.7]),
                               ('ordinary_linear_speed',False),('unchecked_angle',float('nan')),
@@ -136,10 +145,14 @@ class GoalTrees(unittest.TestCase):
                 self.assertEqual([branch.get('name') for branch in motion],
                                  ['CheckedRecovery', 'UncheckedRecovery'])
                 checked, unchecked = motion
-                self.assertEqual([action.tag for action in unchecked], ['Sequence'] * 4)
-                self.assertEqual([a.get('spin_dist') for a in unchecked.iter('Spin')], ['0.35', '-0.35'])
+                self.assertEqual(unchecked.tag,'RetryRecovery')
+                self.assertEqual(unchecked.get('max_total_attempts'),'8')
+                selectors=unchecked.findall('./Sequence/Fallback/SelectRecovery')
+                self.assertEqual(len(selectors),2)
+                self.assertEqual(selectors[1].get('unchecked'),'true')
+                self.assertEqual([a.get('spin_dist') for a in unchecked.iter('Spin')], ['{recovery_angle}'])
                 self.assertTrue(all(a.get('server_name') == 'spin_occupied_unchecked' for a in unchecked.iter('Spin')))
-                self.assertTrue(all(branch.find('SubTree').get('ID') == 'RecoveryStartCheck' for branch in unchecked))
+                self.assertIsNotNone(unchecked.find('./Sequence/SubTree[@ID="RecoveryStartCheck"]'))
                 self.assertIsNotNone(checked.find('.//RetryRecovery/Sequence/SubTree[@ID="RecoveryStartCheck"]'))
                 probe = tree.find('./BehaviorTree[@ID="RecoveryStartCheck"]/Fallback')
                 self.assertEqual(probe.find('ComputePathToPose').get('planner_id'), planner)

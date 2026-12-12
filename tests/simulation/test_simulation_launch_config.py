@@ -23,9 +23,10 @@ class SimulationLaunchConfig(unittest.TestCase):
         share = ROOT/'src/edgeai_simulation'
         context = LaunchContext()
         context.launch_configurations.update(
-            robot_count='2', multi_robot='true',
-            robots_file=str(share/'config/robots_midterm.yaml'),
-            targets_file=str(share/'config/targets_midterm.yaml'),
+            robot_count='2', multi_robot='true', spawn_perturbation_file='', headless_rendering='false',
+            depth_obstacles='false',
+            robots_file=str(ROOT/'config/arenas/robots_midterm.yaml'),
+            targets_file=str(ROOT/'config/arenas/targets_midterm.yaml'),
             world_file=str(share/'worlds/midterm.sdf'), imu_file=str(share/'config/imu.yaml'),
             gui='true', truth='true', navigation_test='false', slam='true',
             use_robot_pose='true', rviz='false', clock_rate=clock_rate)
@@ -42,13 +43,11 @@ class SimulationLaunchConfig(unittest.TestCase):
             self.process_specs = [call.kwargs for call in processes.call_args_list]
             return actions
 
-    def test_two_robot_slam_launch_with_lazy_cloud(self):
+    def test_two_robot_slam_launch_without_unused_cloud(self):
         with tempfile.TemporaryDirectory() as temporary:
             actions = self.construct(temporary, EDGEAI_EAGER_POINT_CLOUD='false', EDGEAI_JOINT_MAPPING='false')
             directory = Path(temporary)
-            cloud = yaml.safe_load((directory/'robot1-cloud-bridge.yaml').read_text())
-            self.assertTrue(cloud[0]['lazy'])
-            self.assertEqual(cloud[0]['ros_topic_name'], '/robot1/camera/points')
+            self.assertFalse((directory/'robot1-cloud-bridge.yaml').exists())
             self.assertFalse((directory/'robot2-cloud-bridge.yaml').exists())
             filtering = yaml.safe_load((directory/'fleet-filter.yaml').read_text())
             self.assertIn('relative_pose', filtering['fleet_scan_filter']['ros__parameters'])
@@ -67,7 +66,7 @@ class SimulationLaunchConfig(unittest.TestCase):
             self.assertEqual(clocks[1]['arguments'], ['messages', '/simulation/clock_raw', '100.0', '/clock'])
             self.assertEqual(clocks[1]['parameters'][0], dict(use_sim_time=False, use_wall_clock=True, lazy=False))
 
-    def test_camera_retains_original_30_hz_and_follower_has_no_camera(self):
+    def test_camera_rate_override_and_follower_has_no_camera(self):
         for value in (None, '30', 'invalid'):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ):
                 os.environ.pop('EDGEAI_CAMERA_RATE', None)
@@ -76,7 +75,7 @@ class SimulationLaunchConfig(unittest.TestCase):
                 robots = [n for n in self.node_specs if n.get('name') == 'robot_state_publisher']
                 first, second = [ET.fromstring(n['parameters'][0]['robot_description']) for n in robots]
                 camera = first.find(".//sensor[@name='rgbd_camera']")
-                self.assertEqual(float(camera.findtext('update_rate')), 30.)
+                self.assertEqual(float(camera.findtext('update_rate')), 30. if value == '30' else 15.)
                 self.assertIsNone(second.find(".//sensor[@name='rgbd_camera']"))
                 self.assertEqual(first.findtext(".//sensor[@name='lidar_sensor']/update_rate"), '20')
 

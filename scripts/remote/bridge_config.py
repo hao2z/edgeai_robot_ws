@@ -9,18 +9,15 @@ from pathlib import Path
 REMOTE_CYCLONEDDS_URI = (
     '<CycloneDDS><Domain><General><Interfaces><NetworkInterface name="lo"/>'
     '</Interfaces><AllowMulticast>false</AllowMulticast></General><Discovery>'
-    '<ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>120</MaxAutoParticipantIndex>'
+    '<ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>200</MaxAutoParticipantIndex>'
     '<Peers><Peer Address="127.0.0.1"/></Peers></Discovery></Domain></CycloneDDS>'
 )
 
 
-def make_config(role, domain, endpoint, token_file, routes):
+def make_config(role, domain, endpoint, token_file, routes=None):
     token = Path(token_file).read_text().strip()
     if not token:
         raise ValueError('Empty bridge credential')
-    interfaces = {key: list(routes.get(key, [])) for key in (
-        'publishers', 'subscribers', 'service_servers', 'service_clients',
-        'action_servers', 'action_clients')}
     auth = {'user': 'edgeai', 'password': token} if role == 'local' else {
         'dictionary_file': str(Path(token_file).with_suffix('.users').resolve())}
     if role == 'remote':
@@ -34,11 +31,18 @@ def make_config(role, domain, endpoint, token_file, routes):
         'scouting': {'multicast': {'enabled': False}, 'gossip': {'enabled': False}},
         'transport': {'auth': {'usrpwd': auth}},
         'plugins': {'ros2dds': {
-            'domain': domain, 'allow': interfaces,
+            'domain': domain,
             # The host bridge and host-network container must use the same
             # localhost discovery mode, including its unicast peer discovery.
             **({'ros_automatic_discovery_range': 'LOCALHOST'} if role == 'remote' else {}),
-            'queries_timeout': {'default': 5.0, 'services': 15.0,
+            # Slow management/resource operations must not lose their reply at
+            # the transport's former 15s limit while still running remotely.
+            # Specific expressions precede the catch-all (Zenoh 1.10.2 syntax).
+            'queries_timeout': {'default': 5.0, 'services': [
+                '.*/runtime/(set_enabled|restart_navigation)=120.0',
+                '/?mapping/runtime/(snapshot|robot_snapshot)=120.0',
+                '.*/slam_toolbox/(export_graph|finalize_anchors)=120.0',
+                '.*=15.0'],
                 'actions': {'send_goal': 15.0, 'cancel_goal': 15.0, 'get_result': 86400.0}},
         }},
     }
@@ -50,13 +54,12 @@ def main():
     p.add_argument('--domain', type=int, required=True)
     p.add_argument('--endpoint', required=True)
     p.add_argument('--token-file', type=Path, required=True)
-    p.add_argument('--routes', type=Path, required=True)
+    p.add_argument('--routes', type=Path, help='Deprecated; interfaces are unrestricted')
     p.add_argument('--output', type=Path, required=True)
     a = p.parse_args()
     if not 0 <= a.domain <= 232:
         p.error('DDS domain must be between 0 and 232')
-    c = make_config(a.role, a.domain, a.endpoint, a.token_file,
-                    json.loads(a.routes.read_text()))
+    c = make_config(a.role, a.domain, a.endpoint, a.token_file)
     a.output.parent.mkdir(parents=True, exist_ok=True)
     a.output.write_text(json.dumps(c, indent=2) + '\n')
     a.output.chmod(0o600)

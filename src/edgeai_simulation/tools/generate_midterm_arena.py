@@ -41,7 +41,7 @@ def generate(share):
         box(world, name, x, y, .25, sx, sy, .5)
     box(world, 'O2', 2.2, 2.0, .25, .6, 1.0, .5, '0.45 0.45 0.45 1')
     box(world, 'O3', 4.4, 3.6, .25, .8, .6, .5, '0.45 0.45 0.45 1')
-    config = yaml.safe_load((share / 'config/targets_midterm.yaml').read_text())
+    config = yaml.safe_load((Path(__file__).resolve().parents[3] / 'config/arenas/targets_midterm.yaml').read_text())
     for target in config['targets']:
         x, y, height, *_ = target['pose']
         name = target['name']

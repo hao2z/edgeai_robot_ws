@@ -26,6 +26,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from tf2_ros import Buffer, TransformListener, TransformException
 from aruco_geometry import detector, estimate, transform_point, rotation_matrix, rotation_quaternion, fuse_quaternions
 from landmark_anchors import AnchorGraph
+from observation_transport import encode_observation, decode_observation
 
 
 class Targets(Node):
@@ -33,7 +34,8 @@ class Targets(Node):
         super().__init__('aruco_targets',**kwargs)
         defaults = dict(image_topic='/camera/image', camera_info_topic='/camera/camera_info',
                         optical_frame='camera_optical_frame', robot_id='', camera_robots='', dictionary='DICT_4X4_50',
-                        marker_size_m=.20, processing_hz=30.0, max_image_age_s=.5,
+                        observation_role='combined', camera_initially_enabled=True,
+                        marker_size_m=.16, processing_hz=30.0, max_image_age_s=.5,
                         min_marker_side_px=6.0, max_reprojection_error_px=2.5,
                         min_distance_m=.15, max_distance_m=5.0, confirmation_observations=3,
                         fusion_window_s=20.0, max_observations_per_id=20,
@@ -45,6 +47,9 @@ class Targets(Node):
         for key, value in defaults.items():
             self.declare_parameter(key, value)
         self.p = {k: self.get_parameter(k).value for k in defaults}
+        self.role = self.p['observation_role']
+        if self.role not in ('combined','detector','registry'):
+            raise ValueError('Unknown observation role')
         if self.p['marker_size_m'] <= 0 or self.p['processing_hz'] <= 0:
             raise ValueError('Marker size and processing rate must be positive')
         if self.p['confirmation_observations'] < 1 or self.p['max_observations_per_id'] < self.p['confirmation_observations']:
@@ -85,34 +90,62 @@ class Targets(Node):
         if self.output:
             self.output.mkdir(parents=True, exist_ok=True)
         robots = [r.strip() for r in self.p['camera_robots'].split(',') if r.strip()]
-        if len(set(robots)) != len(robots) or any(r not in ('robot1', 'robot2', 'robot3', 'robot4') for r in robots):
+        if len(set(robots)) != len(robots) or any(not r.replace('_','').isalnum() for r in robots):
             raise ValueError('camera_robots must contain unique fleet robot names')
         self.camera_subscriptions = {}
         self.camera_changed = lambda *_: None
         registered = list(dict.fromkeys(robots+[r for r in os.environ.get('EDGEAI_ROBOT_NAMES', '').split(',') if r]))
+        self.registered_robots = registered
+        self.observation_stamps = {}
         self.perception_services = []
-        for robot in registered:
+        for robot in registered if self.role!='registry' else []:
             self.camera_inputs[robot] = dict(latest=None, info=None, last_stamp=None)
             self.source_stats[robot] = Counter()
             self.perception_services.append(self.create_service(SetBool, '/'+robot+'/perception/set_enabled',
                 lambda req, res, r=robot: self.set_camera_enabled(r, req, res)))
-            if robot in robots:self.set_camera_enabled(robot, SetBool.Request(data=True), SetBool.Response())
-        if not robots:
+            if robot in robots and self.p['camera_initially_enabled']:
+                self.set_camera_enabled(robot, SetBool.Request(data=True), SetBool.Response())
+        if not robots and self.role=='combined':
             self.create_subscription(Image, self.p['image_topic'], self.image, qos_profile_sensor_data)
             self.create_subscription(CameraInfo, self.p['camera_info_topic'], self.camera, qos_profile_sensor_data)
-        self.observations = self.create_publisher(String, 'targets/observations', 10)
+        self.observations = self.create_publisher(String, ('/'+robots[0]+'/targets/observations') if self.role=='detector' and len(robots)==1 else 'targets/observations', 10)
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.estimates = self.create_publisher(String, 'targets/estimates', qos)
-        self.markers = self.create_publisher(MarkerArray, 'targets/markers', qos)
-        self.create_subscription(String,'/slam_toolbox/anchor_graph',self.graph_received,qos)
-        self.finalize_group=ReentrantCallbackGroup()
-        self.finalize_client=self.create_client(Trigger,'/slam_toolbox/finalize_anchors',callback_group=self.finalize_group)
-        self.finalize_service=self.create_service(Trigger,'targets/finalize_map',self.finalize_map,callback_group=self.finalize_group)
-        self.create_timer(1/self.p['processing_hz'], self.process)
-        self.create_timer(1/self.p['anchor_processing_hz'], self.update_anchors)
-        self.create_timer(1/self.p['target_publish_hz'], self.publish)
+        if self.role!='detector':
+            self.estimates = self.create_publisher(String, 'targets/estimates', qos)
+            self.markers = self.create_publisher(MarkerArray, 'targets/markers', qos)
+            self.create_subscription(String,'/slam_toolbox/anchor_graph',self.graph_received,qos)
+            self.finalize_group=ReentrantCallbackGroup()
+            self.finalize_client=self.create_client(Trigger,'/slam_toolbox/finalize_anchors',callback_group=self.finalize_group)
+            self.finalize_service=self.create_service(Trigger,'targets/finalize_map',self.finalize_map,callback_group=self.finalize_group)
+            self.create_timer(1/self.p['anchor_processing_hz'], self.update_anchors)
+            self.create_timer(1/self.p['target_publish_hz'], self.publish)
+        else:
+            self.create_subscription(String,'/targets/estimates',self.registry_state,qos)
+        if self.role=='registry':
+            for robot in registered:
+                self.create_subscription(String,'/'+robot+'/targets/observations',self.observation_received,50)
+        else:
+            self.create_timer(1/self.p['processing_hz'], self.process)
         self.create_timer(5.0, self.publish_diagnostics)
         self.get_logger().info('TARGET_SEARCH_READY: ArUco探测已启用；仅使用图像、内参和TF，不控制导航')
+
+    def registry_state(self, message):
+        try:
+            value=json.loads(message.data)['map_binding']
+            self.mapping=value['mode']=='slam_graph'
+        except (KeyError,TypeError,ValueError):
+            self.warn('Invalid target registry state')
+
+    def observation_received(self, message):
+        try:
+            key,stamp,binding,row=decode_observation(message.data,self.registered_robots)
+            source=(binding['robot_id'],key)
+            if stamp<=self.observation_stamps.get(source,-1):return
+            self.observation_stamps[source]=stamp
+            if not self.mapping:binding.pop('pending_anchor',None)
+            self.accept(key,stamp,binding,row)
+        except (KeyError,TypeError,ValueError) as error:
+            self.warn('TARGET_OBSERVATION_INVALID: '+str(error))
 
     def set_camera_enabled(self, robot, request, response):
         if request.data and robot not in self.camera_subscriptions:
@@ -161,6 +194,10 @@ class Targets(Node):
                 self.stats['anchor_attached']+=1
 
     def accept(self,key,stamp,binding,row):
+        if self.role=='detector':
+            self.observations.publish(String(data=encode_observation(key,stamp,binding,row)))
+            self.stats['position_accepted']+=1
+            return
         point,_=self.graph.project(binding)
         history=self.records.setdefault(key,deque(maxlen=self.p['max_observations_per_id']))
         newest=max(stamp,history[-1][0] if history else stamp)
@@ -195,7 +232,7 @@ class Targets(Node):
         if binding.get('robot_id'):row['robot_id']=binding['robot_id']
         for field in ('robot_id','sensor_id'):
             if field in binding:row['anchor_'+field]=binding[field]
-        self.observations.publish(String(data=json.dumps(row)))
+        if self.role!='registry':self.observations.publish(String(data=json.dumps(row)))
         if self.output:
             with (self.output/'target-observations.jsonl').open('a') as f:f.write(json.dumps(row)+'\n')
         if first:self.get_logger().info(f'TARGET_FOUND: 发现 ArUco ID={key}')
@@ -476,7 +513,7 @@ def main():
     try:
         targets = Targets()
         nodes.append(targets)
-        suspect_enabled = (options.suspect_config is not None and
+        suspect_enabled = (targets.role!='registry' and options.suspect_config is not None and
             yaml.safe_load(options.suspect_config.read_text())['/**']['ros__parameters'].get('enabled', True))
         if options.suspect_config and not suspect_enabled:
             targets.get_logger().info('SUSPECT_DISABLED: no suspect nodes or sensor subscriptions created')
@@ -499,7 +536,8 @@ def main():
                     return
                 if robot in suspects:return
                 source = targets.camera_inputs[robot]
-                frames=[r+'/base_footprint' for r in targets.camera_inputs if r!=robot] or ['']
+                frames=[r+'/base_footprint' for r in os.environ.get('EDGEAI_FLEET_NAMES',
+                    ','.join(targets.camera_inputs)).split(',') if r and r!=robot] or ['']
                 suspect_args = ['--ros-args', '--params-file', str(options.suspect_config),
                                 '-p', f'panel_size_m:={options.suspect_panel_size}',
                                 '-p', f'odom_frame:={robot}/odom', '-p', f'laser_topic:=/{robot}/scan',

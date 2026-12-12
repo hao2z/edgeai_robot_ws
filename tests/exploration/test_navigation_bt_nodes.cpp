@@ -435,3 +435,71 @@ TEST_F(NavigationBT, RecoveryProgressRefreshesBudgetButNoProgressTerminates)
   calls=0; progress=false;tree=factory.createTreeFromText(xml,bb);
   EXPECT_EQ(run(tree),BT::NodeStatus::FAILURE); EXPECT_EQ(calls,2);
 }
+
+TEST_F(NavigationBT, AdaptiveSelectionContinuesPartialUsefulMotion)
+{
+  auto tree=selector();
+  ASSERT_EQ(run(tree),BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(bb->get<std::string>("kind"),"forward");
+  robot_x+=.01;  // Below history position reset, but real non-worsening progress.
+  tree.haltTree();
+  ASSERT_EQ(run(tree),BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(bb->get<std::string>("kind"),"forward");
+  EXPECT_DOUBLE_EQ(bb->get<double>("distance"),.1);
+}
+
+TEST_F(NavigationBT, UncheckedSelectionRemainsAvailableAfterCheckedCandidatesExhausted)
+{
+  auto checked=selector();
+  for(int i=0;i<12;++i){run(checked);checked.haltTree();}
+  auto unchecked=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><SelectRecovery unchecked="true" max_distance="0.20" max_angle="0.60" distances="0.05;0.10" angles="0.20;0.35" occupied_distances="0.02;0.035;0.05;0.075;0.10;0.15;0.20" occupied_angles="0.10;0.20;0.35;0.50;0.60" goal="{goal}" kind="{kind}" distance="{distance}" angle="{angle}"/></BehaviorTree></root>)",bb);
+  ASSERT_EQ(run(unchecked),BT::NodeStatus::SUCCESS);
+  EXPECT_TRUE(bb->get<std::string>("kind")=="unchecked" || bb->get<std::string>("kind")=="unchecked_spin");
+}
+
+TEST_F(NavigationBT, RecoveryHardCapSurvivesProgressBudgetReset)
+{
+  int count=0;
+  factory.registerSimpleAction("MovingButStillOccupied",[&](BT::TreeNode &){
+    ++count;bb->set("made_progress",true);return BT::NodeStatus::FAILURE;
+  });
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><RetryRecovery num_attempts="2" max_total_attempts="5" made_progress="{made_progress}"><MovingButStillOccupied/></RetryRecovery></BehaviorTree></root>)",bb);
+  EXPECT_EQ(run(tree),BT::NodeStatus::FAILURE);
+  EXPECT_EQ(count,5);
+}
+
+TEST_F(NavigationBT, SuccessfulYieldRetriesActualNavigationUntilItSucceeds)
+{
+  int yields=0,navigations=0;
+  factory.registerSimpleAction("TestYield",[&](BT::TreeNode &){++yields;return BT::NodeStatus::SUCCESS;});
+  factory.registerSimpleAction("TestNavigation",[&](BT::TreeNode &){
+    return ++navigations==3?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
+  });
+  auto tree=factory.createTreeFromText(R"(<root BTCPP_format="4"><BehaviorTree ID="Main">
+    <NavigateAfterYield><TestYield/><TestNavigation/></NavigateAfterYield>
+    </BehaviorTree></root>)",bb);
+  EXPECT_EQ(run(tree),BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(yields,3);EXPECT_EQ(navigations,3);
+}
+
+TEST_F(NavigationBT, FailedYieldReleasesLocalRecoveryAndHaltResetsLoop)
+{
+  int yields=0,navigations=0,fallbacks=0;
+  factory.registerSimpleAction("TestYield",[&](BT::TreeNode &){
+    return ++yields==1?BT::NodeStatus::SUCCESS:BT::NodeStatus::FAILURE;
+  });
+  factory.registerSimpleAction("TestNavigation",[&](BT::TreeNode &){++navigations;return BT::NodeStatus::FAILURE;});
+  factory.registerSimpleAction("TestFallback",[&](BT::TreeNode &){++fallbacks;return BT::NodeStatus::SUCCESS;});
+  const auto xml=R"(<root BTCPP_format="4"><BehaviorTree ID="Main"><Fallback>
+    <NavigateAfterYield><TestYield/><TestNavigation/></NavigateAfterYield><TestFallback/>
+    </Fallback></BehaviorTree></root>)";
+  auto tree=factory.createTreeFromText(xml,bb);
+  EXPECT_EQ(run(tree),BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(yields,2);EXPECT_EQ(navigations,1);EXPECT_EQ(fallbacks,1);
+  yields=0;navigations=0;
+  tree=factory.createTreeFromText(xml,bb);
+  EXPECT_EQ(tree.tickExactlyOnce(),BT::NodeStatus::RUNNING);
+  tree.haltTree();
+  EXPECT_EQ(run(tree),BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(navigations,0);  // Halt returns to yielding, whose next request fails.
+}

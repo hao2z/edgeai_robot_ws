@@ -7,7 +7,8 @@ if [[ $EDGEAI_ROS_BACKEND == native ]]; then
     }
     set +u
     source /opt/ros/jazzy/setup.bash
-    export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
+    export RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
+    export ROS_AUTOMATIC_DISCOVERY_RANGE=${ROS_AUTOMATIC_DISCOVERY_RANGE:-SUBNET}
     exec "$@"
 fi
 exec pixi run --manifest-path "$EDGEAI_ENV_MANIFEST" "$@"

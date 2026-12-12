@@ -41,10 +41,10 @@ def truth_level(message):
 def robot_for(source, node):
     for robot in filter(None, os.environ.get('EDGEAI_ROBOT_NAMES', '').split(',')):
         if (node.lstrip('/').startswith((robot+'.', robot+'/'))
-                or node in ('edgeai_navigation_diagnostics_'+robot, 'normal_rescue_'+robot)):
+                or node in ('edgeai_navigation_diagnostics_'+robot, 'single_rescue_'+robot)):
             return robot
     match = re.match(r'^/?(robot\d+)(?:[./]|$)', node) or re.match(
-        r'^(?:edgeai_navigation_diagnostics|normal_rescue)_(robot\d+)$', node)
+        r'^(?:edgeai_navigation_diagnostics|single_rescue)_(robot\d+)$', node)
     if match:
         return match[1]
     if source in ('nav', 'authority', 'explore') or node == 'edgeai_navigation_diagnostics':

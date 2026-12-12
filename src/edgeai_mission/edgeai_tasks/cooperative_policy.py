@@ -1,21 +1,11 @@
 """Small, ROS-independent geometry and joint rescue completion rules."""
 import math
 from itertools import combinations
-from edgeai_nav.geometry import compose, relative
+from edgeai_runtime.geometry import compose, relative, grid_cell as cell
 
 
 
 
-
-
-def cell(grid,x,y):
-    info=grid.info;o=info.origin
-    q=o.orientation
-    yaw=math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z))
-    p=relative([o.position.x,o.position.y,yaw],[x,y,0.])
-    u,v=math.floor(p[0]/info.resolution),math.floor(p[1]/info.resolution)
-    if not (0<=u<info.width and 0<=v<info.height):return -1
-    return grid.data[v*info.width+u]
 
 
 def footprint_clear(grid,pose,footprint,pad=.005):
@@ -60,7 +50,7 @@ def parking_pairs(grid,target,footprint,config):
             pose=[target['x']+radius*math.cos(yaw),target['y']+radius*math.sin(yaw),
                   math.atan2(-math.sin(yaw),-math.cos(yaw))]
             if footprint_clear(grid,pose,footprint,config.get('footprint_padding_m',.01)):candidates.append(pose)
-    # An incumbent need not sit on a newly generated ring (e.g. normal -> group rescue).
+    # An incumbent need not sit on a newly generated ring (e.g. single -> cooperative rescue).
     for pose in config.get('retained_parking_poses',[]):
         if (math.dist(pose[:2],[target['x'],target['y']])<=config['radius_m']-config['position_margin_m']
                 and footprint_clear(grid,pose,footprint,config.get('footprint_padding_m',.01))

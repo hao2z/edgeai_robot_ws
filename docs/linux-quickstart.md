@@ -26,7 +26,7 @@ bash edgeai.sh check
 
 | 命令 | 用途 |
 |---|---|
-| `bash edgeai.sh mission` | 默认集成任务，使用 RPP、Smac Lattice 和 midterm 场地，探索阶段墙钟上限为 3600 秒；可用 `--arena competition` 切换场地 |
+| `bash edgeai.sh mission` | 默认集成任务，使用 RPP、Smac Lattice 和 obstacle_rooms 场地，探索阶段墙钟上限为 3600 秒；可用 `--arena competition` 切换场地 |
 | `bash edgeai.sh mission --single-robot` | 单机建图和单目标救援对照 |
 | `bash edgeai.sh navigation` | 加载仿真真值地图与定位，单机手动选点测试 |
 | `bash edgeai.sh cooperative` | 使用上一轮运行参数，跳过探索/单机救援，直接做静态地图协作救援专项 |

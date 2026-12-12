@@ -15,8 +15,8 @@ from nav2_msgs.srv import ManageLifecycleNodes
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'src/edgeai_mission'))
-from edgeai_tasks.mission_fleet import fleet_layout
-from edgeai_tasks.robot_runtime import RobotRuntime
+from edgeai_runtime.mission_fleet import fleet_layout
+from edgeai_runtime.robot_runtime import RobotRuntime
 
 
 class StandbyRuntime(unittest.TestCase):
@@ -60,6 +60,28 @@ class StandbyRuntime(unittest.TestCase):
         self.assertEqual([r for r,s in state.items() if s['enabled']],['robot1','robot2'])
         self.runtime.launch.assert_not_called()
         self.assertEqual(len(self.owner.services),4)
+
+    def test_resume_localization_before_starting_cold_navigation(self):
+        self.states['/robot3/amcl/get_state']=2
+        def start_navigation(robot):
+            self.assertEqual(robot,'robot3')
+            self.assertEqual(self.states['/robot3/amcl/get_state'],3)
+            self.assertTrue(any('/localization_scan_filter/set_enabled' in call.args[1]
+                                for call in self.owner.call.call_args_list))
+        self.node.ensure_navigation.side_effect=start_navigation
+        self.owner.set_enabled('robot3',True)
+        self.node.ensure_navigation.assert_called_once_with('robot3')
+
+    def test_continuous_mapping_enable_disable_preserves_slam(self):
+        self.config['mapping']={'continuous':True}
+        self.runtime.localization_state.return_value=dict(ready=True,active_robots=['robot1','robot2'])
+        self.owner.snapshot()
+        self.owner.set_enabled('robot4',True)
+        self.owner.set_enabled('robot4',False)
+        calls=[call.args[1] for call in self.owner.call.call_args_list]
+        self.assertFalse(any('/localization_manager/' in name or '/localization_scan_filter/' in name for name in calls))
+        self.assertIn('/robot4/perception/set_enabled',calls)
+        self.assertNotIn('robot4',self.owner.active)
 
     def test_uninitialized_activation_is_rejected_without_launching(self):
         response=self.owner.request('robot4',SetBool.Request(data=True),SetBool.Response())
@@ -184,6 +206,47 @@ class LifecycleRepair(unittest.TestCase):
         self.owner.call.side_effect=call
         self.owner.navigation_lifecycle('robot1',float('inf'),restart=True)
         self.assertTrue(all(self.states['/robot1/'+n+'/get_state']==3 for n in self.owner.navigation_nodes('robot1')))
+
+
+class RuntimeQueryRetry(unittest.TestCase):
+    def test_lost_state_reply_retries_without_replaying_mutations(self):
+        from concurrent.futures import Future
+        from unittest.mock import patch
+        import time
+        for kind, expected in ((GetState, 2), (Trigger, 1)):
+            with self.subTest(kind=kind):
+                first, second = Future(), Future()
+                second.set_result(SimpleNamespace(success=True))
+                client = Mock()
+                client.service_is_ready.return_value = True
+                client.call_async.side_effect = [first, second]
+                node = SimpleNamespace(create_client=Mock(return_value=client),
+                                       destroy_client=Mock(), stopping=threading.Event())
+                owner = SimpleNamespace(node=node, group=None, config={
+                    'stage_management': {'lifecycle_query_timeout_s': .001}})
+                if kind is GetState:
+                    RobotRuntime.call(owner, kind, '/state', kind.Request(), time.monotonic()+.2)
+                    self.assertTrue(first.cancelled())
+                else:
+                    with self.assertRaises(TimeoutError):
+                        RobotRuntime.call(owner, kind, '/command', kind.Request(), time.monotonic()+.03)
+                self.assertEqual(client.call_async.call_count, expected)
+                node.destroy_client.assert_called_once_with(client)
+
+    def test_shutdown_interrupts_pending_query(self):
+        from concurrent.futures import Future
+        import time
+        client = Mock()
+        client.service_is_ready.return_value = True
+        client.call_async.return_value = Future()
+        stopping = threading.Event()
+        client.call_async.side_effect = lambda _: (stopping.set() or Future())
+        node = SimpleNamespace(create_client=Mock(return_value=client),
+                               destroy_client=Mock(), stopping=stopping)
+        owner = SimpleNamespace(node=node, group=None, config={})
+        with self.assertRaisesRegex(RuntimeError, 'runtime stopping'):
+            RobotRuntime.call(owner, GetState, '/state', GetState.Request(), time.monotonic()+30)
+        node.destroy_client.assert_called_once_with(client)
 
 
 if __name__=='__main__':unittest.main()

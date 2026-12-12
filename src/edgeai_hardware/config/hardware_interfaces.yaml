@@ -1,0 +1,32 @@
+# Organizer guide, 2026-12-08. Use one adapter process per robot.
+# Keep each driver's raw topics and TF within its assigned ROS domain.
+rmw_implementation: rmw_cyclonedds_cpp
+application_domain: 86
+defaults:
+  hardware_namespace: ""
+  command_timeout_s: 0.3
+  relay_pointcloud: false
+  # Relative to the hardware namespace. The guide describes root-level drivers.
+  hardware_topics:
+    odom: odom
+    scan: lidar/scan
+    color: realsense/color/image_raw
+    color_info: realsense/color/camera_info
+    # Suspect detection compares RGB/depth pixels: use the aligned pair.
+    depth: realsense/aligned_depth_to_color/image_raw
+    depth_info: realsense/aligned_depth_to_color/camera_info
+    points: realsense/depth/color/points
+    imu: phidgets/imu/data_raw
+    tf: tf
+    tf_static: tf_static
+    cmd_vel: cmd_vel
+  # Aliases apply to both TF and sensor headers within the robot prefix.
+  frame_aliases:
+    base_link: base_footprint
+    # All four robots: RGB and aligned depth headers/TF, measured 2026-12-12.
+    realsense_camera_color_optical_frame: camera_optical_frame
+robots:
+  grumpy: {domain_id: 5, namespace: robot2, application_domain: 88}
+  bashful: {domain_id: 0, namespace: robot1, application_domain: 86}
+  dopey: {domain_id: 3, namespace: robot3, application_domain: 90}
+  happy: {domain_id: 2, namespace: robot4, application_domain: 92}

@@ -48,6 +48,10 @@ public:
     request_ = std::make_shared<Request>();
     started_ = Clock::now();
     sent_ = false;
+    const auto goal = getInput<geometry_msgs::msg::PoseStamped>("goal").value();
+    RCLCPP_INFO(node_->get_logger(),
+      "PEER_RECOVERY_ATTEMPT: %s; goal=(%.3f, %.3f), frame=%s",
+      server_.c_str(), goal.pose.position.x, goal.pose.position.y, goal.header.frame_id.c_str());
     return onRunning();
   }
 
@@ -61,8 +65,9 @@ public:
     if ((!request_->answered && elapsed >= getInput<double>("connect_timeout_s").value()) ||
       elapsed >= getInput<double>("result_timeout_s").value())
     {
-      RCLCPP_WARN(node_->get_logger(), "PEER_RECOVERY_UNAVAILABLE: %s; continuing local recovery",
-        server_.c_str());
+      RCLCPP_WARN(node_->get_logger(),
+        "PEER_RECOVERY_UNAVAILABLE: %s; stage=%s, elapsed=%.2f s; continuing local recovery",
+        server_.c_str(), !sent_ ? "discovery" : !request_->answered ? "acceptance" : "result", elapsed);
       abandon();
       return BT::NodeStatus::FAILURE;
     }
@@ -72,7 +77,11 @@ public:
       Client::SendGoalOptions options;
       const auto request = request_;
       const std::weak_ptr<Client> client = client_;
-      options.goal_response_callback = [request, client](Handle::SharedPtr handle) {
+      const auto logger = node_->get_logger();
+      const auto server = server_;
+      options.goal_response_callback = [request, client, logger, server](Handle::SharedPtr handle) {
+          RCLCPP_INFO(logger, "PEER_RECOVERY_RESPONSE: %s; accepted=%s",
+            server.c_str(), handle ? "true" : "false");
           request->answered = true;
           request->handle = handle;
           if (!handle) {request->done = true;}
@@ -80,7 +89,12 @@ public:
             if (auto live = client.lock()) {live->async_cancel_goal(handle);}
           }
         };
-      options.result_callback = [request](const Handle::WrappedResult & result) {
+      options.result_callback = [request, logger, server](const Handle::WrappedResult & result) {
+          RCLCPP_INFO(logger,
+            "PEER_RECOVERY_RESULT: %s; status=%d, error_code=%d, reason=%s",
+            server.c_str(), static_cast<int>(result.code),
+            result.result ? static_cast<int>(result.result->error_code) : -1,
+            result.result ? result.result->error_msg.c_str() : "missing result");
           request->done = true;
           request->success = result.code == rclcpp_action::ResultCode::SUCCEEDED;
         };
@@ -90,7 +104,14 @@ public:
     return BT::NodeStatus::RUNNING;
   }
 
-  void onHalted() override {abandon();}
+  void onHalted() override
+  {
+    if (request_ && !request_->done) {
+      RCLCPP_INFO(node_->get_logger(), "PEER_RECOVERY_HALTED: %s; sent=%s, answered=%s",
+        server_.c_str(), sent_ ? "true" : "false", request_->answered ? "true" : "false");
+    }
+    abandon();
+  }
 
 private:
   void abandon()

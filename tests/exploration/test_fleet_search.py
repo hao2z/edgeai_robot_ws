@@ -11,7 +11,7 @@ from unittest.mock import patch
 import yaml
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path[:0]=[str(ROOT/'src/edgeai_mission'),str(ROOT/'src/edgeai_exploration')]
+sys.path[:0]=[str(ROOT/'src/edgeai_mission'), str(ROOT/'src/edgeai_runtime'), str(ROOT/'src/edgeai_mapping'),str(ROOT/'src/edgeai_exploration')]
 from edgeai_tasks.fleet_search import FleetSearchUnits, SearchBudgetExhausted, clone_candidates, commit_candidate, missing_targets
 from edgeai_tasks.search_candidates import SpatialCandidates
 from edgeai_tasks.exploration import AssignmentPolicy
@@ -59,8 +59,8 @@ class FleetSearchTests(unittest.TestCase):
         self.assertEqual(unit.suspect_visits,{'a':1})
 
     def test_targets_need_both_ids_positions_and_types(self):
-        required=[dict(id=1,type='normal'),dict(id=2,type='cooperative')]
-        registry=dict(frame_id='map',targets=[dict(id=1,type='normal',x=0.,y=0.,yaw=0.)])
+        required=[dict(id=1,type='single'),dict(id=2,type='cooperative')]
+        registry=dict(frame_id='map',targets=[dict(id=1,type='single',x=0.,y=0.,yaw=0.)])
         self.assertEqual(missing_targets(registry,required),required[1:])
         registry['targets'].append(dict(id=2,type='cooperative',x=1.,y=0.,yaw=0.))
         self.assertEqual(missing_targets(registry,required),[])
@@ -68,10 +68,10 @@ class FleetSearchTests(unittest.TestCase):
         self.assertEqual(missing_targets(registry,required),required[1:])
 
     def test_each_normal_target_is_required_before_search_completes(self):
-        required = [dict(id=i, type='normal') for i in (1, 2, 3)] + [dict(id=10, type='cooperative')]
+        required = [dict(id=i, type='single') for i in (1, 2, 3)] + [dict(id=10, type='cooperative')]
         registry = dict(frame_id='map', targets=[dict(t, x=0., y=0., yaw=0.) for t in required if t['id'] != 3])
         self.assertEqual(missing_targets(registry, required), required[2:3])
-        registry['targets'].append(dict(id=3, type='normal', x=1., y=0., yaw=0.))
+        registry['targets'].append(dict(id=3, type='single', x=1., y=0., yaw=0.))
         self.assertEqual(missing_targets(registry, required), [])
 
     def make_unit(self):
@@ -104,7 +104,7 @@ class FleetSearchTests(unittest.TestCase):
         now = [0]
         unit.now_ns = lambda: now[0]
         unit._advance = lambda: None
-        unit.missing = lambda: [dict(id=1, type='normal')]
+        unit.missing = lambda: [dict(id=1, type='single')]
         unit.event = lambda *args, **kwargs: None
         unit._save = lambda: None
         unit.started_ns = 0

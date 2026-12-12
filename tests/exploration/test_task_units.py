@@ -41,6 +41,25 @@ class Client:
 
 
 class TaskUnits(unittest.TestCase):
+    def test_dispatch_options_ignore_current_peer_pose_but_require_map_clearance(self):
+        from edgeai_tasks.fleet_rescue import FleetRescueUnits
+        unit=FleetRescueUnits.__new__(FleetRescueUnits)
+        goal=dict(target_id=2,x=1.,y=0.,yaw=0.)
+        unit.c=dict(instruction_tasks={})
+        unit.completed={};unit.skipped={}
+        unit.timeout_cooling=lambda robot,marker:False
+        unit.map=object();unit.footprint=[];unit.padding=0.
+        unit.compatible=Mock(side_effect=AssertionError('current peer occupancy must not gate dispatch'))
+        unit.children={'robot3':NS(node=NS(c={},latest_goal=lambda *args,**kwargs:goal))}
+        peers={'robot1':dict(goal),'robot3':dict(goal,x=0.)}
+        for operation in ('rescue','navigate'):
+            with self.subTest(operation=operation):
+                unit.c['instruction_tasks']={'2':dict(operation=operation)}
+                with patch('edgeai_tasks.fleet_rescue.footprint_clear',return_value=True):
+                    self.assertEqual(unit.rescue_options('robot3',goal,peers),[goal])
+                with patch('edgeai_tasks.fleet_rescue.footprint_clear',return_value=False):
+                    self.assertEqual(unit.rescue_options('robot3',goal,peers),[])
+
     def timed_single(self):
         from edgeai_tasks.rescue_policy import Dwell
         u=Units.__new__(Units)
@@ -106,7 +125,7 @@ class TaskUnits(unittest.TestCase):
         from rclpy.time import Time
         from nav_msgs.msg import Odometry
         from geometry_msgs.msg import TransformStamped
-        from edgeai_tasks.normal_rescue import Rescue
+        from edgeai_tasks.single_rescue import Rescue
         n=Rescue.__new__(Rescue)
         n.c=dict(max_data_age_s=.5,goal_source='map_pose',position_tolerance_m=.1)
         n.base_frame='robot1/base_footprint';n.odom_received=time.monotonic()
@@ -239,10 +258,10 @@ class TaskUnits(unittest.TestCase):
         self.assertTrue(node.target_ready)
         self.assertEqual((node.target['x'],node.target['y']),(1.,2.))
 
-    def test_normal_rescue_prefers_frozen_handover_over_new_live_observations(self):
+    def test_single_rescue_prefers_frozen_handover_over_new_live_observations(self):
         import json
         from tempfile import TemporaryDirectory
-        from edgeai_tasks.normal_rescue import Rescue
+        from edgeai_tasks.single_rescue import Rescue
         with TemporaryDirectory() as directory:
             snapshot=dict(frame_id='map',map_binding=dict(finalized=True),targets=[dict(id=3,x=1.,y=2.)])
             (Path(directory)/'handover-targets.json').write_text(json.dumps(snapshot))
@@ -378,7 +397,7 @@ class TaskUnits(unittest.TestCase):
     def test_stop_request_is_handled_before_entering_ros_spin(self):
         import rclpy
         from edgeai_tasks.cooperative_rescue import CooperativeRescue
-        from edgeai_tasks.normal_rescue import Rescue
+        from edgeai_tasks.single_rescue import Rescue
         for algorithm in (CooperativeRescue,Rescue):
             node=algorithm.__new__(algorithm)
             node.deadline=float('inf');node.now=lambda:0.;node.stop_requested=True;node.closing=False
@@ -404,10 +423,10 @@ class TaskUnits(unittest.TestCase):
     def test_first_task_checks_both_types_and_reports_missing_c1(self):
         from edgeai_tasks.rescue_policy import select_goal
         u=self.joint();u.task='find_targets';u.target_index=0
-        u.required_targets=[dict(id=1,type='normal'),dict(id=2,type='cooperative')]
+        u.required_targets=[dict(id=1,type='single'),dict(id=2,type='cooperative')]
         u.node.deadline=time.monotonic()+30
         u.node.c.update(normal_offset_m=.35,goal_source='detected_target')
-        rows=[dict(id=1,type='normal',x=1.,y=2.,yaw=0.,spread_m=.01)]
+        rows=[dict(id=1,type='single',x=1.,y=2.,yaw=0.,spread_m=.01)]
         u.node.select_current_goal=lambda:select_goal(u.node.c,dict(frame_id='map',targets=rows))
         u.invoke('select_target');self.assertEqual(u.goal['target_id'],1)
         self.assertFalse(u.invoke('next_target')['complete'])
@@ -530,6 +549,46 @@ class TaskUnits(unittest.TestCase):
 
 
 
+class ContinuousRescueTargets(unittest.TestCase):
+    @staticmethod
+    def registry(x, revision, epoch='mission'):
+        return dict(frame_id='map', map_binding=dict(mode='slam_graph', finalized=False,
+                    epoch=epoch, graph_revision=revision), targets=[
+                    dict(id=10, x=x, y=0., yaw=0., confirmed=True, last_observed_ns=12)])
+
+    def test_single_rescue_preserves_virtual_target_and_rejects_other_epoch(self):
+        from edgeai_tasks.single_rescue import Rescue
+        node = Rescue.__new__(Rescue)
+        node.c = dict(continuous_mapping=True)
+        virtual = dict(id=100000, virtual=True, x=4.)
+        node.rescue_target_registry = self.registry(1., 1)
+        node.rescue_target_registry['targets'].append(virtual)
+        with patch.object(Rescue, 'read_live_target_registry',
+                          side_effect=[self.registry(2., 2), self.registry(3., 3, 'other'),
+                                       self.registry(1., 1)]):
+            for _ in range(3):
+                rows = node.read_target_registry()['targets']
+                self.assertEqual(rows[0]['x'], 2.)
+                self.assertEqual(rows[1], virtual)
+
+    def test_cooperative_accepts_reprojection_without_new_observation(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from edgeai_tasks.cooperative_rescue import CooperativeRescue
+        seed = self.registry(1., 1)
+        with TemporaryDirectory() as directory:
+            node = NS(c=dict(continuous_mapping=True, target_id=10), target=seed['targets'][0],
+                      targets=seed, directory=Path(directory), event=Mock(), target_observation_floor=100)
+            path = node.directory/'targets.json'
+            path.write_text(json.dumps(self.registry(2., 2)))
+            self.assertTrue(CooperativeRescue.refresh_target(node, force=True))
+            self.assertEqual(node.target['x'], 2.)
+            path.write_text(json.dumps(self.registry(3., 3, 'other')))
+            self.assertFalse(CooperativeRescue.refresh_target(node, force=True))
+            self.assertFalse(node.target_ready)
+            self.assertEqual(node.target['x'], 2.)
+
+
 class MixedRescueDispatch(unittest.TestCase):
     def test_constructor_uses_instruction_registry_for_cooperative_targets(self):
         import tempfile
@@ -542,9 +601,11 @@ class MixedRescueDispatch(unittest.TestCase):
                 unit.c = config
                 unit.robots = ()
                 unit.children = {}
+                unit.completed = {}
+                unit.node = NS(executor=None)
                 unit.data_nodes = []
                 unit.now_ns = lambda: 1_000_000_000
-            child = NS(node=NS(c={}))
+            child = NS(node=NS(c={}),reset_dwell=Mock())
             with patch('edgeai_tasks.mixed_rescue.FleetRescueUnits.__init__', initialize), \
                  patch('edgeai_tasks.mixed_rescue.parking_geometry', return_value={}):
                 unit = MixedRescueUnits(dict(task_timeout_s={'fleet_rescue': 30.}, fleet={'task_robots': {}},
@@ -589,6 +650,29 @@ class MixedRescueDispatch(unittest.TestCase):
         self.assertTrue(unit.prefer_cooperative())
         unit.remaining[1].update(x=0.)
         self.assertFalse(unit.prefer_cooperative())
+
+    def test_graph_correction_releases_parking_after_navigation_terminates(self):
+        unit = self.scheduler()
+        target = dict(x=1., y=0., yaw=0.)
+        unit.joint.node.c['continuous_mapping'] = True
+        unit.joint.node.target_ready = True
+        unit.joint.node.target = target
+        unit.joint.node.refresh_target = Mock()
+        unit.joint.parking_target = dict(target, x=0.)
+        unit.joint.reset_dwell = Mock()
+        unit.check_joint_rescue = Mock()
+        unit.cooperative_goals = {r: dict(target) for r in unit.robots}
+        unit.cooperative_arrivals = {'robot1'}
+        entry = {'cancel_reason': None}
+        unit.pending = {'robot2': entry}
+        unit._cancel = Mock()
+        unit.advance_cooperative()
+        unit._cancel.assert_called_once_with(entry, 'target_updated')
+        self.assertFalse(unit.cooperative_arrivals)
+        self.assertEqual(set(unit.cooperative_goals), {'robot2'})
+        unit.pending.clear()
+        unit.advance_cooperative()
+        self.assertFalse(unit.cooperative_goals)
 
     def test_two_reserved_slots_are_not_replanned_even_before_dwell(self):
         unit=self.scheduler()
@@ -641,6 +725,7 @@ class MixedRescueDispatch(unittest.TestCase):
         unit=MixedRescueUnits.__new__(MixedRescueUnits)
         unit.now_ns=lambda:1_000_000_000
         unit.c={}
+        unit.completed={}
         unit.robots=('robot1','robot2')
         unit.map=object()
         unit.remaining={1:dict(x=2.,y=0.,target_id=1)}
@@ -663,7 +748,7 @@ class MixedRescueDispatch(unittest.TestCase):
         unit.joint_started=False
         unit.preempted_robot=None
         unit.accept_late_targets=True
-        unit.joint=NS(node=NS(target={'id':10},footprint=[],c={},
+        unit.joint=NS(reset_dwell=Mock(),node=NS(target={'id':10},footprint=[],c={},
                               nav={r:NS(server_is_ready=lambda:True) for r in unit.robots}))
         unit.pose=lambda r: dict(x=0. if r=='robot1' else 4.,y=0.,yaw=0.)
         # This fixture exercises one already-active target. Cross-target context
@@ -815,12 +900,12 @@ class MixedRescueDispatch(unittest.TestCase):
     def test_late_target_is_added_only_from_the_finalized_mission_map(self):
         from tempfile import TemporaryDirectory
         unit=self.scheduler()
-        unit.required={1:'normal',2:'normal'}
+        unit.required={1:'single',2:'single'}
         unit.completed={}
         unit.skipped={}
         frozen={'frame_id':'map','map_binding':{'mode':'fixed_map','finalized':True,'epoch':7},
                 'targets':[dict(id=1)]}
-        observation=dict(id=2,type='normal',x=2.,y=2.,yaw=0.)
+        observation=dict(id=2,type='single',x=2.,y=2.,yaw=0.)
         live=dict(frame_id='map',map_binding=dict(frozen['map_binding'],epoch=8),targets=[observation])
         node=NS(c={},target_registry=live,target_received=time.monotonic())
         node.read_target_registry=lambda **_:getattr(node,'rescue_target_registry',frozen)

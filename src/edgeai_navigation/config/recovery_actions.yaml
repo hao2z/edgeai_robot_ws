@@ -6,7 +6,7 @@ occupied_angles: [0.10, 0.20, 0.35, 0.50, 0.60]
 # 单次候选幅度边界，与behavior_server逃脱上限分别约束选择和执行。
 max_distance: 0.20
 max_angle: 0.60
-# unchecked按顺序尝试；每次完成后由全局规划器复核起点。
+# unchecked按最新状态选择一个动作；完成后由全局规划器复核起点。
 unchecked_distance: 0.10
 unchecked_angle: 0.35
 # 普通平移（含自行退让）使用原生BackUp/DriveOnHeading检查。
@@ -22,3 +22,17 @@ occupied_linear_speed: 0.03
 unchecked_linear_speed: 0.03
 translation_time_allowance: 10.0
 rotation_time_allowance: 6.0
+
+# 自适应恢复：实测运动且接触面积/代价未恶化时，短期延续方向，避免马上反向抵消。
+retry_progress_rad: 0.08
+adaptive_progress_m: 0.005
+adaptive_progress_rad: 0.05
+adaptive_contact_tolerance_m2: 0.00005
+adaptive_cost_tolerance: 0.01
+contact_weight: 100.0
+continuation_bonus: 0.10
+reverse_penalty: 0.20
+max_same_direction: 3
+# 每轮硬上限不会被“有进展”重置；unchecked每次也先重试普通筛选。
+max_total_attempts: 90
+unchecked_attempts: 8

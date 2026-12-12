@@ -14,7 +14,7 @@
 
 ## 参数与使用
 
-初始相对位姿和 AMCL 收敛门槛在 `src/edgeai_mission/config/fleet_localization.yaml`。停车、导航重试和共同停留在同目录的 `cooperative_rescue.yaml`。次数配置表示额外重试，运行快照记录包含首次的尝试上限。
+初始相对位姿和 AMCL 收敛门槛在 `src/edgeai_mapping/config/fleet_localization.yaml`。停车、导航重试和共同停留在同目录的 `cooperative_rescue.yaml`。次数配置表示额外重试，运行快照记录包含首次的尝试上限。
 
 `parking_radii_m`控制每个停车点距目标的候选距离（默认0.50/0.55/0.60m），超过`radius_m-position_margin_m`的距离被排除；当前上限0.55m，因此0.60m候选不启用。`min_separation_m`控制两停车点之间的最小距离。`parking_peer_clearance_m`控制配对停车位的车身净空。`yaw_tolerance_rad`独立控制协作救援任务层共同停留的朝向检查；Nav2救援到点检查器目前仍共用单救援配置中的角度容差。
 

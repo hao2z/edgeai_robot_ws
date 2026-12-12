@@ -16,7 +16,7 @@ from goal_policy import managed_trees
 class CooperativePolicy(unittest.TestCase):
     def test_midterm_spawns_allow_full_body_rotation(self):
         import xml.etree.ElementTree as ET
-        config=ROOT/'src/edgeai_simulation/config'
+        config=ROOT/'config/arenas'
         fleet=yaml.safe_load((config/'robots_midterm.yaml').read_text())
         navigation=yaml.safe_load((ROOT/'src/edgeai_navigation/config/nav2_common.yaml').read_text())
         body=navigation['global_costmap']['global_costmap']['ros__parameters']

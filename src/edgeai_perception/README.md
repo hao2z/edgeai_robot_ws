@@ -28,8 +28,8 @@ Outputs:
 - Per-run `perception.log`, `target-observations.jsonl`, and atomic `targets.json`.
   FOUND/CONFIRMED events also appear in events.log and the live event monitor.
 
-Marker centres and fused orientations are now published; the post-mapping normal
-rescue pipeline is documented in `docs/normal-rescue.md`. Automatic observations
+Marker centres and fused orientations are now published; the post-mapping single-robot
+rescue pipeline is documented in `docs/single-rescue.md`. Automatic observations
 remain opportunistic and do not guarantee that all markers will be seen. Three accepted frames confirm an ID. Confirmation is
 not an accuracy guarantee: spread is sample consistency, not total uncertainty.
 Observations bind to nearby SLAM keyframes and follow each corrected map pose. Before static-map handover, the final graph and target registry are frozen together; old observations then remain fixed in map. See [map anchoring](../../docs/target-map-anchoring.md). Raw observations and compact anchor-change records remain available for diagnosis.

@@ -98,12 +98,12 @@ def select_goal(config, registry):
         requested_id = config.get('target_id')
         allowed_ids = config.get('allowed_target_ids')
         rows = [r for r in registry.get('targets', [])
-                  if config.get('target_types', {}).get(str(r.get('id')), r.get('type')) == config.get('target_type', 'normal') and r.get('yaw') is not None
+                  if config.get('target_types', {}).get(str(r.get('id')), r.get('type')) == config.get('target_type', 'single') and r.get('yaw') is not None
                 and (not config.get('require_confirmation', False) or r.get('confirmed'))
                 and (allowed_ids is None or r['id'] in allowed_ids)
                 and (requested_id is None or requested_id < 0 or r['id'] == requested_id)]
         if registry.get('frame_id') != 'map' or not rows:
-            raise ValueError('No eligible localized '+config.get('target_type', 'normal')+' target with map orientation')
+            raise ValueError('No eligible localized '+config.get('target_type', 'single')+' target with map orientation')
         row = min(rows, key=lambda r: (-r.get('observations', 1), r['spread_m'], r['id']))
         target_id = row['id']
         yaw = row['yaw']

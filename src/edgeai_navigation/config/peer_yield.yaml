@@ -1,9 +1,9 @@
 lightweight: true  # Keep subscriptions stable; process dynamic TF/odometry only during a yield request.
 input_timeout_s: 2.0
-max_data_age_s: 0.5
+max_data_age_s: 1.0
 yielding:  # 诊断附近的同伴，只请求已停止且空闲的车辆依次让路。
   enabled: true
-  yield_nearby_radius_m: 1.4
+  yield_nearby_radius_m: 2.0  # 与 peer_costmap.yaml 的 global_body_range_m 保持一致。
   yield_body_radius_m: 0.20  # 仅用于阻塞诊断近似；实际移动须通过原生规划和矩形车身检查。
   yield_allow_unknown: true  # 路线诊断及退让候选允许未知格，与当前全局规划一致。
   yield_min_distance_m: 0.5

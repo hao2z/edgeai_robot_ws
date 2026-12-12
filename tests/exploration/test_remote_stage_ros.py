@@ -11,12 +11,12 @@ import unittest
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.executors import MultiThreadedExecutor
-from edgeai_mission.action import ManageStage
+from edgeai_interfaces.action import ManageStage
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT/'scripts/remote'), str(ROOT/'src/edgeai_mission')]
 from stage_proxy import StageProxy
-from edgeai_tasks.runtime_resources import bundle, install
+from edgeai_runtime.runtime_resources import bundle, install
 
 
 class RemoteStageROS(unittest.TestCase):

@@ -1,15 +1,15 @@
 """Compose mapping, robot navigation, passive explorers with native robot namespaces."""
 from pathlib import Path
 import json
-from edgeai_nav.clock_config import use_sim_time, ros_time_argument
+from edgeai_runtime.clock_config import ros_time_argument
 import yaml
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction, IncludeLaunchDescription, ExecuteProcess
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
-from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
 from edgeai_nav.fleet_config import namespaced_config, configure_peer_costmaps, frontier_endpoint_geometry
+from edgeai_runtime.deployment import distributed, profile_process
 
 
 def setup(context):
@@ -22,25 +22,24 @@ def setup(context):
     source=yaml.safe_load((directory/'nav2-runtime.yaml').read_text())
     runtime_file=directory/'mission-runtime.json'
     runtime=json.loads(runtime_file.read_text())
-    simulated=use_sim_time(runtime)
+    if not distributed(runtime):
+        raise ValueError('Mapping requires distributed deployment, including single-robot missions')
     fleet=runtime['fleet']
     mappers=fleet['mapping_robots']
     robots=fleet['localization_robots']
     peer=yaml.safe_load((nav/'config/peer_costmap.yaml').read_text())
-    footprint=json.loads(source['global_costmap']['global_costmap']['ros__parameters']['footprint'])
-    xs,ys=zip(*footprint);bounds=[min(xs),max(xs),min(ys),max(ys)]
-    mapping_args={'use_sim_time':str(simulated).lower(),'directory':str(directory),'body_bounds':json.dumps(bounds),'obstacle_robots':json.dumps(robots)}
-    mapping_args['robots']=json.dumps(mappers)
-    mapping_args['initial_priors']=json.dumps({r:fleet['robots'][r]['initial_relative_pose'] for r in mappers})
-    mapper_parameter='robots:='+json.dumps(mappers)
-    actions=[
-        IncludeLaunchDescription(PythonLaunchDescriptionSource(str(mapping/'launch/joint_mapping.launch.py')),
-            launch_arguments=mapping_args.items()),
-        ExecuteProcess(cmd=['python3','-u',str(nav/'scripts/joint_peer_poses.py'),
-            '--ros-args','-p',ros_time_argument(runtime),'-p','robots:='+json.dumps(robots)],output='screen'),
+    # Standby robots need navigation resources before on-demand activation;
+    # continuous SLAM never enters the old localization launch that made them.
+    for robot in robots:
+        if robot=='robot1':continue
+        folder=directory/robot;folder.mkdir(exist_ok=True)
+        params=namespaced_config(source,robot,source_namespace='robot1')
+        configure_peer_costmaps(params,robot,peer,robots)
+        (folder/'nav2-runtime.yaml').write_text(yaml.safe_dump(params,sort_keys=False))
+    actions=[IncludeLaunchDescription(PythonLaunchDescriptionSource(str(mapping/'launch/joint_mapping.launch.py')),
+        launch_arguments={'directory':str(directory)}.items()),
         ExecuteProcess(cmd=['python3','-u',str(mission/'scripts/joint_frontier_monitor.py'),
-            '--ros-args','-p',ros_time_argument(runtime),'-p',mapper_parameter],output='screen'),
-    ]
+            '--ros-args','-p',ros_time_argument(runtime),'-p','robots:='+json.dumps(mappers)],output='screen')]
     frontier=yaml.safe_load((exploration/'config/frontier_exploration.yaml').read_text())
     template=frontier['frontier_explorer']['ros__parameters']
     for robot in mappers:
@@ -54,15 +53,9 @@ def setup(context):
             nav_folder=folder if robot!='robot1' else directory
             params_file=nav_folder/'nav2-runtime.yaml'
             if robot!='robot1':params_file.write_text(yaml.safe_dump(config,sort_keys=False))
-            actions.extend([
-                IncludeLaunchDescription(PythonLaunchDescriptionSource(str(nav/'launch/managed_navigation.launch.py')),
-                    launch_arguments={'namespace':robot,'params_file':str(params_file),'use_sim_time':str(simulated).lower()}.items()),
-                ExecuteProcess(cmd=['python3','-u',str(nav/'scripts/navigation_authority.py'),'--directory',str(nav_folder),
-                    '--mode','STOPPED','--tree',str(nav/'config/behavior_trees/navigate_with_recovery.xml'),
-                    '--ros-args','-r','__ns:='+prefix,'-p',ros_time_argument(runtime)],output='screen'),
-            ])
+            actions.append(profile_process(runtime,directory,robot,'navigation'))
         settings=dict(template,**frontier_endpoint_geometry(config))
-        settings.update(use_sim_time=simulated,autostart=False,map_topic='/map',robot_base_frame=robot+'/base_footprint',
+        settings.update(use_sim_time=runtime.get('use_sim_time',True),autostart=False,map_topic='/map',robot_base_frame=robot+'/base_footprint',
             costmap_topic=prefix+'/global_costmap/costmap',local_costmap_topic=prefix+'/local_costmap/costmap',
             navigate_to_pose_action_name=prefix+'/navigation/assigned_frontier_to_pose',
             frontier_marker_topic=prefix+'/explore/frontiers',selected_frontier_topic=prefix+'/explore/selected_frontier',
@@ -70,9 +63,7 @@ def setup(context):
         frontier_file=folder/'frontier-runtime.yaml'
         frontier_file.write_text(yaml.safe_dump({'/**':{'ros__parameters':settings}},sort_keys=False))
         if robot!='robot1' or primary:
-            actions.append(Node(package='frontier_exploration_ros2',executable='frontier_explorer',namespace=robot,
-                name='frontier_explorer',parameters=[str(frontier_file)],
-                remappings=[('/explore/available_frontiers',prefix+'/explore/available_frontiers')],output='screen'))
+            actions.append(profile_process(runtime,directory,robot,'frontier'))
     return actions
 
 

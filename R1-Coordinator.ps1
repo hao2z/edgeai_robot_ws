@@ -1,5 +1,5 @@
 ﻿param(
-    [Parameter(Position=0)][ValidateSet('Provision','Deploy','Build','Start','Stop','Status','Logs','Stage','Runtime','SubmissionBegin','SubmissionEnd','SubmissionDownload')][string]$Action = 'Status',
+    [Parameter(Position=0)][ValidateSet('Provision','Deploy','SyncPrompt','Build','Start','Stop','Status','Logs','Stage','Runtime','SubmissionBegin','SubmissionEnd','SubmissionDownload')][string]$Action = 'Status',
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$')][string]$Session = 'default',
     [ValidateRange(0,232)][int]$Domain = 199,
     [string]$SnapshotDirectory,
@@ -12,7 +12,13 @@
     [string]$Reason = 'Operator ended stage'
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/scripts/remote/r1-credential.ps1"
 $options = @('-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=10')
+if ($Action -eq 'SyncPrompt') {
+    . "$PSScriptRoot/scripts/remote/sync-prompt.ps1"
+    Sync-R1Prompt -SshOptions $options
+    return
+}
 $remote = '/home/ypfree/edgeai-coordinator'
 function Remote([string]$Command) {
     & ssh @options r1 $Command
@@ -30,12 +36,11 @@ if ($Action -in @('Provision','Deploy')) {
     $archive = Join-Path $PSScriptRoot 'runtime/coordinator-project.tar.gz'
     New-Item -ItemType Directory -Force (Split-Path $archive) | Out-Null
     # Include dirty canonical sources; never package a WSL source tree or runtime credentials.
-    & tar --exclude=__pycache__ --exclude='*.pyc' -czf $archive -C $PSScriptRoot src scripts pixi.toml edgeai.sh
+    & tar --exclude=__pycache__ --exclude='*.pyc' -czf $archive -C $PSScriptRoot src scripts config pixi.toml edgeai.sh
     if ($LASTEXITCODE -ne 0) { throw 'Project archive failed.' }
     Copy-Remote @($archive) "$remote/project.tar.gz"
     $mode = $Action.ToLowerInvariant()
-    & ssh -tt @options r1 "sudo bash $remote/scripts/provision-coordinator.sh $mode"
-    if ($LASTEXITCODE -ne 0) { throw 'Coordinator provisioning failed.' }
+    Invoke-R1Sudo -SshOptions $options -Command "bash $remote/scripts/provision-coordinator.sh $mode"
 } elseif ($Action -eq 'Logs') {
     if (-not $OutputDirectory) { throw 'Logs requires -OutputDirectory.' }
     # The SSH client writes decoded tar bytes directly; PowerShell text pipelines corrupt binary data.

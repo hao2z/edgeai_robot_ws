@@ -15,7 +15,7 @@ def generate(package_dir, config_path):
     support = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(support)
     config = support.load_yaml(config_path)
-    support.validate_targets(config)
+    support.validate_targets(config, require_poses=False)
     assets = package_dir / config.get('assets_directory', 'models')
     assets.mkdir(parents=True, exist_ok=True)
     dictionary_name = config['dictionary']
@@ -94,4 +94,6 @@ if __name__ == '__main__':
     else:
         from ament_index_python.packages import get_package_share_directory
         package = Path(get_package_share_directory('edgeai_simulation'))
-    generate(package, args.config or package / 'config/targets.yaml')
+    source_config = Path(__file__).resolve().parents[3] / 'config/arenas/targets.yaml'
+    default_config = source_config if source_config.is_file() else package / 'config/targets.yaml'
+    generate(package, args.config or default_config)

@@ -1,6 +1,6 @@
 """Preparation adapters: stop exploration and export the shared map."""
 import argparse
-from edgeai_nav.clock_config import ros_time_argument
+from edgeai_runtime.clock_config import ros_time_argument
 import json
 import os
 from pathlib import Path
@@ -23,7 +23,7 @@ def quiesce(c):
     def receive(prefix,message):
         states[prefix]=json.loads(message.data);received[prefix]=time.monotonic()
     subscriptions=[node.create_subscription(String,prefix+'navigation_authority/state',
-        lambda m,p=prefix:receive(p,m),QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        lambda m,p=prefix:receive(p,m),QoSProfile(depth=1))
         for prefix in prefixes]
     clients={prefix:node.create_client(Trigger,prefix+'navigation_authority/stop') for prefix in prefixes}
     deadline=time.monotonic()+20.
@@ -36,18 +36,17 @@ def quiesce(c):
         wait(lambda:all(client.service_is_ready() and 'command_sequence' in states.get(prefix,{})
              and (not joint or time.monotonic()-received.get(prefix,0)<2.)
              for prefix,client in clients.items()))
-        sequences={prefix:states[prefix]['command_sequence']+1 for prefix in prefixes}
+        sequences={}
         requested=time.monotonic()
         # Request every stop before awaiting acknowledgements.
         futures={prefix:client.call_async(Trigger.Request()) for prefix,client in clients.items()}
         for prefix,future in futures.items():
             wait(future.done)
             if not future.result().success:raise RuntimeError(prefix+'navigation_authority rejected stop')
+            sequences[prefix]=json.loads(future.result().message)['command_sequence']
         def stopped():
             for prefix in prefixes:
                 state=states[prefix];seq=sequences[prefix]
-                if joint and state.get('command_sequence',-1)>seq:
-                    raise RuntimeError(prefix+'navigation_authority changed during stop')
                 if not (state.get('command_sequence',-1)>=seq and state.get('mode')=='STOPPED'
                         and state.get('phase')=='IDLE' and state.get('explorer_paused')
                         and (not joint or received[prefix]>=requested and time.monotonic()-received[prefix]<2.)):
@@ -94,13 +93,13 @@ def run(step, c):
     if step=='export_targets':
         from export_handover import export
         registry=json.loads((directory/'targets.json').read_text())
-        if not registry.get('map_binding',{}).get('finalized'):
+        if not c.get('mapping',{}).get('continuous',False) and not registry.get('map_binding',{}).get('finalized'):
             raise RuntimeError('Search target export requires a fixed map')
         export(directory,Path(str(c['map_basename'])+'.yaml'))
         (directory/'cooperative-targets.json').write_text(json.dumps(registry,indent=2))
         return
     if step=='save_map':
-        if c.get('joint_mapping'):finalize_joint_map(c)
+        if c.get('joint_mapping') and not c.get('mapping',{}).get('continuous',False):finalize_joint_map(c)
         dest=Path(c['map_basename']);dest.parent.mkdir(parents=True,exist_ok=True)
         subprocess.run(['ros2','run','nav2_map_server','map_saver_cli','-f',str(dest),'--fmt','pgm',
                         '--ros-args','-p',ros_time_argument(c)],check=True,timeout=25.)

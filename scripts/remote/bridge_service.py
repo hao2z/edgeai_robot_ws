@@ -64,8 +64,7 @@ def main():
                 return
             raise RuntimeError('Partial service failure; stop before restarting')
         token = run/'bridge.key'
-        config = make_config('remote', a.domain, f'tcp/{a.host}:{a.bridge_port}', token,
-                             json.loads((a.routes or home/'scripts/probe-routes.json').read_text()))
+        config = make_config('remote', a.domain, f'tcp/{a.host}:{a.bridge_port}', token)
         config_path = run/'bridge.json'
         config_path.write_text(json.dumps(config))
         config_path.chmod(0o600)
@@ -79,7 +78,7 @@ def main():
         }
         if a.bridge_only:
             commands.pop('logs')
-        environment = dict(os.environ, ROS_DISTRO='jazzy', RUST_LOG=os.environ.get('RUST_LOG', 'warn'),
+        environment = dict(os.environ, ROS_DISTRO='jazzy', ROS_DOMAIN_ID=str(a.domain), RUST_LOG=os.environ.get('RUST_LOG', 'warn'),
                            CYCLONEDDS_URI=REMOTE_CYCLONEDDS_URI,
                            ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST')
         try:
@@ -100,7 +99,7 @@ def main():
                     os.killpg(item['pid'], signal.SIGTERM)
             raise
         pidfile.write_text(json.dumps(state))
-        print('Bridge services started with explicit route allowlist')
+        print('Bridge services started without interface allowlists')
 
 
 if __name__ == '__main__':

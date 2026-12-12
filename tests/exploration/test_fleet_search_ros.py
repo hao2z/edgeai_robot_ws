@@ -11,10 +11,10 @@ from unittest.mock import patch
 import yaml
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path[:0]=[str(ROOT/'src/edgeai_mission'),str(ROOT/'src/edgeai_exploration')]
+sys.path[:0]=[str(ROOT/'src/edgeai_mission'), str(ROOT/'src/edgeai_runtime'), str(ROOT/'src/edgeai_mapping'),str(ROOT/'src/edgeai_exploration')]
 from edgeai_tasks.fleet_search import FleetSearchUnits, clone_candidates, commit_candidate, missing_targets
 from edgeai_tasks.search_candidates import SpatialCandidates
-from edgeai_tasks.mission_fleet import fleet_layout
+from edgeai_runtime.mission_fleet import fleet_layout
 
 def test_fleet():
     return fleet_layout(False,{'robot1':[0.,0.,0.],'robot2':[0.,-.6,0.]},list({'robot1':[0.,0.,0.],'robot2':[0.,-.6,0.]})[:2])
@@ -52,7 +52,7 @@ class FleetSearchROS(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 settings=yaml.safe_load((ROOT/'src/edgeai_mission/config/target_search_midterm.yaml').read_text())
                 (Path(tmp)/'target-search-config.yaml').write_text(yaml.safe_dump(settings))
-                unit=FleetSearchUnits(dict(directory=tmp,fleet=test_fleet(),required_targets=[dict(id=1,type='normal')]))
+                unit=FleetSearchUnits(dict(directory=tmp,fleet=test_fleet(),required_targets=[dict(id=1,type='single')]))
                 try:
                     self.assertEqual(set(unit.nav),{'robot1','robot2'})
                     self.assertEqual(set(unit.spin),{'robot1','robot2'})
@@ -75,7 +75,7 @@ class FleetSearchROS(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                config = dict(directory=tmp, fleet=test_fleet(), required_targets=[dict(id=1,type='normal')])
+                config = dict(directory=tmp, fleet=test_fleet(), required_targets=[dict(id=1,type='single')])
                 (root/'target-search-config.yaml').write_text(yaml.safe_dump(dict(
                     execution_timeout_s=30.,search_frustum=dict(enabled=True,record_coverage=True))))
                 mapping = ExplorationUnits(config)

@@ -28,7 +28,7 @@ class LiveInstructions:
         removed={int(i) for i in self.c['instruction_tasks']} - {t['target_id'] for t in tasks}
         stop=removed | (changed-reinforced)
         forced=set(update.get('cancel_robots',[])) | set(update.get('replace_robots',[]))
-        completed=set(self.completed) | set(self.c.get('instruction_options',{}).get('completed_target_ids',[]))
+        completed=self.completed_target_ids()
         reassigned={r:t['target_id'] for t in tasks if t['target_id'] in changed
             and all(int(d.removeprefix('target_')) in completed for d in t.get('requires_success',[]))
             for r in t.get('required_robots',[])}
@@ -49,6 +49,10 @@ class LiveInstructions:
             if entry['goal']['target_id'] in stop or robot in forced or (robot in reassigned and entry['goal']['target_id']!=reassigned[robot]):
                 self.release(robot)
         self.c=prepared
+        # Only an explicit new assignment invalidates an earlier completion.
+        options=self.c.get('instruction_options',{})
+        if 'completed_target_ids' in options:
+            options['completed_target_ids']=[i for i in options['completed_target_ids'] if i not in changed]
         self.required={t['id']:t['type'] for t in prepared['required_targets']}
         self.requested={t['target_id'] for t in tasks}
         registry=prepared['instruction_registry']
@@ -82,8 +86,8 @@ class LiveInstructions:
                     context['joint'].reset_dwell()
         for task in tasks:
             marker=task['target_id']
-            if task['kind']=='normal':
-                if marker not in self.completed and marker not in self.skipped:
+            if task['kind']=='single':
+                if marker not in self.completed_target_ids() and marker not in self.skipped:
                     node=self.children[self.robots[0]].node
                     config=dict(node.c,target_id=marker,target_types={str(t['id']):t['type'] for t in prepared['required_targets']})
                     self.remaining[marker]=(task['map_goal'] if task['operation']=='navigate' else select_goal(config,registry))
@@ -94,6 +98,8 @@ class LiveInstructions:
                     context['joint'].node.destroy_node()
                 continue
             self.remaining.pop(marker,None)
+            if marker in self.completed_target_ids():
+                continue
             if marker not in self.cooperative_targets:
                 self.add_cooperative_context(marker)
             context=self.cooperative_targets[marker]
@@ -119,7 +125,7 @@ class LiveInstructions:
                     self.cooperative_ids.append(marker)
                     with self.target_context(marker):self.start_cooperative_target(self.now())
         self.cooperative_ids=[t['target_id'] for t in tasks if t['kind']=='cooperative'
-            and t['target_id'] not in self.completed and t['target_id'] not in self.skipped
+            and t['target_id'] not in self.completed_target_ids() and t['target_id'] not in self.skipped
             and self.cooperative_targets[t['target_id']]['cooperative_id'] is None]
         self.instruction_revision=revision
         self.instruction_blocked_targets=set()

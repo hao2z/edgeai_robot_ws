@@ -12,14 +12,17 @@
 | ROS 中的任务热更新 | `--profile ros-task2b`，不经过建图和定位 |
 | SSH/日志传输/指令 HTTP | `--profile remote`，只选涉及模块 |
 | action 取消、退让、接管接口 | `--profile ros-smoke` 中相应方法 |
+| 分布式路由、资源同步、日志镜像 | `--profile deployment` |
+| 独立SLAM、扫描交换、图导出及重新加载 | `--profile ros-mapping`，显式运行隔离ROS/Zenoh测试 |
 | 启动、生命周期、跨阶段交接 | 对应 ROS 契约；关键里程碑再跑一次图形仿真 |
 
-不要因改动普通配置而重复跑时钟测试。发现旧测试依赖已删除模块时，只维护当前变更需要的契约，避免为跑通无关旧流程补造环境。不要新增固定日志文本、XML节点顺序、内部字段数量等实现镜像断言；优先检查是否丢任务、重复派发、未确认取消就接管、错误成功或无限等待。`ros-tasks` 是显式的大范围诊断入口，不是日常修改必跑项。
+不要因改动普通配置而重复跑时钟测试。发现旧测试依赖已删除模块时，只维护当前变更需要的契约，避免为跑通无关旧流程补造环境。不要新增固定日志文本、XML节点顺序、内部字段数量等实现镜像断言；优先检查是否丢任务、重复派发、未确认取消就接管、错误成功或无限等待。已移除混合多个历史流程的 `ros-tasks` 大范围入口；任务改动按具体模块显式选择。
 
 ```bash
 bash edgeai.sh test                         # 快速检查，无ROS节点
 bash edgeai.sh test --profile ros-smoke     # 导航接口、退让和任务接管
-bash edgeai.sh test --profile ros-tasks     # 任务流程有变化时使用
+bash edgeai.sh test --profile deployment    # 当前分布式部署的轻量契约
+bash edgeai.sh test --profile ros-mapping   # 隔离域验证扫描、图和冻结交接
 bash edgeai.sh test --list                  # 查看选择
 bash edgeai.sh test test_navigation_authority # 单独指定模块
 ```
@@ -28,11 +31,13 @@ ROS测试使用独立域，默认197，不启动Gazebo或停止用户仿真。�
 
 维护边界：
 
-- 快速组检查导航策略、执行槽、分配规则和任务配置。
+- 快速组只检查执行槽和分配规则；配置、时钟、部署及ROS按改动范围显式选择。
 - ROS组检查实际action/service的接单、取消、终态、超时、退让及任务交接。
 - 感知、建图、控制器专项仅在对应模块变化时运行。
 - 全程仿真用于阶段性验收，结果留在 `results/runs/`，不复制到多份文档。
 
 R1、阶段管理和比赛封存的检查按改动显式选择 `tests/` 下的模块。本地合同检查使用模拟 SSH、本机 HTTP 或隔离 ROS 域。部署后的运行时导入检查仅在提供 `EDGEAI_REMOTE_IMPORT_ROOT` 时运行。跨主机链路和整场任务的验证以对应会话的运行记录为准。
+统一入口支持 `tests/exploration`、`deployment`、`simulation`、`perception` 中的唯一模块名，例如
+`bash edgeai.sh test test_mission_localization`；不使用全目录自动发现作为默认回归。
 
 人工选点、转向、恢复和协作专项见 [Windows 入口](../docs/windows-entrypoints.md)。

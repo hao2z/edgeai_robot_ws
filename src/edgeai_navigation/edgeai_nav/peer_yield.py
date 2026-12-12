@@ -1,6 +1,5 @@
 """Navigation-owned idle-peer yielding; grid evidence never authorizes motion."""
 import math
-import time
 from itertools import combinations
 
 from nav2_msgs.action import ComputePathToPose, NavigateToPose
@@ -19,26 +18,11 @@ class PeerYieldUnit:
     def pose(self, robot):
         return self.node.tf_pose((robot+'/' if robot else '')+'base_footprint')
 
-    def stationary(self, robot):
-        n = self.node
-        odom = n.odom.get(robot)
-        if odom is None:return False
-        stamp = odom.header.stamp.sec + odom.header.stamp.nanosec/1e9
-        v = odom.twist.twist
-        return (0 <= n.now()-stamp <= n.c['max_data_age_s'] and
-                math.hypot(v.linear.x,v.linear.y) < .02 and abs(v.angular.z) < .05)
-
     def idle(self, robot):
-        n = self.node
-        odom = n.odom.get(robot)
-        if odom is None or robot in self.pending or n.states.get(robot, {}).get('phase') != 'IDLE':
-            return False
-        stamp = odom.header.stamp.sec + odom.header.stamp.nanosec/1e9
-        twist = odom.twist.twist
-        return (0 <= n.now()-stamp <= n.c['max_data_age_s'] and
-                math.hypot(twist.linear.x, twist.linear.y) < .02 and abs(twist.angular.z) < .05)
+        # Task availability, not a transient odometry speed sample, permits yielding.
+        return robot not in self.pending and self.node.states.get(robot, {}).get('phase') == 'IDLE'
 
-    def nearby_peers(self, robot, start):
+    def nearby_peers(self, robot, start, skipped=None):
         n = self.node
         nearby = n.c['yielding'].get('yield_nearby_radius_m', math.inf)
         peers = {}
@@ -47,10 +31,15 @@ class PeerYieldUnit:
                 continue
             try:
                 pose = self.pose(peer)
-            except (RuntimeError, TransformException):
+            except (RuntimeError, TransformException) as error:
+                if skipped is not None:
+                    skipped[peer] = dict(reason='pose_unavailable', detail=str(error))
                 continue
-            if math.dist(start[:2], pose[:2]) <= nearby:
+            distance = math.dist(start[:2], pose[:2])
+            if distance <= nearby:
                 peers[peer] = pose
+            elif skipped is not None:
+                skipped[peer] = dict(reason='outside_range', distance_m=round(distance, 3))
         return peers
 
     def diagnose(self, failures):
@@ -67,7 +56,10 @@ class PeerYieldUnit:
             if key in seen:continue
             seen.add(key)
             start = self.pose(robot)
-            peers = self.nearby_peers(robot, start)
+            skipped = {}
+            peers = self.nearby_peers(robot, start, skipped)
+            n.event('BLOCKAGE_PEERS', robot=robot, start=start, goal=goal,
+                    range_m=c.get('yield_nearby_radius_m'), peers=list(peers), skipped=skipped)
             if not peers:
                 continue
             baseline = routes.route(start, goal)
@@ -99,13 +91,29 @@ class PeerYieldUnit:
                 return {}
         raise RuntimeError('No confirmed peer blockage')
 
+    def continue_yield(self, previous):
+        """Actual navigation still failed; retain the implicated peers, refresh poses."""
+        n=self.node;n.check_owner()
+        requester=previous['requester']
+        start=self.pose(requester)
+        peers=self.nearby_peers(requester,start)
+        candidates=tuple(peer for peer in previous['candidates'] if peer in peers)
+        if not candidates:raise RuntimeError('Previously blocking peers are no longer nearby')
+        routes=GridRoutes(n.map,n.c['yielding']['yield_body_radius_m'],n.c['yielding']['yield_max_cells'],
+                          allow_unknown=n.c['yielding'].get('yield_allow_unknown',True))
+        baseline=routes.route(start,previous['goal'])
+        self.context=dict(previous,start=start,peers=peers,candidates=candidates,routes=routes,
+                          path=baseline['path'] if baseline['status']=='reachable' else previous['path'])
+        n.event('YIELD_CONTINUED',robot=requester,peers=list(candidates),
+                reason='Actual navigation failed after successful peer yield')
+
     def select(self):
         n = self.node; n.check_owner(); c = self.context
         if c is None:raise RuntimeError('No peer blockage selected')
         settings = n.c['yielding']
         peer = c['peer']
-        if not self.stationary(c['requester']) or not self.idle(peer):
-            raise RuntimeError('Peer yielding requires stopped requester and idle peer')
+        if not self.idle(peer):
+            raise RuntimeError('Peer yielding requires idle peer')
         if self.attempts.get(peer, 0) >= settings['yield_max_attempts']:
             raise RuntimeError('Peer yield attempt budget exhausted')
         others = tuple(pose for r,pose in c['peers'].items() if r != peer)
@@ -128,8 +136,8 @@ class PeerYieldUnit:
     def dispatch(self):
         n = self.node; n.check_owner(); c = self.context
         if c is None or 'yield_goal' not in c:raise RuntimeError('No verified yielding goal')
-        if not self.stationary(c['requester']) or not self.idle(c['peer']):
-            raise RuntimeError('Yield dispatch requires stopped requester and idle peer')
+        if not self.idle(c['peer']):
+            raise RuntimeError('Yield dispatch requires idle peer')
         peer = c['peer']
         if peer not in self.navigation:
             from rclpy.action import ActionClient
@@ -160,7 +168,7 @@ class PeerYieldUnit:
         n.event('YIELD_STARTED', robot=peer or 'robot1', requester=c['requester'] or 'robot1', goal=c['yield_goal'])
         return dict(complete=False)
 
-    def poll(self, *, allow_remaining_blockage=False):
+    def poll(self):
         n = self.node; n.check_owner(); c = self.context
         if c is None:raise RuntimeError('No active yielding operation')
         peer = c['peer']; handle, future, _ = self.pending[peer]
@@ -182,25 +190,27 @@ class PeerYieldUnit:
             del self.pending[peer]
             if handle in n.handles:n.handles.remove(handle)
             error = RuntimeError('Yield navigation canceled externally'); error.category = 'fatal'; raise error
-        after = self.pose(peer)
-        progress = math.dist(after[:2], c['parked'][:2])
-        # Action results and TF travel independently. Keep the committed slot
-        # while the final measured movement arrives, within the data-age budget.
-        terminal_seen = c.setdefault('terminal_seen', time.monotonic())
-        if (terminal.status == 4 and terminal.result.error_code == 0 and progress < .05
-                and time.monotonic()-terminal_seen < n.c['max_data_age_s']):
-            return dict(complete=False)
         del self.pending[peer]
         if handle in n.handles:n.handles.remove(handle)
-        start = self.pose(c['requester'])
-        peers = dict(c['peers'], **self.nearby_peers(c['requester'], start))
-        peers[peer] = after
-        released = c['routes'].route(start, c['goal'], peers=tuple(peers.values()))['status'] == 'reachable'
-        moved = terminal.status == 4 and terminal.result.error_code == 0 and progress >= .05
-        okay = moved and released
+        okay = terminal.status == 4 and terminal.result.error_code == 0
+        # Navigation is authoritative. TF and the approximate route model are
+        # diagnostic only; neither may overturn an already successful action.
+        progress=released=None
+        diagnostic_reason=''
+        if okay:
+            try:
+                after=self.pose(peer)
+                progress=math.dist(after[:2],c['parked'][:2])
+                start=self.pose(c['requester'])
+                peers=dict(c['peers'],**self.nearby_peers(c['requester'],start))
+                peers[peer]=after
+                released=c['routes'].route(start,c['goal'],peers=tuple(peers.values()))['status']=='reachable'
+            except (RuntimeError,TransformException) as error:
+                diagnostic_reason=str(error)
         n.event('YIELD_RESULT', robot=peer or 'robot1', status=terminal.status,
-                error=terminal.result.error_code, distance_m=progress, route_released=released, success=okay)
+                error=terminal.result.error_code, distance_m=progress, route_released=released,
+                success=okay, diagnostic_reason=diagnostic_reason)
         self.context = None
-        if not okay and not (moved and allow_remaining_blockage):
-            raise RuntimeError('Yield did not restore the requester route')
+        if not okay:
+            raise RuntimeError(f'Yield navigation failed: status={terminal.status}, error={terminal.result.error_code}')
         return dict(complete=True, route_released=released)

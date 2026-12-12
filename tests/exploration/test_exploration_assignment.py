@@ -2,6 +2,7 @@
 from pathlib import Path
 import sys
 import unittest
+import json
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'src/edgeai_mission'))
@@ -13,6 +14,54 @@ def point(x, y=0.):
 
 
 class AssignmentTests(unittest.TestCase):
+    def test_cleanup_accepts_newer_confirmed_stop_but_not_manual(self):
+        from types import SimpleNamespace
+        for mode, lost_result in (('STOPPED',False),('MANUAL',False),('STOPPED',True),('MANUAL',True)):
+            units=ExplorationUnits.__new__(ExplorationUnits)
+            units.closed=False;units.expected={'robot3':7}
+            units.states={'robot3':dict(command_sequence=7,mode='MANUAL',phase='IDLE',explorer_paused=True)}
+            units.stops={'robot3':Mock()};units.stops['robot3'].service_is_ready.return_value=True
+            future=Mock();future.done.return_value=True
+            future.result.return_value=SimpleNamespace(success=True,message=json.dumps(dict(command_sequence=8)))
+            units.stops['robot3'].call_async.return_value=future
+            units.cancel_all_navigation=Mock();units._fresh_state=lambda _:True
+            if lost_result:
+                units.cancel_all_navigation.side_effect=RuntimeError('terminal result unknown')
+            units.settings={'cancel_timeout_s':1};units.success=True;units.fatal_reason=None
+            units.pending={'robot3':object()} if lost_result else {}
+            units._save=Mock();units.event=Mock();units.node=Mock()
+            def wait(predicate,*args,**kwargs):
+                units.states['robot3'].update(command_sequence=10,mode=mode)
+                if not predicate():raise TimeoutError('Not stopped')
+            units._wait=wait
+            if mode=='STOPPED':
+                units.close();self.assertTrue(units.success)
+                self.assertFalse(units.pending)
+            else:
+                with self.assertRaisesRegex(Exception,'Not stopped'):units.close()
+
+    def test_acquire_uses_reply_epoch_instead_of_lagging_bridge_state(self):
+        units = ExplorationUnits.__new__(ExplorationUnits)
+        units.robots = ('robot2',)
+        units.task_name = 'find_targets'
+        units.expected = {}
+        units.states = {'robot2':dict(command_sequence=3, mode='MANUAL', phase='IDLE', explorer_paused=True)}
+        units._fresh_state = lambda _: True
+        units.manual = {'robot2':Mock()}
+        units.nav = {'robot2':Mock()}
+        units.manual['robot2'].call_async.return_value.result.return_value = Mock(
+            success=True, message=json.dumps(dict(command_sequence=6)))
+        units.event = Mock()
+        units.fail = Mock(side_effect=RuntimeError('ownership changed'))
+        def wait(predicate, timeout):
+            if not predicate():
+                units.states['robot2']['command_sequence'] = 6
+                self.assertTrue(predicate())
+        units._wait = wait
+        units.acquire()
+        self.assertEqual(units.expected, {'robot2':6})
+        units.fail.assert_not_called()
+
     def test_delayed_authority_refresh_keeps_three_robot_assignments(self):
         units = ExplorationUnits.__new__(ExplorationUnits)
         units.robots = ('robot1', 'robot2', 'robot3')

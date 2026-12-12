@@ -85,8 +85,8 @@ def main():
     command = ['ros2', 'launch', 'edgeai_simulation', 'simulation_real.launch.py',
         'robot_count:=4', 'gui:=false', 'rviz:=false', 'slam:=false', 'truth:=false',
         'headless_rendering:='+str(args.headless_rendering).lower(),
-        'robots_file:='+str(ROOT/'src/edgeai_simulation/config/robots_obstacle_rooms.yaml'),
-        'targets_file:='+str(ROOT/'src/edgeai_simulation/config/targets_obstacle_rooms.yaml'),
+        'robots_file:='+str(ROOT/'config/arenas/robots_obstacle_rooms.yaml'),
+        'targets_file:='+str(ROOT/'config/arenas/targets_obstacle_rooms.yaml'),
         'world_file:='+str(ROOT/'src/edgeai_simulation/worlds/obstacle_rooms.sdf'),
         'imu_file:='+str(ROOT/'src/edgeai_simulation/config/imu.yaml')]
     result = dict(case=args.case, scope='stationary_four_robot_sensor_baseline',

@@ -13,6 +13,8 @@ PROFILES = {
     'allocation': ['test_exploration_assignment', 'test_frontier_updates', 'test_rescue_membership'],
     'task2b': ['test_instruction_plan', 'test_instruction_updates'],
     'remote': ['test_remote_console', 'test_remote_transport'],
+    'deployment': ['test_slam_scan_routes', 'test_distributed_runtime'],
+    'ros-mapping': ['test_peer_scan_filter_ros', 'test_frontier_count_ros', 'test_distributed_slam_ros'],
     'ros-task2b': ['test_mission_ros.MissionROS.test_task2b_live_update_retains_round_history'],
     'ros-smoke': [
         'test_peer_yield_ros.PeerYieldROS.test_generated_tree_endpoints_are_available',
@@ -20,8 +22,6 @@ PROFILES = {
         'test_task_units_ros.TaskUnitsROS.test_real_service_adapter_can_wait_for_authority_and_dwell',
         'test_fleet_authority_ros.FleetAuthority.test_robot2_goal_reaches_only_robot2_backend',
     ],
-    'ros-tasks': ['test_peer_yield_ros', 'test_fleet_search_ros', 'test_task_units_ros',
-                  'test_fleet_rescue_ros', 'test_fleet_coordination_ros', 'test_mission_ros'],
 }
 # Default checks cover execution ownership and allocation invariants only.
 # Configuration, ROS, clocks and hardware-specific suites are opt-in by scope.
@@ -43,7 +43,10 @@ def main():
     domain = int(os.environ.setdefault('ROS_DOMAIN_ID', '197'))
     if domain in (0, 86, 93) or not 1 <= domain <= 232:
         parser.error('Use an isolated ROS_DOMAIN_ID (default: 197; mission domains excluded)')
-    sys.path[:0] = [str(ROOT/'tests/exploration')]
+    sys.path[:0] = [str(ROOT),*(str(ROOT/'tests'/group) for group in
+        ('exploration','deployment','simulation','perception'))]
+    if not args.tests and args.profile=='ros-mapping':
+        os.environ['EDGEAI_TEST_DISTRIBUTED_SLAM']='1'
     label = 'explicit selection' if args.tests else args.profile
     print(f'Test profile: {label}; ROS_DOMAIN_ID={domain}', flush=True)
     suite = unittest.defaultTestLoader.loadTestsFromNames(selected)

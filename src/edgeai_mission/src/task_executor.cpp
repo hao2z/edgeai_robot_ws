@@ -9,9 +9,9 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "std_srvs/srv/trigger.hpp"
-#include "edgeai_mission/action/execute_task.hpp"
+#include "edgeai_interfaces/action/execute_task.hpp"
 
-using Task = edgeai_mission::action::ExecuteTask;
+using Task = edgeai_interfaces::action::ExecuteTask;
 using TaskHandle = rclcpp_action::ServerGoalHandle<Task>;
 
 class TaskExecutor : public rclcpp::Node
@@ -79,7 +79,7 @@ public:
             }
           } catch(const std::exception &) {return Response::REJECT;}
         }
-        const std::string type=task=="single_rescue"?"normal":"cooperative";
+        const std::string type=task=="single_rescue"?"single":"cooperative";
         std::set<int32_t> seen;
         for(const auto id:ids) {
           if(id<0 || !seen.insert(id).second || (!targets.empty() &&
@@ -294,8 +294,11 @@ int main(int argc,char ** argv)
         fs::remove(n->directory/("task-"+n->task+"-worker-process.json"));
         const auto path=n->directory/("task-"+n->task+"-worker-result.json");
         auto data=fs::exists(path)?readJson(path):Json{{"success",false},{"reason","No worker cleanup result"}};
-        data["safe_to_continue"]=data.value("cleanup_ok",false) && !data.value("fatal",false) &&
-          tree && tree->rootBlackboard()->get<std::string>("retry_kind")!="fatal";
+        // A failed search may hand over its discovered subset once every owned
+        // navigation authority has confirmed stop; preserve the failed result.
+        data["safe_to_continue"]=data.value("cleanup_ok",false) &&
+          (n->task=="find_targets" || (!data.value("fatal",false) &&
+          tree && tree->rootBlackboard()->get<std::string>("retry_kind")!="fatal"));
         okay=okay && n->worker.success() && data.value("success",false);
         auto result=std::make_shared<Task::Result>();
         result->task_id=n->active->get_goal()->task_id;

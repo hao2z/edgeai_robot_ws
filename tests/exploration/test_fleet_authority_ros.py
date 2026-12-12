@@ -15,6 +15,22 @@ from navigation_authority import NavigationAuthority
 
 
 class FleetAuthority(unittest.TestCase):
+    def test_duplicate_manual_retains_acknowledged_epoch(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from authority_policy import Authority
+        n=SimpleNamespace(policy=Authority(),command_sequence=7,current=None,event=Mock(),send_cancel=Mock())
+        NavigationAuthority.change_mode(n,'MANUAL')
+        self.assertEqual(n.command_sequence,7)
+        NavigationAuthority.change_mode(n,'STOPPED')
+        self.assertEqual(n.command_sequence,8)
+        NavigationAuthority.change_mode(n,'STOPPED')
+        self.assertEqual(n.command_sequence,8)
+        NavigationAuthority.change_mode(n,'MANUAL')
+        self.assertEqual(n.command_sequence,9)
+        NavigationAuthority.change_mode(n,'MANUAL')
+        self.assertEqual(n.command_sequence,9)
+
     def test_robot2_goal_reaches_only_robot2_backend(self):
         rclpy.init(args=['--ros-args','-r','__ns:=/robot2'])
         with tempfile.TemporaryDirectory() as directory:

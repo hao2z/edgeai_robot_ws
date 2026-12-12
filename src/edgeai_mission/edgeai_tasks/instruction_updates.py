@@ -12,6 +12,12 @@ def raw_task(task):
 
 
 def merge_instruction(plan, previous, participants, manifest, *, completed=(), robot_names=()):
+    # Completion consumes work. Keep its outcome in audit logs, not in the
+    # next command's active plan; fulfilled dependencies are consumed with it.
+    completed=set(completed)
+    previous=[dict(task,requires_success=[d for d in task['requires_success']
+                if int(str(d).removeprefix('target_')) not in completed])
+              for task in previous if task['target_id'] not in completed]
     action = plan.get('action', 'assign' if 'mode' not in plan else None)
     mode = 'replace' if action == 'replace_all' else plan.get('mode', 'merge')
     if mode not in ('merge', 'replace'):
@@ -60,7 +66,7 @@ def merge_instruction(plan, previous, participants, manifest, *, completed=(), r
             row.update({k: deepcopy(v) for k,v in task.items()
                         if k not in ('update', 'additional_robots', 'rescue_type')})
             row.update(robot_count=count, required_robots=required,
-                       rescue_type='cooperative' if count > 1 else 'normal')
+                       rescue_type='cooperative' if count > 1 else 'single')
             rows[marker] = row
         else:
             rows[marker] = deepcopy(task)

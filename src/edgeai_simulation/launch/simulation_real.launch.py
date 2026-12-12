@@ -11,7 +11,7 @@ import yaml
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, OpaqueFunction, GroupAction, SetEnvironmentVariable
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -32,6 +32,11 @@ def setup(context):
     if len(fleet) != count:
         raise ValueError('robots_file does not contain enough robot entries')
     names = [robot['name'] for robot in fleet]
+    robot_domains = json.loads(os.environ.get('EDGEAI_ROBOT_DOMAINS', '{}'))
+    if robot_domains and (set(robot_domains) != set(names) or
+            len(set(robot_domains.values())) != count or
+            any(type(value) is not int or not 0 <= value <= 232 for value in robot_domains.values())):
+        raise ValueError('EDGEAI_ROBOT_DOMAINS must assign a unique DDS domain to every spawned robot')
     if len(set(names)) != count or any(not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', name) for name in names):
         raise ValueError('Robot names must be unique simple ROS namespace identifiers')
     for robot in fleet:
@@ -53,6 +58,15 @@ def setup(context):
         camera.text = (f'{start[0]+2.5*math.cos(start[5])} '
                        f'{start[1]+2.5*math.sin(start[5])} 10 0 {math.pi/2} {start[5]}')
     world_tree.write(world_path, encoding='utf-8', xml_declaration=True)
+    perturbation_file = LaunchConfiguration('spawn_perturbation_file').perform(context)
+    if perturbation_file:
+        import sys
+        sys.path.insert(0, str(share/'tools'))
+        from spawn_perturbation import perturb_spawns
+        nav_share = Path(get_package_share_directory('edgeai_navigation'))
+        footprint = json.loads(support.load_yaml(nav_share/'config/nav2_common.yaml')[
+            'local_costmap']['local_costmap']['ros__parameters']['footprint'])
+        fleet = perturb_spawns(fleet, world_path, perturbation_file, footprint)
     gz_share = Path(get_package_share_directory('ros_gz_sim'))
     gui = LaunchConfiguration('gui').perform(context).lower() == 'true'
     headless = LaunchConfiguration('headless_rendering').perform(context).lower() == 'true'
@@ -115,6 +129,7 @@ def setup(context):
                     gazebo.remove(sensor)
         raw_xml = ET.tostring(root, encoding='unicode')
     for robot in fleet:
+        robot_actions_start = len(actions)
         ns = robot['name']
         prefix = ns + '/' if ns else ''
         entity = ns or 'edgeai_robot_real'
@@ -226,7 +241,7 @@ def setup(context):
                 filtered=support.load_yaml(nav_share/'config/fleet_scan_filter.yaml')
                 filtered.pop('localization',None)
                 filtered['root_odom_frame']=prefix+'odom'
-                from edgeai_nav.geometry import relative
+                from edgeai_runtime.geometry import relative
                 start, peer = (robot['pose'] for robot in fleet[:2])
                 filtered['relative_pose'] = relative([*start[:2], start[5]], [*peer[:2], peer[5]])
                 filtered['additional_priors']=json.dumps({
@@ -265,6 +280,10 @@ def setup(context):
             actions.append(Node(package='rviz2', executable='rviz2', namespace=ns,
                                 name='rviz', arguments=['-d', str(rviz_path)],
                                 parameters=[{'use_sim_time': True}]))
+        if robot_domains:
+            owned = actions[robot_actions_start:]
+            actions[robot_actions_start:] = [GroupAction(actions=[
+                SetEnvironmentVariable('ROS_DOMAIN_ID', str(robot_domains[ns])), *owned])]
     return actions
 
 
@@ -273,6 +292,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('robot_count', default_value='1'),
         DeclareLaunchArgument('robots_file', default_value=str(share / 'config/robots_midterm.yaml')),
+        DeclareLaunchArgument('spawn_perturbation_file', default_value=''),
         DeclareLaunchArgument('use_robot_pose', default_value='true'),
         DeclareLaunchArgument('targets_file', default_value=str(share / 'config/targets_midterm.yaml')),
         DeclareLaunchArgument('world_file', default_value=str(share / 'worlds/midterm.sdf')),

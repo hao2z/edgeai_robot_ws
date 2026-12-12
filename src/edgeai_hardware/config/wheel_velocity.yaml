@@ -1,0 +1,25 @@
+# Robot-local velocity driver. Values are initial settings, not measured calibration.
+wheel_radius_m: 0.04921
+wheel_separation_m: 0.31
+ticks_per_revolution: 3072.0
+encoder_signs: [1, 1]
+motor_signs: [1, 1]
+# null disables the corresponding software speed ceiling.
+max_linear_m_s: null
+max_angular_rad_s: null
+max_wheel_speed_m_s: null
+max_wheel_acceleration_m_s2: null
+# Full normalized motor protocol range [-1, 1].
+max_duty: 1.0
+# Independently adjustable left/right feedforward and PI gains. Duty is dimensionless.
+feedforward_duty_per_m_s: [1.0, 1.0]
+kp: [0.6, 0.6]
+ki: [0.8, 0.8]
+integral_limit_duty: 0.05
+velocity_filter_tau_s: 0.08
+control_rate_hz: 20.0
+command_timeout_s: 0.3
+encoder_timeout_s: 0.5
+max_feedback_speed_m_s: null
+max_control_gap_s: 0.2
+ownership_settle_s: 1.0

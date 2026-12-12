@@ -5,9 +5,14 @@ bounds: [-0.3125, 0.1125, -0.165, 0.165]  # follower base_footprint: xmin,xmax,y
 margin_m: 0.15  # Covers coarse initial position uncertainty; avoid unnecessary large masks.
 max_age_s: 0.5
 localization:
-  enabled: true
+  # 分布式模式使用R1同伴位姿和本车TF；首次扫描使用交接先验，避免等待自身定位TF的死锁。
+  # max_wait_s 和协方差门槛仅用于本地TF过滤器；队列参数用于分布式过滤器。
+  enabled: false
   margin_m: 0.05  # 定位专用的小余量，勿沿用粗略起点的0.15m扩大范围。
   max_age_s: 0.5
+  tf_wait_s: 0.3  # 等扫描时刻TF；超时丢该帧，不向定位器直通未过滤的同伴回波。
+  queue_size: 12
+  retry_interval_s: 0.02
   max_wait_s: 0.1  # 等待扫描时刻TF；超时原样转发，不丢扫描、不使用最新TF替代。
   max_std_xy_m: 0.15  # 自身与该同伴定位置信度均达标才过滤，否则转发原始扫描。
   max_std_yaw_rad: 0.20

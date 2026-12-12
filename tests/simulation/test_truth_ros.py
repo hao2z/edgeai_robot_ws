@@ -30,7 +30,7 @@ class TruthTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         rclpy.init(args=['--ros-args', '-p', 'world_file:='+str(root/'src/edgeai_simulation/worlds/midterm.sdf'),
-                        '-p', 'targets_file:='+str(root/'src/edgeai_simulation/config/targets_midterm.yaml')])
+                        '-p', 'targets_file:='+str(root/'config/arenas/targets_midterm.yaml')])
 
     @classmethod
     def tearDownClass(cls):

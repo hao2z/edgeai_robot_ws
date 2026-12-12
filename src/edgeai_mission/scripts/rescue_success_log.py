@@ -71,8 +71,8 @@ def truth_snapshot(directory, robot, stamp, target_id, radius, yaw_limit=.25, dw
         center = target['pose'][:2]
         if parking_offset is not None:
             offset, angle = parking_offset
-            normal = target['pose'][2] + angle
-            center = [center[0] + offset * math.cos(normal), center[1] + offset * math.sin(normal)]
+            normal_yaw = target['pose'][2] + angle
+            center = [center[0] + offset * math.cos(normal_yaw), center[1] + offset * math.sin(normal_yaw)]
         distance = math.dist(pose[:2], center)
         estimate = next((t for t in row.get('target_estimates', []) if t['id'] == target_id), {})
         yaw_error=heading_error(pose,target['pose'])

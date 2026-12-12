@@ -13,13 +13,13 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT/'src/edgeai_mission'), str(ROOT/'src/edgeai_navigation'),
+sys.path[:0] = [str(ROOT/'src/edgeai_mission'), str(ROOT/'src/edgeai_runtime'), str(ROOT/'src/edgeai_mapping'), str(ROOT/'src/edgeai_navigation'),
                str(ROOT/'scripts/remote')]
-from edgeai_tasks.fleet_telemetry import (
+from edgeai_runtime.fleet_telemetry import (
     MESSAGE_FIELDS, LocalTelemetry, fleet_members, make_row, quality_ratio,
     scan_map_ratio, stamp_dict, stamp_seconds, valid_frame, validate_messages,
 )
-from telemetry_receiver import selected_rows, create_receiver
+from telemetry_receiver import selected_rows, create_receiver, submission_robot_rows
 
 
 def config(directory='/tmp/relay-session'):
@@ -34,6 +34,34 @@ def message(frame, sec=10, nano=123):
 
 
 class WireContracts(unittest.TestCase):
+    def test_peer_pose_follows_odometry_not_old_localization(self):
+        def transform(x, sec):
+            result = message('map', sec, 0)
+            result.transform = NS(translation=NS(x=x, y=0.),
+                                  rotation=NS(x=0., y=0., z=0., w=1.))
+            return result
+        old_pose = message('map', 10, 0)
+        old_pose.pose = NS(pose=NS(position=NS(x=-99., y=0.),
+                                  orientation=NS(x=0., y=0., z=0., w=1.)))
+        samples = dict(localization=old_pose, map_odom_tf=transform(2., 1),
+                       odom_base_tf=transform(3., 10))
+        # Even a fresh localizer pose must not hide newer odometry motion.
+        row = dict(submission_robot_rows({'scout': samples}, 10.1, .5))['scout']
+        self.assertEqual(row['x'], 5.)
+        self.assertEqual(row['pose_stamp'], dict(sec=10, nanosec=0))
+        samples['odom_base_tf'] = transform(4., 100)
+        row = dict(submission_robot_rows({'scout': samples}, 100.1, .5))['scout']
+        self.assertEqual(row['x'], 6.)
+        self.assertEqual(row['pose_stamp'], dict(sec=100, nanosec=0))
+        # Future-dated map corrections do not make current odometry disappear.
+        samples['map_odom_tf'] = transform(7., 101)
+        row = dict(submission_robot_rows({'scout': samples}, 100.1, .5))['scout']
+        self.assertEqual(row['x'], 11.)
+        self.assertEqual(row['pose_stamp']['sec'], 100)
+        # Never turn stale observations into fresh ones by re-stamping them.
+        row = dict(submission_robot_rows({'scout': samples}, 101., .5))['scout']
+        self.assertEqual(row['pose_status'], 'stale')
+
     def test_configured_ids_and_namespaces_are_distinct(self):
         members = fleet_members(config())
         self.assertEqual(list(members), ['scout', 'porter', 'watcher'])
@@ -64,7 +92,7 @@ class WireContracts(unittest.TestCase):
         odom = message('alpha/odom'); odom.child_frame_id = spec['base_frame']
         scan = message('alpha/laser', 9, 20)
         grid = message('map', 1, 30)
-        with patch('edgeai_tasks.fleet_telemetry.encode_message', return_value='cdr'):
+        with patch('edgeai_runtime.fleet_telemetry.encode_message', return_value='cdr'):
             row = make_row(spec, {'odom': odom}, None, scan=scan, grid=grid)
         self.assertEqual(row['stamps']['odom'], dict(sec=10, nanosec=123))
         self.assertEqual(row['stamps']['scan'], dict(sec=9, nanosec=20))
@@ -123,18 +151,34 @@ class WireContracts(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec('rclpy'), 'ROS unavailable')
 class RosRelay(unittest.TestCase):
+    def test_native_bridge_receiver_only_aggregates_static_transforms(self):
+        import rclpy
+        rclpy.init()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                receiver=create_receiver(config(directory))
+                try:
+                    topics={p.topic_name for p in receiver.publishers}
+                    self.assertIsNone(receiver.tf);self.assertIsNone(receiver.static_tf)
+                    self.assertIn('/tf_static',topics)
+                    self.assertFalse(any(t == '/tf' or
+                        t.endswith(('/odom','/camera/camera_info','/localization_pose')) for t in topics))
+                    self.assertTrue(all('quality' in row for row in receiver.publishers_by_robot.values()))
+                finally:receiver.destroy_node()
+        finally:rclpy.shutdown()
+
     def test_three_robot_relay_across_two_isolated_domains(self):
         import rclpy
         from rclpy.context import Context
         from rclpy.node import Node
         from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
         from rclpy.time import Time
-        from geometry_msgs.msg import TransformStamped, PoseWithCovarianceStamped
+        from geometry_msgs.msg import TransformStamped, PoseWithCovarianceStamped, PoseStamped
         from nav_msgs.msg import Odometry, OccupancyGrid
         from sensor_msgs.msg import CameraInfo, LaserScan
         from std_msgs.msg import String
         from tf2_ros import TransformBroadcaster, StaticTransformBroadcaster, Buffer, TransformListener
-        from edgeai_tasks.localization_runtime import LocalizationRuntime
+        from edgeai_mapping.localization_runtime import LocalizationRuntime
 
         remote_domain = int(os.environ.get('ROS_DOMAIN_ID', '221'))
         rclpy.init(domain_id=remote_domain)
@@ -148,7 +192,7 @@ class RosRelay(unittest.TestCase):
                 Path(directory, 'mission-runtime.json').write_text(json.dumps(c))
                 source = Node('relay_source', context=local_context); nodes.append(source)
                 owner = Node('relay_owner', context=local_context); nodes.append(owner)
-                receiver = create_receiver(c); nodes.append(receiver)
+                receiver = create_receiver(c,reconstruct=True); nodes.append(receiver)
                 probe = Node('relay_probe'); nodes.append(probe)
                 runtime = LocalizationRuntime(directory, dict(backend='slam',
                     localization_namespaces=['alpha', 'beta', 'gamma'], max_data_age_s=.5))
@@ -167,9 +211,9 @@ class RosRelay(unittest.TestCase):
                     self.assertFalse(amcl.initial_pubs); self.assertFalse(amcl.peer_pubs)
                 finally:
                     amcl.destroy_node()
-                with patch('edgeai_tasks.localization_runtime.subprocess.Popen') as launch:
+                with patch('edgeai_mapping.localization_runtime.subprocess.Popen') as launch:
                     with self.assertRaisesRegex(RuntimeError, 'owned locally'):
-                        runtime.start_localization([0, 0, 0], None)
+                        runtime.start_localization({'alpha':[0,0,0]})
                     launch.assert_not_called()
 
                 relay = LocalTelemetry(owner, c)
@@ -179,6 +223,8 @@ class RosRelay(unittest.TestCase):
                 received = {robot: {} for robot in relay.members}
                 for robot, spec in relay.members.items():
                     prefix = '/'+spec['namespace']
+                    probe.create_subscription(PoseStamped, '/cooperative_rescue/peer_pose/'+robot,
+                        lambda msg, r=robot: received[r].update(peer=msg), 1)
                     for name, kind, topic in (('odom', Odometry, '/odom'), ('camera', CameraInfo, '/camera/camera_info'),
                                                ('quality', String, '/localization_quality')):
                         probe.create_subscription(kind, prefix+topic,
@@ -218,7 +264,7 @@ class RosRelay(unittest.TestCase):
                         odom.pose.pose.position.x = odom.pose.pose.position.y = 1.
                         camera = CameraInfo(); camera.header.stamp = stamp
                         camera.header.frame_id = spec['namespace']+'/actual_optical_frame'
-                        pose = PoseWithCovarianceStamped(); pose.header.stamp = stamp
+                        pose = PoseWithCovarianceStamped(); pose.header.stamp.sec = 1
                         pose.header.frame_id = 'map'; pose.pose.pose.orientation.w = 1.
                         scan = LaserScan(); scan.header.stamp = stamp; scan.header.frame_id = spec['base_frame']
                         scan.range_min = .1; scan.range_max = 5.; scan.ranges = [1.]*60
@@ -235,7 +281,7 @@ class RosRelay(unittest.TestCase):
                     while forwarded < len(wire):
                         bridge_pub.publish(wire[forwarded]); forwarded += 1
                     spin_all()
-                    if all('odom' in row and 'camera' in row and
+                    if all('odom' in row and 'camera' in row and 'peer' in row and
                            json.loads(row.get('quality', String(data='{}')).data).get('valid') for row in received.values()):
                         break
                 self.assertTrue(wire, 'No local telemetry published')
@@ -244,6 +290,12 @@ class RosRelay(unittest.TestCase):
                 for robot, spec in relay.members.items():
                     self.assertIn('odom', received[robot], robot)
                     self.assertIn('camera', received[robot], robot)
+                    peer = received[robot]['peer']
+                    self.assertAlmostEqual(peer.pose.position.x, 1.)
+                    self.assertAlmostEqual(peer.pose.position.y, 1.)
+                    self.assertIn(stamp_dict(peer.header.stamp),
+                        [json.loads(msg.data)['robots'][robot]['stamps'].get('odom') for msg in wire])
+                    self.assertGreater(peer.header.stamp.sec, 1)
                     row = payload['robots'][robot]
                     self.assertIn(stamp_dict(received[robot]['odom'].header.stamp),
                         [json.loads(msg.data)['robots'][robot]['stamps'].get('odom') for msg in wire])

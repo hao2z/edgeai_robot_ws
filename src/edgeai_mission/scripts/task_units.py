@@ -5,7 +5,7 @@ Nav2 Actions. Canceling the owning Task Action terminates this backend and
 confirms legacy Action cleanup before releasing the task slot.
 """
 import argparse
-from edgeai_nav.clock_config import ros_time_argument
+from edgeai_runtime.clock_config import ros_time_argument
 import json
 import math
 import os
@@ -40,16 +40,17 @@ class Units:
         self.failed_parking={}
         self.has_control=False
         if task!='cooperative_rescue':
-            from edgeai_tasks.normal_rescue import Rescue
+            from edgeai_tasks.single_rescue import Rescue
             from edgeai_tasks.rescue_policy import validate_config,Dwell
             settings=yaml.safe_load((self.directory/'rescue-config.yaml').read_text());validate_config(settings)
             if 'robot' in c:settings['robot']=c['robot']
             settings['target_types']={str(t['id']):t['type'] for t in c.get('required_targets',[])}
+            settings['continuous_mapping'] = bool(c.get('mapping', {}).get('continuous', False))
             self.node=Rescue(settings,self.directory);self.dwell=Dwell(settings);self.goal=None
             self.target_index=0;self.required_targets=c.get('required_targets',[])
         else:
             if c.get('fleet'):
-                from edgeai_tasks.mission_fleet import validate_fleet
+                from edgeai_runtime.mission_fleet import validate_fleet
                 validate_fleet(c['fleet'])
                 if len(c['fleet']['task_robots'].get('cooperative_rescue',[]))<2:
                     raise ValueError('Cooperative-target rescue requires two eligible localized robots')
@@ -60,7 +61,7 @@ class Units:
                 settings_path = root/'src/edgeai_mission/config/cooperative_rescue.yaml'
             localization_path = self.directory/'fleet-localization-config.yaml'
             if not localization_path.is_file():
-                localization_path = root/'src/edgeai_mission/config/fleet_localization.yaml'
+                localization_path = root/'src/edgeai_mapping/config/fleet_localization.yaml'
             settings=yaml.safe_load(localization_path.read_text())
             settings.update(yaml.safe_load(settings_path.read_text()))
             settings['remote_execution'] = bool(c.get('remote_execution', False))
@@ -71,6 +72,7 @@ class Units:
                 raise ValueError('dwell_check_timeout_s must be positive and finite')
             if c.get('requested_target_ids'):
                 settings['target_id'], = c['requested_target_ids']
+            settings['continuous_mapping'] = bool(c.get('mapping', {}).get('continuous', False))
             self.node=CooperativeRescue(self.directory,settings,
                 node_name=c.get('cooperative_instance','cooperative_rescue'))
             self.node.static_test=bool(c.get('cooperative_static_test',False))
@@ -488,7 +490,7 @@ def main():
     root=Path(c['project_root'])
     # Spawned backends must import the canonical source modules even when the
     # installed package overlay predates a newly added task implementation.
-    sys.path[:0]=[str(root/'src/edgeai_mission'),str(root/'src/edgeai_navigation'),
+    sys.path[:0]=[str(root/'src/edgeai_mission'), str(root/'src/edgeai_runtime'), str(root/'src/edgeai_mapping'),str(root/'src/edgeai_navigation'),
                   str(root/'src/edgeai_navigation/scripts'),str(root/'src/edgeai_exploration')]
     if c.get('instruction_options'):
         from edgeai_tasks.instruction_plan import prepare_instruction
@@ -572,7 +574,7 @@ def main():
                           fatal=bool(getattr(units,'fatal_reason',None)))
         except Exception as error:result.update(success=False,reason='Cleanup failed: '+str(error))
         saved=units.directory/('exploration-result.json' if a.task=='explore' else 'target-search-result.json' if a.task=='find_targets' else 'rescue-result.json' if a.task=='single_rescue' else 'fleet-rescue-result.json' if a.task=='fleet_rescue' else 'cooperative-result.json')
-        if saved.exists() and (result['success'] or a.task in ('single_rescue','cooperative_rescue','fleet_rescue')):
+        if saved.exists() and (result['success'] or a.task in ('find_targets','single_rescue','cooperative_rescue','fleet_rescue')):
             result['task_result']=json.loads(saved.read_text())
         if hasattr(units,'completed'):result['completed_target_ids']=list(units.completed)
         if hasattr(units,'instruction_revision'):result['instruction_revision']=units.instruction_revision

@@ -2,6 +2,10 @@
 # supplement_mapping/start_localization use ROS time; other operations and
 # connection, response-grace and shutdown limits use wall time.
 status_timeout_s: 5.0
+task_retry_delay_s: 0.5 # ROS秒：阶段明确失败后的重试间隔；在途请求不重复派发。
+readiness_poll_interval_s: 0.25 # 墙钟：生命周期状态查询间隔。
+lifecycle_query_timeout_s: 1.0 # 墙钟：只读状态查询响应超时后重发；在途启停命令不重发。
+lifecycle_retry_interval_s: 0.25 # 墙钟：生命周期启动明确失败后的重试间隔。
 shutdown_timeout_s: 15.0
 # On-demand localizer resume, navigation startup and perception activation.
 robot_activation_timeout_s: 90.0

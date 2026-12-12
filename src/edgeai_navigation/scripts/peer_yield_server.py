@@ -3,7 +3,7 @@
 
 The navigation tree checks blockage before requesting a yield from the same
 diagnosis. Both actions carry the requester's destination. A yield succeeds
-when measured peer movement releases that route.
+when the peer's navigation action succeeds; the requester then tests its actual route.
 """
 import json
 import math
@@ -52,6 +52,7 @@ class PeerYieldServer(Node):
         self.lock=threading.Lock();self.busy=False;self.fault=None
         self.requesters={};self.current=None;self.sequences={};self.epoch=None
         self.diagnoses={}
+        self.continuations={}
         self.states={};self.received={};self.odom={};self.map=None
         self.handles=[];self.pending={};self.plan={};self.yielding_peer=None
         self.lightweight = self.c.get('lightweight', False)
@@ -66,13 +67,16 @@ class PeerYieldServer(Node):
         if os.environ.get('EDGEAI_ROBOT_NAMES'):
             default_robots=os.environ['EDGEAI_ROBOT_NAMES'].split(',')
         self.robots=tuple(self.declare_parameter('robots',default_robots).value)
+        owners=tuple(self.declare_parameter('owned_robots',list(self.robots)).value)
+        if not owners or not set(owners)<=set(self.robots):
+            raise ValueError('Peer-yield owners must belong to the fleet')
         for robot in self.robots:
             self.create_subscription(String,topic(robot,'navigation_authority/state'),
                 lambda msg,r=robot:self.receive_state(r,msg),
-                QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
+                QoSProfile(depth=1))
             self.plan[robot]=ActionClient(self,ComputePathToPose,
                 topic(robot,'navigation_backend/compute_path_to_pose'),callback_group=self.group)
-            for operation in ('check_peer_blockage', 'yield_checked_peer', 'yield_peer'):
+            for operation in (('check_peer_blockage', 'yield_checked_peer', 'yield_peer') if robot in owners else ()):
                 self.servers.append(ActionServer(
                     self, NavigateToPose, topic(robot, 'navigation/'+operation), execute_callback=self.execute,
                     goal_callback=lambda request, r=robot, op=operation:self.admit(r,request,op),
@@ -140,10 +144,15 @@ class PeerYieldServer(Node):
     def admit(self,robot,request,operation):
         p=request.pose.pose.position
         if (request.pose.header.frame_id!='map' or request.behavior_tree or
-                not all(math.isfinite(v) for v in (p.x,p.y))):return GoalResponse.REJECT
+                not all(math.isfinite(v) for v in (p.x,p.y))):
+            self.event('REQUEST_REJECTED', requester=robot, operation=operation, reason='invalid_goal')
+            return GoalResponse.REJECT
         with self.lock:
             # Includes recursive calls from the yielding peer's own navigation tree.
-            if self.busy or self.fault:return GoalResponse.REJECT
+            if self.busy or self.fault:
+                self.event('REQUEST_REJECTED', requester=robot, operation=operation,
+                           reason=self.fault or 'service_busy')
+                return GoalResponse.REJECT
             self.busy=True;self.requesters[id(request)]=(robot,operation)
         return GoalResponse.ACCEPT
 
@@ -234,12 +243,13 @@ class PeerYieldServer(Node):
                     self.unit.select()
                     self.unit.dispatch()
                     while True:
-                        outcome=self.unit.poll(allow_remaining_blockage=True)
+                        outcome=self.unit.poll()
                         if outcome['complete']:
                             break
                         time.sleep(.05)
-                    if outcome['route_released']:
-                        return
+                    # Return the confirmed motion result. The navigation tree
+                    # decides whether another yield is needed using real navigation.
+                    return
                 except (RuntimeError, TransformException) as error:
                     if getattr(error,'category','')=='fatal' or self.pending:
                         raise
@@ -251,10 +261,6 @@ class PeerYieldServer(Node):
                         with self.lock:
                             self.yielding_peer=None
                         self.sequences={requester:sequences[requester]}
-                # The first maneuver completed. Recheck the route before moving anyone else.
-                self.check_owner()
-                self.unit.diagnose([failure])
-                break
             else:
                 raise RuntimeError(last_error)
         raise RuntimeError(last_error)
@@ -263,6 +269,8 @@ class PeerYieldServer(Node):
         robot,operation=self.requesters.pop(id(handle.request))
         self.current=handle;self.requester=robot
         result=NavigateToPose.Result();reason='';fatal=False;attempted=[]
+        self.event('REQUEST_STARTED', requester=robot, operation=operation,
+                   goal=[handle.request.pose.pose.position.x, handle.request.pose.pose.position.y])
         try:
             if len(self.robots)<2:
                 raise RuntimeError('No fleet peers')
@@ -274,16 +282,23 @@ class PeerYieldServer(Node):
             key=(p.x,p.y,sequences[robot])
             cached=self.diagnoses.pop(robot,None)
             peers=tuple(r for r in self.robots if r != robot)
+            continuation=self.continuations.pop(robot,None)
+            continuing=False
             if operation=='yield_checked_peer':
-                if cached is None or cached[0]!=key or time.monotonic()-cached[1]>2.0:
+                if cached is not None and cached[0]==key and time.monotonic()-cached[1]<=2.0:
+                    self.unit.context=cached[2]
+                    sequences=cached[3]
+                elif continuation is not None and continuation[0]==key:
+                    continuing=True
+                else:
                     raise RuntimeError('No current blockage diagnosis for this goal')
-                self.unit.context=cached[2]
-                sequences=cached[3]
                 # Only a vehicle implicated by this diagnosis can release it.
-                peers=self.unit.context['candidates']
+                peers=(continuation[1] if continuing else self.unit.context)['candidates']
             if self.lightweight:
                 self.start_motion_inputs()
                 self.wait_motion_inputs(peers)
+            if continuing:
+                self.unit.continue_yield(continuation[1])
             if operation!='yield_checked_peer':
                 self.unit.diagnose([failure])
             if operation=='check_peer_blockage':
@@ -292,7 +307,9 @@ class PeerYieldServer(Node):
             else:
                 epoch=tuple(sorted(sequences.items()))
                 if epoch!=self.epoch:self.unit.attempts.clear();self.epoch=epoch
+                context=self.unit.context
                 self.yield_blockers(failure,sequences,attempted)
+                self.continuations[robot]=(key,context)
         except Exception as error:
             reason=str(error);fatal=getattr(error,'category','')=='fatal'
         try:self.cleanup_motion()
@@ -303,6 +320,9 @@ class PeerYieldServer(Node):
         if fatal:self.fault=reason
         result.error_code=902 if fatal else 901 if reason else 0
         result.error_msg=reason
+        if operation=='check_peer_blockage':
+            self.event('CHECK_FINISHED', requester=robot, success=not reason,
+                       error_code=result.error_code, reason=reason, fatal=fatal)
         if operation!='check_peer_blockage':
             self.event('YIELD_FINISHED',requester=robot,peers=attempted,
                        success=not reason,reason=reason,fatal=fatal)

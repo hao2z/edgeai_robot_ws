@@ -74,7 +74,7 @@ class NavigationDiagnostics(Node):
         self.authority = None
         self.authority_received = None
         self.authority_subscription = self.create_subscription(String, self.prefix+'/navigation_authority/state',
-            self.authority_state, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            self.authority_state, QoSProfile(depth=1))
         self.messages = {}
         self.wall_received = {}
         self.json_messages = {}

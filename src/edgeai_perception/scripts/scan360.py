@@ -30,7 +30,7 @@ def main():
     def on_state(msg):
         state.clear(); state.update(json.loads(msg.data))
     sub = node.create_subscription(String, '/robot1/navigation_authority/state', on_state,
-                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+                                  QoSProfile(depth=1))
     client = ActionClient(node, Spin, '/robot1/navigation_backend/spin')
     handle = None
     result_future = None

@@ -1,0 +1,74 @@
+# Marker IDs and 160 mm black square follow ArUco_Targets.pdf (2026-12-08).
+# Rooms targets. Rescue rules match competition.
+dictionary: DICT_4X4_50
+marker_size_m: 0.16
+panel_size_m: 0.20
+rescue_rules:
+  single:
+    normal_offset_m: 0.4
+    position_tolerance_m: 0.1
+    target_radius_m: 0.5
+    dwell_s: 2.0  # Fast simulation; official rulebook requires 10 s.
+    settle_margin_s: 0.0  # No additional dwell beyond the configured two seconds.
+    alignment_enabled: true
+    heading_required: false  # Final rulebook: position and stationary dwell; no heading condition.
+    yaw_tolerance_rad: 0.2
+  cooperative:
+    radius_m: 0.7
+    dwell_s: 2.0  # Fast simulation; official rulebook requires 10 s.
+    settle_margin_s: 0.0  # No additional dwell beyond the configured two seconds.
+    heading_required: false  # Final rulebook: position and stationary dwell; no heading condition.
+    yaw_tolerance_rad: 0.2
+    parking_radii_m: [0.40, 0.45, 0.50, 0.55, 0.60]
+    position_margin_m: 0.1
+targets:
+- id: 1
+  name: S1
+  type: single
+  pose:
+  - -1.75
+  - 2.42
+  - 0.35
+  - 0
+  - 0
+  - -1.57079632679
+- id: 3
+  name: S2
+  type: single
+  pose:
+  - 1.75
+  - 2.42
+  - 0.35
+  - 0
+  - 0
+  - -1.57079632679
+- id: 4
+  name: S3
+  type: single
+  pose:
+  - 2.42
+  - -1.45
+  - 0.35
+  - 0
+  - 0
+  - 3.14159265359
+- id: 2
+  name: C1
+  type: cooperative
+  pose:
+  - 0
+  - 2.42
+  - 0.35
+  - 0
+  - 0
+  - -1.57079632679
+- id: 6
+  name: C2
+  type: cooperative
+  pose:
+  - 0.5
+  - -2.42
+  - 0.35
+  - 0
+  - 0
+  - 1.57079632679

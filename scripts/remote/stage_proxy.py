@@ -11,8 +11,8 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
-from edgeai_mission.action import ManageStage
-from edgeai_tasks.runtime_resources import install
+from edgeai_interfaces.action import ManageStage
+from edgeai_runtime.runtime_resources import install
 from edgeai_tasks.stage_runtime import OPERATIONS, StageRuntime
 
 
@@ -24,6 +24,8 @@ class StageProxy(Node):
         self.runtime = StageRuntime(config, config_path)
         self.runtime.ros_now = lambda: self.get_clock().now().nanoseconds/1e9
         self.stopping = threading.Event()
+        self.unconfirmed_terminal = None
+        self.unconfirmed_acceptance = None
         self.reservation = threading.Lock()
         self.local_state = {}
         self.received = 0.
@@ -70,6 +72,18 @@ class StageProxy(Node):
 
     def accept(self, request):
         import math
+        if self.unconfirmed_acceptance is not None:
+            if not self.unconfirmed_acceptance.done():
+                return GoalResponse.REJECT
+            handle = self.unconfirmed_acceptance.result()
+            if handle.accepted:
+                self.unconfirmed_terminal = handle.get_result_async()
+                handle.cancel_goal_async()
+            self.unconfirmed_acceptance = None
+        if self.unconfirmed_terminal is not None:
+            if not self.unconfirmed_terminal.done():
+                return GoalResponse.REJECT
+            self.unconfirmed_terminal = None
         if (self.stopping.is_set() or request.operation not in OPERATIONS or
                 not math.isfinite(request.timeout_sec) or request.timeout_sec < 0):
             return GoalResponse.REJECT
@@ -132,7 +146,7 @@ class StageProxy(Node):
                 try:
                     handle = self.wait(pending, time.monotonic()+15.)
                 except Exception:
-                    self.stopping.set()
+                    self.unconfirmed_acceptance = pending
             if handle is not None and handle.accepted:
                 terminal = terminal or handle.get_result_async()
                 if not terminal.done():
@@ -140,7 +154,9 @@ class StageProxy(Node):
                     try:
                         self.wait(terminal, time.monotonic()+40.)
                     except Exception:
-                        self.stopping.set()
+                        # Retain the old action until its terminal result arrives,
+                        # then allow a later stage instead of permanently stopping.
+                        self.unconfirmed_terminal = terminal
             result.reason = str(error)
             result.details_json = json.dumps(self.state())
             if goal.is_cancel_requested:

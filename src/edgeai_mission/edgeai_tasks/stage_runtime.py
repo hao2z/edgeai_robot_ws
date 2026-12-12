@@ -1,6 +1,6 @@
 """Local process ownership for stage operations; independent of ROS transport."""
 import json
-from edgeai_nav.clock_config import ros_time_argument
+from edgeai_runtime.clock_config import ros_time_argument
 import math
 import os
 from pathlib import Path
@@ -41,7 +41,10 @@ def stop_record(path, timeout):
         os.killpg(pid, signal.SIGKILL)
 
 
-class StageRuntime:
+from edgeai_runtime.process_owner import ProcessOwner
+
+
+class StageRuntime(ProcessOwner):
     def __init__(self, config, config_path):
         self.config = config
         self.config_path = str(config_path)
@@ -53,6 +56,7 @@ class StageRuntime:
         self.localizer = None
         self.mapping = None
         self.perception = None
+        self.detectors = []
         self.worker = None
         self.operation = ''
         self.state = 'IDLE'
@@ -64,7 +68,7 @@ class StageRuntime:
         return self.ros_now if operation in ('supplement_mapping', 'start_localization') else time.monotonic
 
     def timeout(self, operation, requested=0.):
-        default = self.config.get('localization', {}).get('startup_timeout_s', 240.)
+        default = self.config.get('localization', {}).get('startup_timeout_s', 600.)
         limits = dict(activate_search=420., activate_rescue=420., export_targets=30., quiesce=30., save_map=90., supplement_mapping=180.,
                       start_mapping=90., stop_mapping=45.,
                       resume_exploration=30., start_localization=default,
@@ -82,6 +86,11 @@ class StageRuntime:
         return status
 
     def localization_state(self):
+        if self.config.get('mapping',{}).get('continuous',False):
+            ready=self.mapping is not None and self.mapping.poll() is None and (self.directory/'ready').exists()
+            return dict(phase='READY' if ready else 'STARTING',ready=ready,backend='continuous_slam',
+                        robots=self.config['fleet']['localization_robots'],
+                        active_robots=self.config['fleet']['mapping_robots'])
         process = self.localizer
         if process is None:
             return dict(phase='STOPPED', ready=False)
@@ -100,28 +109,6 @@ class StageRuntime:
                 return dict(phase='FAILED', ready=False, reason='Localization runtime exited',
                             exit_code=process.returncode)
             return dict(phase='STARTING', ready=False, reason=str(error), transient_read_error=True)
-
-    def launch(self, args, filename):
-        with (self.directory/filename).open('ab') as log:
-            return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log,
-                                    stderr=subprocess.STDOUT, start_new_session=True)
-
-    def stop_process(self, process):
-        if process is None:
-            return
-        # Signal the owner first so ROS launch can clean up its own children.
-        if process.poll() is None:
-            process.send_signal(signal.SIGTERM)
-            try:
-                process.wait(timeout=self.shutdown_timeout)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5.)
-        # Non-launch preparation workers may have children in their group.
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
 
     def stop_localization(self):
         self.stop_process(self.localizer)
@@ -149,24 +136,35 @@ class StageRuntime:
                     self.mapping=self.launch(['ros2','launch','edgeai_mission','mapping_runtime.launch.py',
                         'directory:='+str(self.directory)],'joint-mapping.log')
                 if self.perception is None or self.perception.poll() is not None:
+                    from edgeai_runtime.deployment import distributed
                     root=Path(self.config['project_root'])
                     parameters=root/'src/edgeai_perception/config'
                     camera=self.config['perception']
                     targets=','.join(str(t['id'])+':'+t['type'] for t in self.config['required_targets'])
-                    self.perception=self.launch(['python3','-u',str(root/'src/edgeai_perception/scripts/aruco_targets.py'),
+                    perception_command=['python3','-u',str(root/'src/edgeai_perception/scripts/aruco_targets.py'),
                         '--suspect-config',str(parameters/'suspect_targets.yaml'),
                         '--suspect-navigation-config',str(self.directory/'nav2-runtime.yaml'),
                         '--suspect-panel-size',str(camera['panel_size_m']),
                         '--ros-args','--params-file',str(parameters/'aruco_targets.yaml'),
                         '-p',ros_time_argument(self.config),'-p','camera_robots:='+','.join(self.config['fleet']['mapping_robots']),
                         '-p','dictionary:='+camera['dictionary'],'-p','marker_size_m:='+str(camera['marker_size_m']),
-                        '-p','target_types:='+targets,'-p','output_directory:='+str(self.directory)],'perception.log')
+                        '-p','target_types:='+targets,'-p','output_directory:='+str(self.directory)]
+                    if distributed(self.config):
+                        perception_command += ['-p','observation_role:=registry']
+                    self.perception=self.launch(perception_command,'perception.log')
+                    if distributed(self.config):
+                        for robot in self.config['fleet']['robots']:
+                            self.detectors.append(self.launch(['python3','-u',
+                                str(root/'src/edgeai_runtime/scripts/robot_profile_client.py'),
+                                '--robot',robot,'--profile','perception','--session',self.directory.name,
+                                '--use-sim-time',str(self.config.get('use_sim_time',True)).lower()],
+                                robot+'-detector-client.log'))
                 if not (self.directory/'ready').exists():
                     self.worker=self.launch(['python3','-u',str(Path(self.config['project_root'])/'scripts/ros/wait_mapping_runtime.py'),
                         str(self.directory)],'mapping-startup.log')
                     while self.worker.poll() is None:
                         self.check(canceled,deadline,clock)
-                        if self.mapping.poll() is not None or self.perception.poll() is not None:
+                        if self.mapping.poll() is not None or self.perception.poll() is not None or any(p.poll() is not None for p in self.detectors):
                             raise RuntimeError('Mapping profile process exited during startup')
                         time.sleep(.05)
                     if self.worker.returncode:raise RuntimeError('Mapping readiness failed; see mapping-startup.log')
@@ -176,28 +174,35 @@ class StageRuntime:
                     raise RuntimeError('Stop localization before unloading the reused mapping/navigation runtime')
                 self.stop_process(self.mapping);self.mapping=None
                 self.stop_process(self.perception);self.perception=None
+                self.stop_detectors()
                 (self.directory/'ready').unlink(missing_ok=True)
                 result=dict(phase='STOPPED')
             elif operation == 'stop_localization':
                 self.stop_localization()
                 result = dict(ready=False, phase='STOPPED')
             elif operation == 'start_localization':
-                if not self.config.get('post_mapping_localization', False):
+                if self.config.get('mapping',{}).get('continuous',False):
+                    result=self.localization_state()
+                    if not result['ready']:raise RuntimeError('Continuous SLAM runtime is not ready')
+                elif not self.config.get('post_mapping_localization', False):
                     result = dict(phase='DISABLED', ready=False)
                 else:
                     state = self.localization_state()
                     if self.localizer is not None and state.get('ready'):
                         result = state
                     else:
-                        self.stop_localization()
-                        (self.directory/'localization-state.json').unlink(missing_ok=True)
-                        self.localizer = self.launch(['python3', '-u', self.config['localization_worker_script'],
-                            '--config', self.config_path], 'localization.log')
+                        if self.localizer is None or self.localizer.poll() is not None or state.get('phase')=='FAILED':
+                            self.stop_localization()
+                            (self.directory/'localization-state.json').unlink(missing_ok=True)
+                            self.localizer = self.launch(['python3', '-u', self.config['localization_worker_script'],
+                                '--config', self.config_path], 'localization.log')
+                        # A previous caller may have exhausted its wait while the
+                        # owner is still starting. Reattach instead of restarting it.
                         previous = None
                         while True:
                             self.check(canceled, deadline,clock)
                             state = self.localization_state()
-                            change = (state.get('phase'), state.get('reason'))
+                            change = (state.get('phase'), state.get('step'), state.get('reason'))
                             if change != previous:
                                 feedback(state.get('phase', 'STARTING'), state)
                                 previous = change
@@ -228,9 +233,12 @@ class StageRuntime:
             if operation == 'start_mapping':
                 self.stop_process(self.mapping); self.mapping = None
                 self.stop_process(self.perception); self.perception = None
+                self.stop_detectors()
                 (self.directory/'ready').unlink(missing_ok=True)
             if operation == 'start_localization':
-                self.stop_localization()
+                state=self.localization_state()
+                if canceled() or state.get('phase') in ('FAILED','STOPPED','STOPPING'):
+                    self.stop_localization()
             with self.lock:
                 self.state = 'CANCELED' if canceled() else 'FAILED'
                 self.reason = str(error)
@@ -252,3 +260,8 @@ class StageRuntime:
         self.stop_localization()
         self.stop_process(self.mapping);self.mapping=None
         self.stop_process(self.perception);self.perception=None
+        self.stop_detectors()
+
+    def stop_detectors(self):
+        for process in self.detectors:self.stop_process(process)
+        self.detectors.clear()

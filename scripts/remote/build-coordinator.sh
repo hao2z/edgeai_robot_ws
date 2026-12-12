@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -eo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-# Build only coordinator/interface package; do not pull navigation/simulator trees.
+# Build coordinator, interfaces and runtime package; do not pull navigation/simulator trees.
 stage=${EDGEAI_BUILD_ROOT:?}/coordinator-source
 rm -f "$EDGEAI_BUILD_ROOT/coordinator-build.ok"
 python3 - "$root" "$stage" <<'PY'
@@ -15,6 +15,10 @@ stage.mkdir(parents=True, exist_ok=True)
 if package.exists():
     shutil.rmtree(package)
 shutil.copytree(root/'src/edgeai_mission', package, ignore=shutil.ignore_patterns('__pycache__'))
+for name in ('edgeai_interfaces', 'edgeai_runtime'):
+    target = stage/name
+    if target.exists(): shutil.rmtree(target)
+    shutil.copytree(root/'src'/name, target, ignore=shutil.ignore_patterns('__pycache__'))
 # This is a generated build input, not a second editable source tree. Local
 # executors satisfy these runtime dependencies across the stage proxy/bridge.
 manifest = package/'package.xml'
@@ -24,7 +28,7 @@ for dependency in list(tree.getroot().findall('exec_depend')):
         tree.getroot().remove(dependency)
 tree.write(manifest, encoding='utf-8', xml_declaration=True)
 PY
-bash "$root/scripts/setup/build-workspace.sh" --base-paths "$stage" --packages-select edgeai_mission \
+bash "$root/scripts/setup/build-workspace.sh" --base-paths "$stage" --packages-select edgeai_interfaces edgeai_runtime edgeai_mission \
     --cmake-args -DBUILD_TESTING=OFF
 source /opt/ros/jazzy/setup.bash
 source "$EDGEAI_BUILD_ROOT/install/local_setup.bash"
@@ -34,7 +38,7 @@ from pathlib import Path
 import sys
 root = Path(sys.argv[1])
 for relative in ('src/edgeai_mission/scripts', 'src/edgeai_mission',
-                 'src/edgeai_navigation', 'src/edgeai_exploration'):
+                 'src/edgeai_runtime', 'src/edgeai_mapping', 'src/edgeai_navigation', 'src/edgeai_exploration'):
     sys.path.insert(0, str(root/relative))
 # Import every task module, including branches loaded lazily by task_units.
 # These imports define classes/functions only; no ROS nodes or tasks are started.

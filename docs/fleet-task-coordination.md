@@ -8,6 +8,18 @@
 
 集成任务顺序为 **建图 → 保存并冻结地图 → 开启定位 → 搜寻 → 救援**。搜寻不再更新地图或运行前沿探索器；救援复用搜寻期间的定位。搜寻结束只导出新目标快照，不重新保存或优化地图。
 
+搜寻失败但清理已确认所有本任务车辆停车时，集成树允许部分结果进入后续救援，保留失败原因与未找到目标名单。导航取消终态丢失可由新鲜的 STOPPED/IDLE 确认消解；控制权已变更或停车未确认仍不可直接交接。
+没有可用目标时跳过固定救援，继续后续 Task2B，不因目标列表为空而重新启动整轮搜寻。
+
+定位交接预算统一在 `src/edgeai_mapping/config/fleet_localization.yaml`：总预算
+`startup_timeout_s` 为 600 ROS 秒，`localization_startup_timeout_s` 为 90 墙钟秒，
+`handover_capture_timeout_s` 为 45 墙钟秒。各车控制权请求并行发送，逐车确认；
+调用方等待超时后可重新附着仍在启动的进程，不立即重建。原生生命周期管理器明确
+返回失败而节点仍 ACTIVE 或处于混合稳定状态时，先 RESET 再启动；在途命令不重复发送。
+日志 `HANDOVER_PHASE` 区分先验捕获、定位启动、导航就绪、控制权和收敛阶段。
+定位同伴过滤器首帧使用保存的交接位姿及本车 base→laser 静态变换；定位器产生
+正式 map→odom 后改用扫描时刻 TF，后续 TF 延迟仍按队列等待/丢帧处理，不回用初始先验。
+
 地图对应的 `robots*.yaml` 用显式名称名单选择参与者，例如：
 
 ```yaml
@@ -50,7 +62,7 @@ rescue_robots: [robot1, robot2, robot3]
 两车正在前往某项协作时，其他空闲车可先去另一协作目标的一个停车点。
 各项任务共用车辆预约和停车点相容检查，一台车不会同时被分给两个目标。
 固定任务的目标类型来自地图 `targets_*.yaml` 的 `targets[].type`，
-也可用启动入口的目标 `ID:normal/cooperative` 配置覆盖；Task 2B 使用每项指令的
+也可用启动入口的目标 `ID:single/cooperative` 配置覆盖；Task 2B 使用每项指令的
 `rescue_type`，省略时沿用配置。同一目标可在新指令中切换单车或两车救援要求。
 LLM 每轮请求附带有限长度的车队快照，区分注册、启用、忙碌、数据缺失及未知健康状态。
 实时快照记录为 `rescue-fleet-status.json`，不会将历史启用记录当作当前健康证明。
@@ -99,8 +111,10 @@ Task 2B 可返回 `enable_robots`、`disable_robots`；纯启停指令使用空 
 无法分配或所有参与车辆重试额度耗尽的目标记为跳过。逐目标完成情况以 `completed_target_ids` 为准，阶段终态单独记录。
 救援派发、重试和墙钟超时在 `src/edgeai_mission/config/rescue_dispatch.yaml`。到位、修正与停留要求分别在同目录的 `single_rescue.yaml` 和 `cooperative_rescue.yaml`。
 
-选地图时，启动器读取 `src/edgeai_simulation/config/targets*.yaml`。其中 `targets` 定义 ID 和类型，数量从本轮选用的清单计算。
-`rescue_rules.normal` 和 `rescue_rules.cooperative` 覆盖导航包的救援默认值。
+选地图时，启动器读取 `config/arenas/targets*.yaml`。其中 `targets` 定义 ID 和类型，数量从本轮选用的清单计算。
+`rescue_rules.single` 和 `rescue_rules.cooperative` 覆盖导航包的救援默认值。
+单机器人救援类型统一使用 `single`（目标清单、LLM `rescue_type` 和计划 `kind` 均相同）；旧自定义计划中的 `normal` 需要改名。
+`normal_offset_m` 表示沿标记表面法线的停车距离，仍保留该几何名称。
 普通目标有 `target_radius_m` 时按标记中心判定，否则按偏移后的停车点和 `position_tolerance_m` 判定。
 `simple`、`competition`、`rooms`、`obstacle_rooms` 的地图救援规则按 2026-12-04 发布的
 `docs/competition/KTH_EdgeAI_Final_Competition_Rulebook.docx` 调整：单救援距离≤0.50 m，
@@ -108,6 +122,7 @@ Task 2B 可返回 `enable_robots`、`disable_robots`；纯启停指令使用空 
 `heading_required: false` 表示救援判定和真值核验均不要求朝向；停车候选仍保留朝向用于车身检查，
 `alignment_enabled` 仍允许距离不足时修正，实际转动会重置静止计时。
 按照开发测试设置，两类 `dwell_s` 均为 **2秒**；正式规则要求 **10秒**，正式运行前应在地图配置中改回。
+12月8日的160 mm标记、正式ID/名称映射及部署资源已接入，见[最新比赛资料](competition/README.md)。
 历史 `midterm` 配置保留原要求。导航停车点容差和圈边余量不作为正式验收距离的替代。
 
 新版规则还有以下接入差异，当前没有据此自动改变任务流程：
@@ -115,7 +130,7 @@ Task 2B 可返回 `enable_robots`、`disable_robots`；纯启停指令使用空 
 - 比赛参赛车队共四车，建图允许一至两车，其余车停在起点。运行时按本轮配置的机器人名称和命名空间处理车队，建图和任务可使用各自配置的子集。
 - 第一阶段不要求找齐目标或完整覆盖才结束，阶段末应冻结并导出地图、目标、全部机器人状态；后续更新不得覆盖该评估快照。
 - 三阶段保留地图、目标、机器人状态，第三阶段从第二阶段末位置继续，不重新摆车。
-- 第三阶段除依赖图外，还要求支持全局/相对坐标虚拟目标、指定机器人、修改任务和增援人数；当前计划支持全局与相对坐标、指定候选车辆和替换计划。单次协作救援仍由两台车完成。
+- 第三阶段支持全局/相对坐标虚拟目标、指定机器人、任务修改和增援人数；当前计划可输入这些要求，完成标准取指令或配置。第二阶段协作默认两车，第三阶段可按指令增加参与人数。
 - 各阶段要求在边缘节点集成信息、派发并记录结果；第三阶段推理必须在指定边缘节点运行，禁止外部云推理。
 - 需要按阶段导出任务分配、救援结果、机器人状态以及原始指令、模型输出和任务更新；四车状态与阶段相对时间都应保留。
 - 时限尚有正文/速览冲突：总览及正文为6/8/8分钟，分节速览为8/6/6分钟。等待组织方澄清，不据此覆盖现有测试预算。
@@ -167,7 +182,7 @@ Task 2B 可返回 `enable_robots`、`disable_robots`；纯启停指令使用空 
 
 导航恢复树使用请求方命名空间下的 `navigation/check_peer_blockage` 和 `navigation/yield_checked_peer`。请求中的位姿是受阻路线的终点。共享服务逐台检查符合条件的阻挡车辆，一台完成移动后重新判断通路，仍受阻时可尝试其他同伴。每个退让请求串行处理，退让专用导航树不递归触发退让。尝试预算配置在 `edgeai_navigation/config/peer_yield.yaml`，控制权序号变化时重置。
 
-退让成功要求测得至少 5 厘米移动，且静态模型确认原通路已释放，随后由请求方重新规划。已确认阻挡但同伴无法让路时，导航树可尝试请求方自行退让，然后进入常规有检查恢复，unchecked 动作为仿真最终回退。取消须等待退让车动作终态，终态无法确认时服务返回致命错误。
+退让结果以同伴导航 action 的成功终态及零错误码为准。终态后的 TF、移动距离和静态通路仅作诊断，不覆盖导航成功；数据缺失记录为未知及具体原因。之后请求方执行实际规划与路径跟随；仍失败则继续请求已确认的附近阻挡车辆退让，不要求圆形近似诊断再次判定阻挡。只有退让请求失败，才尝试自身退让和普通恢复。退让候选、次数及任务总预算仍有效。unchecked 动作为仿真最终回退。取消须等待退让车动作终态，终态无法确认时服务返回致命错误。
 
 ## 原生命名空间
 
@@ -177,7 +192,7 @@ Nav2生命周期管理器与各自机器人处于相同命名空间。定位时�
 
 建图交接先冻结目标坐标，保存最终栅格地图及 `.posegraph`、`.data` 位姿图，再关闭建图节点。定位车队的各车用 SLAM Toolbox 定位模式读取同一份冻结图，仅更新各自的 `map → odom` TF，不继续回环或改动公共地图。公共 `/map` 由一个 `map_server` 发布；各定位实例的私有地图话题隔离，不参与导航地图更新。启动顺序为公共地图、每车定位、激光匹配收敛检查，全部就绪后才派发救援；重置时顺序相反。
 
-后端在 `src/edgeai_mission/config/fleet_localization.yaml` 的 `backend` 选择；SLAM 匹配参数在 `src/edgeai_mapping/config/slam_localization.yaml`。`fleet_slam_localizer` 复用上游定位算法，仅适配保存图内的多雷达注册、新接入车辆的雷达模型以及生命周期与位姿消息发布。
+后端在 `src/edgeai_mapping/config/fleet_localization.yaml` 的 `backend` 选择；SLAM 匹配参数在 `src/edgeai_mapping/config/slam_localization.yaml`。`fleet_slam_localizer` 复用上游定位算法，仅适配保存图内的多雷达注册、新接入车辆的雷达模型以及生命周期与位姿消息发布。
 
 会话的 `mission-runtime.json` 分别记录建图、定位和任务参与车辆。
 
@@ -199,7 +214,7 @@ RViz 将每辆车的路线和 `/<namespace>/truth/markers` 真值叠加层放在
 
 | 接口 | 用途 |
 |---|---|
-| `/mission/stages/manage`，`edgeai_mission/action/ManageStage` | 可取消的阶段操作，反馈进度，返回成功或具体失败原因 |
+| `/mission/stages/manage`，`edgeai_interfaces/action/ManageStage` | 可取消的阶段操作，反馈进度，返回成功或具体失败原因 |
 | `/mission/stages/status`，`std_srvs/srv/Trigger` | 随时查询当前操作与定位状态 |
 | `/mission/stages/state`，`std_msgs/msg/String` | 1 Hz 状态和 transient-local 最新状态，供协调器监督 |
 
@@ -259,6 +274,14 @@ Task 2B 的交互、推理和审计操作见 [R1 Task 2B 指南](r1-task2b.md)�
 
 分项检查入口见 [测试指南](../tests/README.md)。完整部署链路的验证以对应会话的运行记录为准。
 
+启动重试配置集中在 `stage_management.yaml`：阶段失败后等待
+`task_retry_delay_s=0.5` 个 ROS 秒；生命周期状态每 0.25 个墙钟秒查询，
+只读查询 1 秒未响应可重发。恢复代价图由机器人本地等待其配置的 TF 可用后，
+通过原生生命周期管理器启动；定位也由原生管理器完成配置和激活。
+明确失败后的局部重试间隔为 0.25 秒；尚未返回的启停命令不会重复发送。
+定位节点的相同查询/重试配置位于 `fleet_localization.yaml`，
+恢复代价图位于 `nav2_common.yaml` 的 `navigation_launch`。
+
 顶层任务阶段可以通过 R1 手动选择，默认使用本地最新会话。
 
 ```powershell
@@ -286,10 +309,18 @@ Task 2B 的交互、推理和审计操作见 [R1 Task 2B 指南](r1-task2b.md)�
 
 车队数量与初始摆放只由场地的 `robots*.yaml` 提供，`robot_count: auto` 在车队任务中使用清单中的全部车辆；任务名单通过 `mapping_robots`、`search_robots`、`rescue_robots` 显式配置。当前集成任务支持1–4台，单项协作救援仍选两台。定位入口使用 `robots` 与 `reused_navigation` 名称列表，不再接受按robot2开关的旧参数；旧的无fleet运行快照也不再补造双车配置。
 
-联合建图入口从任务车队传入 `robots` 和逐车 `initial_priors`，相对起点不再重复写入建图/定位策略文件。`robots_rooms.yaml` 定义 rooms 的车队数量、阶段参与车辆和初始位姿；simple/competition 的共享起点模式也复用该文件。独立仿真使用 `simulation_real.launch.py robot_count:=N`。
+联合建图入口从任务车队传入 `robots` 和逐车 `initial_priors`，相对起点不再重复写入建图/定位策略文件。`robots_rooms.yaml` 定义 rooms 的车队数量、阶段参与车辆和初始位姿；competition 使用独立的 `robots_competition.yaml`，simple 使用 `robots.yaml`，各场地可分别配置。独立仿真使用 `simulation_real.launch.py robot_count:=N`。
 
 救援停车点由统一派发器按几何和分配规则选择，不再执行任务层预规划及其专属恢复、让路分支；路径规划、同伴退让、自退让与占据脱困仍在每车导航行为树中。调试导航诊断按本轮配置车队建立面板并共享TF缓存。
 
 HTTP 层与指令处理分开：`scripts/remote/log_service.py` 负责鉴权、HTTP及日志增量同步；
 `mission_commands.py` 负责任务指令、推理结果校验与提交；`runtime_commands.py` 负责异步生命周期请求。
 对外 `/commands` 接口保持不变。
+
+救援导航超时换车统一配置在 `src/edgeai_mission/config/rescue_dispatch.yaml`：
+`assignment_navigation_timeout_s` 默认90个ROS秒，覆盖单目标及协作停车点的导航和恢复。
+同车对同目标更新停车点不会刷新该预算；已到位进行停留核验的车辆不受此导航超时打断。
+超时先取消原导航，确认终态才释放占位；无法确认时保留占位并隔离该车。
+随后原车对该目标冷却 `timeout_robot_cooldown_s`（默认30个ROS秒），其他符合指令、几何和可用性约束的车辆可接手。
+协作任务保留已到位同伴；显式指定唯一车辆且无替代车时，等待冷却后按原有重试预算再尝试。
+事件 `RESCUE_ASSIGNMENT_TIMEOUT` 和 `RESCUE_REASSIGNMENT_READY` 分别表示开始取消和已确认可重新派发。

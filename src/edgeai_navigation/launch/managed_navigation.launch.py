@@ -12,7 +12,7 @@ from launch_ros.descriptions import ComposableNode, ParameterFile
 from nav2_common.launch import RewrittenYaml
 
 
-def navigation_nodes(params, params_file, namespace):
+def navigation_nodes(params, params_file, namespace, use_sim_time):
     # Keep upstream server parameters and velocity remaps. Load optional services
     # only when the task uses them, and derive lifecycle membership from that list.
     servers = [
@@ -46,8 +46,21 @@ def navigation_nodes(params, params_file, namespace):
     # Native Costmap2DROS has lifecycle transitions but does not create a bond.
     # Its own manager disables only that unsupported heartbeat; ordinary Nav2
     # servers keep their original bond-based crash detection.
-    recovery_manager = {'autostart': True, 'node_names': ['recovery_costmap/recovery_costmap'],
+    recovery_manager = {'autostart': False, 'node_names': ['recovery_costmap/recovery_costmap'],
                         'bond_timeout': 0.0}
+    local=params['recovery_costmap']['recovery_costmap']['ros__parameters']
+    startup_command=[
+            'python3','-u',str(Path(get_package_share_directory('edgeai_navigation'))/'scripts/start_recovery_lifecycle.py'),
+            '--global-frame',local['global_frame'],'--robot-frame',local['robot_base_frame'],
+            '--poll',str(settings.get('lifecycle_poll_interval_s',.25)),
+            '--retry',str(settings.get('lifecycle_retry_interval_s',.25)),
+            '--query-timeout',str(settings.get('lifecycle_query_timeout_s',1.)),
+            '--timeout',str(settings.get('lifecycle_startup_timeout_s',90.)),
+            '--ros-args','-r','__ns:=/'+namespace,'-p','use_sim_time:='+use_sim_time]
+    startup=ExecuteProcess(cmd=startup_command,output='screen')
+    navigation_startup=ExecuteProcess(cmd=startup_command[:-5]+[
+        '--manager','lifecycle_manager_navigation/manage_nodes','--nodes',*managed,
+        *startup_command[-5:]],output='screen')
     if settings.get('use_composition', False):
         # Match upstream Nav2: one process per robot, an isolated executor per
         # component, and the same scoped remaps/parameters as standalone nodes.
@@ -71,7 +84,7 @@ def navigation_nodes(params, params_file, namespace):
                       for name, package, _, velocity in servers if name != 'recovery_costmap']
         components.append(ComposableNode(package='nav2_lifecycle_manager',
             plugin='nav2_lifecycle_manager::LifecycleManager', name='lifecycle_manager_navigation',
-            parameters=[{'autostart': True, 'node_names': managed}],
+            parameters=[{'autostart': False, 'node_names': managed}],
             extra_arguments=extra))
         components.append(ComposableNode(package='nav2_lifecycle_manager',
             plugin='nav2_lifecycle_manager::LifecycleManager', name='lifecycle_manager_recovery',
@@ -82,7 +95,7 @@ def navigation_nodes(params, params_file, namespace):
             name='recovery_costmap', namespace='recovery_costmap', output='screen',
             parameters=[configured], respawn=respawn, respawn_delay=respawn_delay,
             remappings=[('/tf', 'tf'), ('/tf_static', 'tf_static')])
-        return [recovery, ComposableNodeContainer(package='rclcpp_components',
+        return [startup, navigation_startup, recovery, ComposableNodeContainer(package='rclcpp_components',
             executable='component_container_isolated', name='nav2_container', namespace='',
             parameters=[configured], composable_node_descriptions=components, output='screen',
             arguments=['--ros-args', '--log-level', 'info'])]
@@ -94,10 +107,10 @@ def navigation_nodes(params, params_file, namespace):
              for name, package, executable, velocity in servers]
     nodes.append(Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
                       name='lifecycle_manager_navigation', output='screen',
-                      parameters=[{'autostart': True, 'node_names': managed}]))
+                      parameters=[{'autostart': False, 'node_names': managed}]))
     nodes.append(Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
                       name='lifecycle_manager_recovery', output='screen', parameters=[recovery_manager]))
-    return nodes
+    return [startup,navigation_startup,*nodes]
 
 
 def setup(context):
@@ -124,9 +137,12 @@ def setup(context):
     yielding_actions = []
     robots = params['bt_navigator']['ros__parameters'].get('recovery_robot_names') or [namespace]
     # The first configured vehicle's session owns this shared service.
-    if namespace == robots[0]:
+    owner=LaunchConfiguration('peer_yield_owner',default='').perform(context)
+    if owner or namespace == robots[0]:
+        if owner and owner!=namespace:raise ValueError('Peer-yield owner must match navigation namespace')
         script = Path(get_package_share_directory('edgeai_navigation'))/'scripts/peer_yield_server.py'
         fleet_args = ['-p', 'robots:='+json.dumps(robots)] if robots else []
+        if owner:fleet_args += ['-p','owned_robots:='+json.dumps([owner])]
         yielding_actions.append(ExecuteProcess(cmd=['python3','-u',str(script),
             '--ros-args','-p','use_sim_time:='+LaunchConfiguration('use_sim_time').perform(context),*fleet_args],
             output='screen', respawn=True, respawn_delay=2.0))
@@ -144,7 +160,7 @@ def setup(context):
             # and diagnostic subscribers. DWB already publishes local_plan.
             SetRemap(src='optimal_trajectory', dst='local_plan'),
             *[SetRemap(src=name, dst=backend+name) for name in names],
-            *navigation_nodes(params, params_file, namespace),
+            *navigation_nodes(params, params_file, namespace, LaunchConfiguration('use_sim_time').perform(context)),
         ]),
     ]
 
@@ -155,5 +171,6 @@ def generate_launch_description():
         DeclareLaunchArgument('params_file'),
         DeclareLaunchArgument('use_sim_time', default_value='true'),
         DeclareLaunchArgument('mppi_invert_linear', default_value='false'),
+        DeclareLaunchArgument('peer_yield_owner', default_value=''),
         OpaqueFunction(function=setup),
     ])

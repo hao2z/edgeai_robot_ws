@@ -14,7 +14,7 @@ from rclpy.action import ActionClient, ActionServer, GoalResponse, CancelRespons
 from rclpy.task import Future
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from ament_index_python.packages import get_package_prefix
-from edgeai_mission.action import ExecuteTask
+from edgeai_interfaces.action import ExecuteTask
 from geometry_msgs.msg import TransformStamped
 from nav_msgs.msg import OccupancyGrid, Odometry
 from nav2_msgs.action import NavigateToPose, ComputePathToPose
@@ -69,6 +69,7 @@ class FleetCoordinationROS(unittest.TestCase):
             candidates[robot]=peer.create_publisher(String,'/'+robot+'/explore/candidates',10)
             def manual(req,res,r=robot):
                 states[r].update(mode='MANUAL',command_sequence=states[r]['command_sequence']+1)
+                res.message=json.dumps(dict(command_sequence=states[r]['command_sequence']))
                 res.success=True;return res
             def stop(req,res,r=robot):
                 states[r].update(mode='STOPPED',command_sequence=states[r]['command_sequence']+1)

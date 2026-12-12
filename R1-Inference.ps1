@@ -1,6 +1,6 @@
 param(
     [Parameter(Position=0)][ValidateSet('Start','Stop','Status','Reply')][string]$Action = 'Status',
-    [ValidateSet('8B','14B')][string]$Model = '8B',
+    [ValidateSet('8B','14B')][string]$Model = '14B',
     [string]$Prompt,
     [string]$RequestFile,
     [ValidateRange(1,12288)][int]$MaxTokens = 8192,

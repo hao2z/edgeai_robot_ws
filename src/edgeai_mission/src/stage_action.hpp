@@ -2,7 +2,7 @@
 class StageCall : public BT::StatefulActionNode
 {
 protected:
-  using Action=edgeai_mission::action::ManageStage;
+  using Action=edgeai_interfaces::action::ManageStage;
   using Handle=rclcpp_action::ClientGoalHandle<Action>;
   Coordinator & n;
   std::string operation;

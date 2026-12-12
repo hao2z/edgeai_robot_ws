@@ -6,7 +6,7 @@ import time
 
 import rclpy
 from rclpy.action import ActionClient
-from edgeai_mission.action import ManageStage
+from edgeai_interfaces.action import ManageStage
 from std_srvs.srv import Trigger
 
 

@@ -16,7 +16,7 @@ from rclpy.action import ActionClient
 from rclpy.executors import MultiThreadedExecutor
 from rosgraph_msgs.msg import Clock
 from ament_index_python.packages import get_package_prefix
-from edgeai_mission.action import ExecuteTask
+from edgeai_interfaces.action import ExecuteTask
 from fake_navigation import FakeNavigation
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -42,7 +42,7 @@ class TaskUnitsROS(unittest.TestCase):
                 if find_targets:
                     settings.update(goal_source='detected_target',search_enabled=True,search_max_positions=3,search_timeout_s=15.,search_frustum=dict(enabled=False))
                     fake.search_target_id=2;fake.search_target_type='cooperative';fake.search_discover_at=1
-                    fake.retained_search_targets=[dict(id=1,type='normal',x=1.,y=2.,yaw=0.,spread_m=.01)]
+                    fake.retained_search_targets=[dict(id=1,type='single',x=1.,y=2.,yaw=0.,spread_m=.01)]
                     fake.search_file=d/'targets.json'
                     fake.search_file.write_text(json.dumps(dict(frame_id='map',targets=fake.retained_search_targets)))
                     from std_msgs.msg import String
@@ -55,10 +55,10 @@ class TaskUnitsROS(unittest.TestCase):
                     fake.create_timer(.05,lambda:registry_pub.publish(String(data=fake.search_file.read_text())) if fake.search_file.exists() else None)
                 (d/'rescue-config.yaml').write_text(yaml.safe_dump(settings))
                 task='find_targets' if find_targets else 'single_rescue'
-                c=dict(required_targets=[dict(id=1,type='normal'),dict(id=2,type='cooperative')],directory=str(d),project_root=str(ROOT),execution_timeout_s=30.,
+                c=dict(required_targets=[dict(id=1,type='single'),dict(id=2,type='cooperative')],directory=str(d),project_root=str(ROOT),execution_timeout_s=30.,
                     unit_worker_script=str(ROOT/'src/edgeai_mission/scripts/task_units.py'),
                     task_trees={task:str(ROOT/'src/edgeai_mission/config/tasks'/('find_targets.xml' if find_targets else 'fleet_rescue.xml'))})
-                from edgeai_tasks.mission_fleet import fleet_layout
+                from edgeai_runtime.mission_fleet import fleet_layout
                 from edgeai_nav.fleet_config import namespaced_config
                 from navigation_config import load_navigation
                 c['fleet']=fleet_layout(False,(dict(robot1=[0.,0.,0.],robot2=[0.0, -0.6, 0.0]) if (False) or (False) else dict(robot1=[0.,0.,0.])),(list(dict(robot1=[0.,0.,0.],robot2=[0.0, -0.6, 0.0]) if (False) or (False) else dict(robot1=[0.,0.,0.]))[:2 if False else 1]))

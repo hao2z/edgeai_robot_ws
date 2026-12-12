@@ -13,7 +13,7 @@ class TruthMap(unittest.TestCase):
         support=importlib.util.module_from_spec(spec);spec.loader.exec_module(support)
         with tempfile.TemporaryDirectory() as tmp:
             world=Path(tmp)/'world.sdf'
-            support.make_world(SHARE,SHARE/'config/targets_midterm.yaml',world,SHARE/'worlds/midterm.sdf')
+            support.make_world(SHARE,ROOT/'config/arenas/targets_midterm.yaml',world,SHARE/'worlds/midterm.sdf')
             image,origin,boxes=generate(world,Path(tmp)/'map')
             def value(x,y):return image[int((y-origin[1])/.05),int((x-origin[0])/.05)]
             self.assertEqual(value(3.4,1.4),0) # W2

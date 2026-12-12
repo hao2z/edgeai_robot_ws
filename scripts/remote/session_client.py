@@ -135,14 +135,25 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: stopping.set())
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
     bridge = None
+    robot_bridges = []
     started = False
     token = (root/'runtime/r1-bridge.key').read_text().strip()
     synchronize = SessionMirror(directory, f'http://{a.host}:18989', token).sync
     try:
-        with (directory/'bridge.log').open('ab') as output:
-            bridge = subprocess.Popen(['bash', str(root/'scripts/remote/connect-bridge.sh'),
-                str(a.domain), f'tcp/{a.host}:18988'], env=environment, stdout=output,
-                stderr=subprocess.STDOUT, start_new_session=True)
+        if (config.get('deployment',{}).get('mode') != 'distributed' or
+                config.get('deployment',{}).get('bridge_mode','gateway') == 'gateway'):
+            with (directory/'bridge.log').open('ab') as output:
+                bridge = subprocess.Popen(['bash', str(root/'scripts/remote/connect-bridge.sh'),
+                    str(a.domain), f'tcp/{a.host}:18988'], env=environment, stdout=output,
+                    stderr=subprocess.STDOUT, start_new_session=True)
+        elif config.get('deployment',{}).get('mode') == 'distributed':
+            for robot in config['fleet']['robots']:
+                with (directory/(robot+'-bridge.log')).open('ab') as output:
+                    robot_bridges.append(subprocess.Popen(['python3',str(root/'scripts/deployment/runtime.py'),
+                        'bridge','--config',str(a.config),'--robot',robot,
+                        '--directory',str(directory/'bridges'/robot),
+                        '--token-file',str(root/'runtime/r1-bridge.key')],
+                        env=environment,stdout=output,stderr=subprocess.STDOUT,start_new_session=True))
         remote(ctl+f'start --session {session} --domain {a.remote_domain}')
         started = True
         print('[INFO] R1 session started; mirroring authoritative logs to the local session directory', flush=True)
@@ -150,8 +161,10 @@ def main():
         disconnected = False
         status_warning = None
         while not stopping.is_set():
-            if bridge.poll() is not None:
+            if bridge is not None and bridge.poll() is not None:
                 raise RuntimeError('Local ROS bridge exited; inspect bridge.log')
+            if any(p.poll() is not None for p in robot_bridges):
+                raise RuntimeError('A robot ROS bridge exited; inspect robotN-bridge.log')
             try:
                 synchronize()
                 if disconnected:
@@ -195,6 +208,11 @@ def main():
                 bridge.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 os.killpg(bridge.pid, signal.SIGKILL)
+        for child in robot_bridges:
+            if child.poll() is None:os.killpg(child.pid,signal.SIGTERM)
+        for child in robot_bridges:
+            try:child.wait(timeout=10)
+            except subprocess.TimeoutExpired:os.killpg(child.pid,signal.SIGKILL)
 
 
 if __name__ == '__main__':

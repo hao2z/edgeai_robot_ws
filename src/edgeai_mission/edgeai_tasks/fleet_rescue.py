@@ -1,4 +1,4 @@
-"""Dispatch distinct normal targets concurrently using independent rescue checks."""
+"""Dispatch distinct single-robot targets concurrently using independent rescue checks."""
 import json
 import math
 import time
@@ -41,7 +41,15 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
         self.children = {r:unit_factory('single_rescue', dict(c, robot=r)) for r in self.robots}
         self.setup_membership()
         self.data_nodes = [self.node]+[u.node for u in self.children.values()]
+        self.navigation_windows = {}
+        self.timeout_cooldowns = {}
+        for key, fallback in (('assignment_navigation_timeout_s','navigation_timeout_s'),
+                              ('timeout_robot_cooldown_s','failure_cooldown_s')):
+            self.settings.setdefault(key,self.settings[fallback])
+            if not math.isfinite(self.settings[key]) or self.settings[key] <= 0:
+                raise ValueError('rescue_dispatch.'+key+' must be positive')
         self.held_assignments = {}
+        self.scheduler_errors = {}
         self.remaining = {}
         self.completed = {}
         self.skipped = {}
@@ -70,7 +78,7 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
         wall = time.monotonic()
         for robot, entry in self.held_assignments.items():
             child = self.children[robot]
-            if (self.closing or child.node is active or robot in self.pending or child.condition_complete
+            if (robot in getattr(self,'quarantined',{}) or self.closing or child.node is active or robot in self.pending or child.condition_complete
                     or entry['record']['state'] != 'CHECKING' or 'check_error' in entry
                     or wall < entry.get('next_peer_check', 0.)):
                 continue
@@ -92,12 +100,17 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
         # Camera/search and frontier snapshots do not determine rescue completion.
         return getattr(self, 'candidates', {r:[] for r in self.robots})
 
+    def completed_target_ids(self):
+        # Earlier batches remain dependency evidence, never new dispatch work.
+        return set(self.completed) | set(self.c.get('instruction_options', {}).get('completed_target_ids', []))
+
     def target_ready(self, target_id):
+        if target_id in self.completed_target_ids():
+            return False
         if target_id in getattr(self, 'instruction_blocked_targets', set()):
             return False
         spec = getattr(self, 'c', {}).get('instruction_tasks', {}).get(str(target_id), {})
-        return all(int(dep.removeprefix('target_')) in self.completed
-                   or int(dep.removeprefix('target_')) in self.c.get('instruction_options', {}).get('completed_target_ids', [])
+        return all(int(dep.removeprefix('target_')) in self.completed_target_ids()
                    for dep in spec.get('requires_success', []))
 
     def pose(self, robot):
@@ -124,7 +137,8 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
     def select_targets(self):
         self.check_owner()
         node = self.children[self.robots[0]].node
-        required = self.c['requested_target_ids']
+        completed = self.completed_target_ids()
+        required = [marker for marker in self.c['requested_target_ids'] if marker not in completed]
         if node.c['goal_source'] == 'map_pose':
             goal = node.select_current_goal()
             for target_id in required:
@@ -140,7 +154,7 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
                 except ValueError as error:
                     self.skip(target_id, str(error), category='not_localized')
         for marker, spec in self.c.get('instruction_tasks', {}).items():
-            if spec.get('operation') == 'navigate':
+            if spec.get('operation') == 'navigate' and int(marker) not in completed:
                 self.remaining[int(marker)] = dict(spec['map_goal'])
                 self.skipped.pop(int(marker), None)
         return dict(target_ids=list(self.remaining))
@@ -163,7 +177,52 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
             return self.nav[robot]
         return self.children[robot].node.rescue_client
 
+    def _send(self, robot, goal, pose, kind):
+        # Refreshing a target/parking pose must not restart this robot's budget.
+        key = (robot,goal['target_id'])
+        windows = getattr(self,'navigation_windows',None)
+        if windows is None:self.navigation_windows = windows = {}
+        for previous in list(windows):
+            if previous[0] == robot and previous != key:windows.pop(previous)
+        start = windows.setdefault(key,self.now())
+        super()._send(robot,goal,pose,kind)
+        self.pending[robot]['rescue_navigation_started'] = start
+
+    def timeout_cooling(self, robot, target_id):
+        until = getattr(self,'timeout_cooldowns',{}).get((robot,target_id))
+        return until is not None and self.now() < until
+
+    def finish_navigation_window(self, robot, entry):
+        key = (robot,entry['goal']['target_id'])
+        getattr(self,'navigation_windows',{}).pop(key,None)
+        if not entry.get('rescue_timeout') or entry.get('timeout_charged'):
+            return
+        entry['timeout_charged'] = True
+        until = self.now()+self.settings.get('timeout_robot_cooldown_s',self.settings['failure_cooldown_s'])
+        if not hasattr(self,'timeout_cooldowns'):self.timeout_cooldowns = {}
+        self.timeout_cooldowns[key] = until
+        self.event('RESCUE_REASSIGNMENT_READY',robot=robot,target_id=key[1],retry_after=until,
+                   reason='Navigation timeout confirmed terminal; another robot may take over')
+
+    def _advance(self):
+        now = self.now()
+        limit = self.settings.get('assignment_navigation_timeout_s',self.settings['navigation_timeout_s'])
+        for robot,entry in list(self.pending.items()):
+            if (entry['cancel_reason'] is not None or entry['handle'] is None
+                    or (entry['result'] is not None and entry['result'].done())):
+                continue
+            started = entry.get('rescue_navigation_started',entry['record']['sent_ns']/1e9)
+            if now-started >= limit:
+                entry['rescue_timeout'] = True
+                self.event('RESCUE_ASSIGNMENT_TIMEOUT',robot=robot,target_id=entry['goal']['target_id'],
+                           elapsed_s=now-started,limit_s=limit)
+                self._cancel(entry,'Rescue assignment navigation timeout')
+        # Reservations remain held until the original action is confirmed terminal.
+        super()._advance()
+
     def action_succeeded(self, robot, entry):
+        self.finish_navigation_window(robot,entry)
+        if robot in getattr(self,'quarantined',{}):return
         target_id = entry['goal']['target_id']
         if self.c.get('instruction_tasks', {}).get(str(target_id), {}).get('operation') == 'navigate':
             self.completed[target_id] = dict(success=True, target_id=target_id, robot=robot,
@@ -177,6 +236,7 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
         child.reset_dwell()
 
     def _failure(self, robot, entry, reason):
+        self.finish_navigation_window(robot,entry)
         super()._failure(robot, entry, reason)
         entry['failure_charged'] = True
 
@@ -186,10 +246,24 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
         try:
             child.cancel_navigation(True, shutting_down=True)
         except Exception as error:
-            self.fail(f'{robot}: rescue action terminal result unknown: {error}')
+            self.quarantine(robot,f'rescue action terminal result unknown: {error}')
+            return
         if reason and not entry.get('failure_charged'):
             self._failure(robot, entry, reason)
+        getattr(self,'navigation_windows',{}).pop((robot,entry['goal']['target_id']),None)
         del self.held_assignments[robot]
+
+    def navigation_faults(self, reasons):
+        for reason in reasons:
+            robot,_,detail=reason.partition(':')
+            self.quarantine(robot,detail.strip())
+
+    def _cancel(self, entry, reason):
+        if reason in ('shutdown','robot_disabled'):
+            getattr(self,'navigation_windows',{}).pop((entry['record']['robot'],entry['goal']['target_id']),None)
+        try:return super()._cancel(entry,reason)
+        except Exception as error:
+            self.quarantine(entry['record']['robot'],'Cancellation request failed: '+str(error))
 
     def start_rescue(self, robot, goal, pose, options):
         child = self.children[robot]
@@ -236,7 +310,8 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
         except Exception as error:
             self.check_owner()
             if getattr(error, 'category', '') == 'fatal':
-                self.fail(str(error))
+                self.quarantine(robot,str(error))
+                return
             self.release(robot, reason=str(error))
 
     def ready_for_rescue(self, robot):
@@ -251,6 +326,8 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
             if not hasattr(self,'assignment_rejections'):self.assignment_rejections={}
             self.assignment_rejections[(robot,goal['target_id'])]=reason
             return []
+        if self.timeout_cooling(robot,goal['target_id']):
+            return rejected('robot-target timeout handoff cooldown')
         spec = self.c.get('instruction_tasks', {}).get(str(goal['target_id']), {})
         required=spec.get('required_robots',[])
         if required and robot not in required:
@@ -265,8 +342,6 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
         if spec.get('operation') == 'navigate':
             if not footprint_clear(self.map, self.pose_values(goal), self.footprint, self.padding):
                 return rejected('destination footprint intersects map obstacle or unknown cells')
-            if any(not self.compatible(goal,p) for peer,p in poses.items() if peer!=robot):
-                return rejected('destination footprint overlaps a peer current pose')
             return [goal]
         node = self.children[robot].node
         try:
@@ -279,9 +354,9 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
                 angles_deg=list(range(0,360,30))))
         options = approaches(nominal, approach_config) if node.c.get('approach_selection', {}).get('enabled') else [nominal]
         clear=[g for g in options if footprint_clear(self.map,self.pose_values(g),self.footprint,self.padding)]
-        feasible=[g for g in clear if all(self.compatible(g,p) for peer,p in poses.items() if peer!=robot)]
-        return feasible or rejected('all approaches overlap peer poses' if clear else
-                                    'all approach footprints intersect map obstacle or unknown cells')
+        # Current peer occupancy is transient; Nav2 owns avoidance and yielding.
+        # Reserved task destinations are checked separately by the allocator.
+        return clear or rejected('all approach footprints intersect map obstacle or unknown cells')
 
     def resume_updated_rescue(self, robot, entry):
         # A canceled action can become terminal before the owner publishes IDLE.
@@ -343,7 +418,8 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
                 continue
             if self.enabled_robots and all(self.policy.eligibility(r, goal, wall) == 'exhausted' for r in self.enabled_robots):
                 self.skip(target_id, 'All robots exhausted the rescue retry budget')
-            elif self.held_assignments or not self.enabled_robots:
+            elif (self.held_assignments or not self.enabled_robots
+                  or any(self.timeout_cooling(r,target_id) for r in self.enabled_robots)):
                 self.waiting_since.pop(target_id, None)
             elif wall - self.waiting_since.setdefault(target_id, wall) >= self.settings['assignment_timeout_s']:
                 reasons={r:self.assignment_rejections.get((r,target_id),
@@ -363,6 +439,7 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
             for target_id in list(self.remaining):
                 self.skip(target_id, 'Normal rescue stage time budget exhausted')
         for robot, entry in list(self.held_assignments.items()):
+            if robot in self.quarantined:continue
             if (entry['goal']['target_id'] in getattr(self,'instruction_blocked_targets',set())
                     or robot in getattr(self,'instruction_blocked_robots',set())):
                 continue
@@ -395,6 +472,9 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
                         self.release(robot)
                     continue
                 if state == 'FAILED':
+                    if entry.get('rescue_timeout'):
+                        self.release(robot)
+                        continue
                     if self.c.get('instruction_tasks', {}).get(str(entry['goal']['target_id']), {}).get('operation') == 'navigate':
                         self.release(robot)
                         continue
@@ -433,13 +513,15 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
                 if robot not in self.enabled_robots:
                     continue
                 if getattr(error, 'category', '') == 'fatal':
-                    self.fail(str(error))
+                    self.quarantine(robot,str(error))
+                    continue
                 if robot in self.pending:
                     self._cancel(entry, str(error))
                 else:
                     self.release(robot, reason=str(error))
     def check_complete(self):
-        return dict(complete=not self.remaining, inflight=len(self.held_assignments),
+        return dict(complete=not self.remaining and not self.held_assignments and not self.pending,
+                    inflight=len(self.held_assignments), isolated=sorted(self.quarantined),
                     rescued=len(self.completed), skipped=len(self.skipped))
 
     def record_success(self):
@@ -463,9 +545,22 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
         operations = dict(acquire=self.acquire, select_target=self.select_targets,
                           advance_rescues=self.advance_rescues, dispatch_rescues=self.dispatch_rescues,
                           check_complete=self.check_complete, record_success=self.record_success)
-        if op in ('advance_rescues', 'dispatch_rescues', 'check_complete'):
-            self.check_owner()
-        return operations[op]() or {}
+        try:
+            if op in ('advance_rescues', 'dispatch_rescues', 'check_complete'):
+                self.check_owner()
+            result=operations[op]() or {}
+            self.scheduler_errors.pop(op,None)
+            return result
+        except Exception as error:
+            if (op not in ('advance_rescues','dispatch_rescues','check_complete') or
+                    self.closing or getattr(self.node,'stop_requested',False) or
+                    self.now()>=self.deadline):
+                raise
+            reason=f'{op}: {type(error).__name__}: {error}'
+            if self.scheduler_errors.get(op)!=reason:
+                self.event('SCHEDULER_RETRY',operation=op,reason=reason)
+            self.scheduler_errors[op]=reason
+            return dict(complete=False,degraded=True,reason=reason)
 
     def close(self):
         if self.closed:

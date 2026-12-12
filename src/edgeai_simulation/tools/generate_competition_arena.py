@@ -37,14 +37,14 @@ for name, x, y, sx, sy in boxes:
         ET.SubElement(box, 'size').text = f'{sx} {sy} .5'
 ET.indent(tree, space='  ')
 tree.write(share / 'worlds/competition_rooms.sdf', encoding='utf-8', xml_declaration=True)
-targets = yaml.safe_load((share / 'config/targets.yaml').read_text())
+targets = yaml.safe_load((Path(__file__).resolve().parents[3] / 'config/arenas/targets.yaml').read_text())
 poses = [[-1.75, 2.42, .24, 0, 0, -1.57079632679],
          [1.75, 2.42, .24, 0, 0, -1.57079632679],
          [2.42, -1.15, .24, 0, 0, 3.14159265359],
          [0, 2.42, .24, 0, 0, -1.57079632679]]
 for target, pose in zip(targets['targets'], poses):
     target['pose'] = pose
-(share / 'config/targets_competition.yaml').write_text(
+(Path(__file__).resolve().parents[3] / 'config/arenas/targets_competition.yaml').write_text(
     '# Development fixtures inspired by kickoff slide 4; not official target locations.\n' +
     yaml.safe_dump(targets, sort_keys=False), encoding='utf-8')
 print('Created competition_rooms.sdf and targets_competition.yaml')

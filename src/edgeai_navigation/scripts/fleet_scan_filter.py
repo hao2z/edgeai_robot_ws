@@ -16,7 +16,7 @@ from sensor_msgs.msg import LaserScan
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from std_srvs.srv import SetBool
 from tf2_ros import Buffer, TransformListener, TransformException
-from edgeai_nav.geometry import compose, relative
+from edgeai_runtime.geometry import compose, relative
 from edgeai_mapping.scan_mask import mask_scan
 
 

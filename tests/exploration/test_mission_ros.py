@@ -21,9 +21,9 @@ ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'src/edgeai_mission/scripts'))
 sys.path.insert(0,str(ROOT/'src/edgeai_mission'))
 from prepare_mission import load_task2b_plan
-from edgeai_tasks.mission_fleet import fleet_layout
+from edgeai_runtime.mission_fleet import fleet_layout
 
-COMPETITION_TARGETS=[dict(id=i,type='normal') for i in (1,2,3)] + [dict(id=10,type='cooperative')]
+COMPETITION_TARGETS=[dict(id=i,type='single') for i in (1,2,3)] + [dict(id=10,type='cooperative')]
 WORKER='''import argparse,json,time,signal,subprocess
 from pathlib import Path
 p=argparse.ArgumentParser();p.add_argument('--step');p.add_argument('--config');a=p.parse_args()
@@ -72,13 +72,18 @@ def handle(op,response):
  counts[op]=counts.get(op,0)+1
  data=dict(complete=True,needs_correction=False,category='failure',reason='fake failure')
  scenario=c.get('scenario')
- if scenario=='task2b_interrupt' and a.task=='fleet_rescue' and 'instruction_options' in c:
+ if scenario in ('task2b_interrupt','task2b_forget_completed') and a.task=='fleet_rescue' and 'instruction_options' in c:
   update=d/'task2b-live-update.json'
   if update.exists():
    change=json.loads(update.read_text());a.target_ids=[t['target_id'] for t in change['tasks']]
    (d/'live-worker-pid').write_text(str(__import__('os').getpid()))
  if a.task=='explore' and op=='check_complete' and scenario=='explore_incomplete':data['complete']=False
- if scenario=='task2b_interrupt' and a.task=='fleet_rescue' and 'instruction_options' in c and a.target_ids==[1] and op=='check_complete':data['complete']=False
+ if scenario in ('task2b_interrupt','task2b_forget_completed') and a.task=='fleet_rescue' and 'instruction_options' in c and a.target_ids==[1] and op=='check_complete':
+  data['complete']=False
+  if scenario=='task2b_forget_completed':
+   temporary=d/'rescue-fleet-status.tmp'
+   temporary.write_text(json.dumps(dict(session_id=d.name,instruction_revision=1,completed_target_ids=[1])))
+   temporary.replace(d/'rescue-fleet-status.json')
  if a.task=='single_rescue' and op=='check_complete' and scenario=='localization_runtime_died':data['complete']=False
  if a.task=='find_targets' and op=='poll' and (scenario or '').startswith('search_'):
   success=False
@@ -104,6 +109,9 @@ def handle(op,response):
 import xml.etree.ElementTree as ET
 ops=sorted({unit.get('operation') for unit in ET.parse(c['task_trees'][a.task]).iter('TaskUnit')})
 services=[node.create_service(Trigger,'/mission/tasks/'+a.task+'/units/'+op,lambda req,res,op=op:handle(op,res)) for op in ops]
+def ready(_,response):
+ response.success=True;return response
+services.append(node.create_service(Trigger,'/mission/tasks/'+a.task+'/ready',ready))
 try:
  while rclpy.ok():rclpy.spin_once(node,timeout_sec=.02)
 except (KeyboardInterrupt,rclpy.executors.ExternalShutdownException):pass
@@ -114,8 +122,8 @@ finally:
   if c.get('scenario') in ('task2b_partial','task2b_recovers') and a.target_ids==[4,1,3,2]:result['completed_target_ids']=[4,1]
   if c.get('scenario')=='task2b_partial' and a.target_ids==[3,2]:result['completed_target_ids']=[]
  if a.task=='find_targets' and okay:
-  missing_type={'search_normal_only':'cooperative','search_single_robot_partial':'normal',
-                'search_cooperative_only':'normal'}.get(c.get('scenario'))
+  missing_type={'search_normal_only':'cooperative','search_single_robot_partial':'single',
+                'search_cooperative_only':'single'}.get(c.get('scenario'))
   missing=[t for t in c['required_targets']
            if c.get('scenario')=='search_no_targets' or
            (t['type']==missing_type and (c.get('scenario')!='search_single_robot_partial' or t['id']==3))]
@@ -177,14 +185,17 @@ class MissionROS(unittest.TestCase):
                     '<AlwaysFailure/></Sequence></BehaviorTree></root>')
                 config=directory/'config.json'
                 config.write_text(json.dumps(dict(directory=str(directory),
-                    remote_execution=True,cooperative=False,rescue_enabled=False,
+                    use_sim_time=False,remote_execution=True,cooperative=False,rescue_enabled=False,
                     tree=str(tree),continue_on_task_failure=True,required_targets=[],
                     stage_management=dict(status_timeout_s=60.),execution_timeout_s=60.,
                     fleet=dict(localization_robots=['scout','helper','reserve']))))
+                (directory/'coordinator-checkpoint.json').write_text(json.dumps(dict(
+                    session=directory.name,stage='rescue',localization_ready=False,
+                    missing_targets=[],rescue_results=[dict(target_id=7,success=True)])))
                 executable=Path(get_package_prefix('edgeai_mission'))/'lib/edgeai_mission/mission_coordinator'
                 with (directory/'coordinator.log').open('w') as log:
                     process=subprocess.Popen([str(executable),'--ros-args','-p',
-                        'config:='+str(config)],stdout=log,stderr=log)
+                        'config:='+str(config),'-p','operator_start:=true'],stdout=log,stderr=log)
                     def call(name):
                         client=peer.create_client(Trigger,name)
                         try:
@@ -197,6 +208,11 @@ class MissionROS(unittest.TestCase):
                             peer.destroy_client(client)
                     status=json.loads(call('/mission/control/status').message)
                     self.assertEqual(status['session'],directory.name)
+                    self.assertEqual(status['stage'],'rescue')
+                    self.assertEqual(status['phase'],'WAITING_FOR_OPERATOR_STAGE')
+                    saved=json.loads((directory/'coordinator-checkpoint.json').read_text())
+                    self.assertEqual(saved['missing_targets'],[])
+                    self.assertEqual(saved['rescue_results'],[dict(target_id=7,success=True)])
                     denied=call('/mission/start_stage/task2b')
                     self.assertFalse(denied.success)
                     self.assertIn('map',denied.message)
@@ -249,7 +265,7 @@ class MissionROS(unittest.TestCase):
                     remote_execution=remote_execution,
                     joint_mapping=joint,initial_pose_seed=not joint,
                     backend='frontier',initial_relative_pose=[0.,-.6,0.],
-                    required_targets=[dict(id=1,type='normal')]+([dict(id=2,type='cooperative')] if cooperative else []),
+                    required_targets=[dict(id=1,type='single')]+([dict(id=2,type='cooperative')] if cooperative else []),
                     worker_script=str(worker),tree=str(ROOT/'src/edgeai_mission/config/integrated.xml'),
                     unit_worker_script=str(units),task_trees={t:str(ROOT/'src/edgeai_mission/config/tasks'/('fleet_rescue.xml' if t in ('single_rescue','cooperative_rescue') else f'{t}.xml')) for t in ('explore','find_targets','single_rescue','cooperative_rescue','fleet_rescue')},
                     task_timeout_s=dict(explore=timeout),
@@ -260,7 +276,7 @@ class MissionROS(unittest.TestCase):
                 if scenario in ('mixed_rescue','mixed_task2b'):
                     c['fleet_rescue']=True
                 c['fleet']=fleet
-                if scenario=='task2b_interrupt':
+                if scenario in ('task2b_interrupt','task2b_forget_completed'):
                     c.update(fleet_rescue=True,task2b_interactive=True,execution_timeout_s=65.,
                              required_targets=COMPETITION_TARGETS)
                     c['task_timeout_s'].update(single_rescue=30.,cooperative_rescue=30.,fleet_rescue=30.)
@@ -273,17 +289,17 @@ class MissionROS(unittest.TestCase):
                     c['tree']=str(tree)
                 if scenario=='mixed_task2b':
                     c['task2b_plan']=[
-                        dict(id='single',target_id=1,kind='normal',requires_success=[]),
+                        dict(id='single',target_id=1,kind='single',requires_success=[]),
                         dict(id='joint',target_id=2,kind='cooperative',requires_success=['single'])]
                 if scenario=='two_cooperative_targets':
                     c['required_targets'].append(dict(id=11,type='cooperative'))
                 if scenario=='search_single_robot_partial':
-                    c['required_targets'].append(dict(id=3,type='normal'))
+                    c['required_targets'].append(dict(id=3,type='single'))
                 if scenario in ('task2b_full','task2b_partial','task2b_recovers'):
                     c['execution_timeout_s']=45.
-                    c['required_targets'] += [dict(id=i,type='normal') for i in (3,4)]
+                    c['required_targets'] += [dict(id=i,type='single') for i in (3,4)]
                     c['task2b_plan']=[dict(id=name,target_id=target,
-                        kind='cooperative' if target==2 else 'normal',requires_success=deps)
+                        kind='cooperative' if target==2 else 'single',requires_success=deps)
                         for name,target,deps in [('first',4,[]),('left',1,['first']),
                                                 ('right',3,['first']),('joint',2,['left','right'])]]
                 if task2b_plan is not None:
@@ -320,16 +336,22 @@ class MissionROS(unittest.TestCase):
                     for publisher_odom in odometry.values():publisher_odom.publish(odom)
                     events=(d/'mission-events.jsonl').read_text() if (d/'mission-events.jsonl').exists() else ''
                     called=(d/'calls.jsonl').read_text() if (d/'calls.jsonl').exists() else ''
-                    if scenario=='task2b_interrupt':
+                    if scenario in ('task2b_interrupt','task2b_forget_completed'):
                         for number,target in ((1,1),(2,3)):
                             folder=d/f'task2b-round-{number}'
                             if number==2 and '"state":"running"' not in events:continue
+                            if number==2 and scenario=='task2b_forget_completed':
+                                if '"state":"succeeded"' not in events:continue
+                                active=json.loads((d/'task2b-active-plan.json').read_text())
+                                if not folder.exists():
+                                    self.assertEqual(active['tasks'],[])
+                                    self.assertEqual(active['states'],{})
                             if number==2:folder.mkdir(exist_ok=True)
                             if folder.exists() and not (folder/'task2b-submitted.json').exists():
                                 (folder/'task2b-update.json').write_text(json.dumps(dict(mode='replace',changed_target_ids=[target])))
                                 temporary_plan=folder/'submit.tmp'
                                 temporary_plan.write_text(json.dumps([dict(id=f'target_{target}',target_id=target,
-                                    kind='normal',operation='rescue',robots=['robot2'],requires_success=[])]))
+                                    kind='single',operation='rescue',robots=['robot2'],requires_success=[])]))
                                 temporary_plan.replace(folder/'task2b-submitted.json')
                         if (d/'task2b-round-3').exists():(d/'task2b-round-3/finish').touch()
                     if scenario in ('task2b_interactive','task2b_dwell_timeout'):
@@ -341,7 +363,7 @@ class MissionROS(unittest.TestCase):
                                 else:self.assertTrue((d/'task2b-round-1/result.json').is_file())
                                 pending=round_dir/'submit.tmp'
                                 pending.write_text(json.dumps([dict(id='rescue',target_id=target_id,
-                                    kind='cooperative' if target_id==10 else 'normal',requires_success=[])]))
+                                    kind='cooperative' if target_id==10 else 'single',requires_success=[])]))
                                 pending.replace(round_dir/'task2b-submitted.json')
                         last=d/'task2b-round-3'
                         if last.is_dir() and not (last/'finish').exists():
@@ -413,6 +435,14 @@ class MissionROS(unittest.TestCase):
         self.assertEqual([(r['round'],r['state']) for r in outcomes],[(1,'canceled'),(2,'succeeded')])
         self.assertTrue(any(e['phase']=='TASK2B_PLAN_UPDATED' and e['live'] for e in events))
         self.assertTrue(any(e['phase']=='TASK2B_ROUND_FINISHED' and e['round']==1 for e in events))
+
+    def test_task2b_completed_work_leaves_active_plan_before_next_instruction(self):
+        result,_,events=self.exercise(cooperative=True,localization=True,scenario='task2b_forget_completed')
+        self.assertTrue(result['success'],result)
+        self.assertEqual([(r['target_id'],r['state']) for r in result['task2b_results']],
+                         [(1,'succeeded'),(3,'succeeded')])
+        dispatched=[e['target_ids'] for e in events if e['phase']=='TASK_REQUESTED']
+        self.assertEqual(dispatched,[[1]])  # Later command updates the same worker.
 
     def remote_state(self, fault=None):
         """Exercise the remote contract without local stage files, odometry or TF."""

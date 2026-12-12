@@ -8,12 +8,14 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
   <buildtool_depend>ament_cmake_python</buildtool_depend>
   <depend>slam_toolbox</depend>
+  <depend>edgeai_mapping_msgs</depend>
   <depend>nlohmann_json</depend>
   <depend>boost</depend>
   <depend>libtbb-dev</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
   <exec_depend>rclpy</exec_depend>
+  <exec_depend>edgeai_runtime</exec_depend>
   <exec_depend>diagnostic_msgs</exec_depend>
   <exec_depend>tf2_ros</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>

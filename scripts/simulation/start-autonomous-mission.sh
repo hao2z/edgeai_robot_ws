@@ -6,12 +6,12 @@ usage() {
     cat <<'HELP'
 Usage: bash scripts/simulation/start-autonomous-mission.sh [options]
   --duration SECONDS       Wall-clock test budget, 30..3600 (default: 3600)
-  --arena simple|competition|midterm|rooms|obstacle_rooms  (default: midterm)
+  --arena simple|competition|midterm|rooms|obstacle_rooms  (default: obstacle_rooms)
   --controller dwb|mppi|rpp                  (default: rpp)
   --planner lattice|navfn                     (default: lattice)
   --backend native|pixi                      (default: native)
   --domain ID                                (default: 86)
-  --targets ID:type,...    Override arena target list (normal or cooperative)
+  --targets ID:type,...    Override arena target list (single or cooperative)
   --target-count N         Verify the number of required targets (0 = infer)
   --map PATH               Output map basename; normally generated per run
   --scan360                Scan one full turn before exploration
@@ -28,14 +28,14 @@ HELP
 }
 duration=3600
 map_basename=''
-arena=midterm
+arena=obstacle_rooms
 domain=86
 check_only=false
 if [[ $# -gt 0 && $1 != --* ]]; then
     [[ $# -le 4 ]] || { usage >&2; exit 2; }
     duration=${1:-3600}
     map_basename=${2:-}
-    arena=${3:-midterm}
+    arena=${3:-obstacle_rooms}
     domain=${4:-86}
 else
     while (( $# )); do
@@ -131,7 +131,7 @@ from prepare_mission import load_task2b_plan, mission_targets
 
 try:
     cooperative = sys.argv[3] == 'true'
-    targets = mission_targets(root/f'src/edgeai_simulation/config/targets{sys.argv[2]}.yaml',
+    targets = mission_targets(root/f'config/arenas/targets{sys.argv[2]}.yaml',
                               cooperative, os.environ.get('EDGEAI_TARGETS', ''),
                               int(os.environ.get('EDGEAI_TARGET_COUNT', '0')))
     if plan := os.environ.get('EDGEAI_TASK2B_PLAN'):
@@ -156,7 +156,7 @@ if [[ ${EDGEAI_NAVIGATION_TEST:-false} != true && ${EDGEAI_TURN_TEST:-false} != 
         executable="$mission_bin/$binary"
         if [[ ! -x $executable || "$mission_source/src/$binary.cpp" -nt $executable ||
               "$mission_source/src/mission_process.hpp" -nt $executable ||
-              "$mission_source/action/ExecuteTask.action" -nt $executable ]]; then
+              "$PROJECT_ROOT/src/edgeai_interfaces/action/ExecuteTask.action" -nt $executable ]]; then
             echo "Mission executable missing or out of date: $binary." >&2
             echo 'Run: bash scripts/setup/build-workspace.sh --packages-select edgeai_mission' >&2
             exit 1
@@ -164,7 +164,7 @@ if [[ ${EDGEAI_NAVIGATION_TEST:-false} != true && ${EDGEAI_TURN_TEST:-false} != 
     done
 fi
 if $check_only; then
-    for package in edgeai_simulation edgeai_mapping edgeai_navigation edgeai_exploration edgeai_perception edgeai_mission; do
+    for package in edgeai_interfaces edgeai_runtime edgeai_simulation edgeai_mapping edgeai_navigation edgeai_exploration edgeai_perception edgeai_mission; do
         bash "$PROJECT_ROOT/scripts/ros/ros-command.sh" ros2 pkg prefix "$package"
     done
     if [[ $controller == rpp ]]; then

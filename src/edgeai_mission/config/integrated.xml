@@ -20,12 +20,8 @@
             <Inverter><RescueEnabled/></Inverter>
             <Sequence>
               <RetryMissionStage stage="search_membership"><MissionStage step="activate_search"/></RetryMissionStage>
-              <ExecuteTask task="find_targets"/>
+              <ExecuteTask task="find_targets" allow_partial="true"/>
               <RetryMissionStage stage="export_targets"><MissionStage step="export_targets"/></RetryMissionStage>
-              <Fallback>
-                <Inverter><PersistentMission/></Inverter>
-                <RescueTargetAvailable type="any"/>
-              </Fallback>
             </Sequence>
           </Fallback>
         </RetryMissionStage>
@@ -34,6 +30,7 @@
         <Inverter><MissionStageEnabled stage="rescue"/></Inverter>
         <Fallback>
           <Inverter><RescueEnabled/></Inverter>
+          <Inverter><RescueTargetAvailable type="any"/></Inverter>
           <SubTree ID="Task2AFixedRescue" localization_attempts="{localization_attempts}"/>
         </Fallback>
       </Fallback>
@@ -64,8 +61,8 @@
   <BehaviorTree ID="SerialRescue">
     <Sequence>
       <Fallback>
-        <Inverter><RescueTargetAvailable type="normal" target_ids="{normal_targets}"/></Inverter>
-        <RetryMissionStage stage="single_rescue"><ExecuteTask task="single_rescue" target_ids="{normal_targets}" allow_partial="true"/></RetryMissionStage>
+        <Inverter><RescueTargetAvailable type="single" target_ids="{single_targets}"/></Inverter>
+        <RetryMissionStage stage="single_rescue"><ExecuteTask task="single_rescue" target_ids="{single_targets}" allow_partial="true"/></RetryMissionStage>
       </Fallback>
       <Fallback>
         <Inverter><RescueTargetAvailable type="cooperative" target_ids="{cooperative_targets}"/></Inverter>
@@ -74,11 +71,11 @@
           <RetryMissionStage stage="cooperative_rescue"><ExecuteTask task="cooperative_rescue" target_ids="{cooperative_target}"/></RetryMissionStage>
         </ForEachCooperativeTarget>
       </Fallback>
-      <!-- A clean partial normal-rescue result lets cooperative rescue proceed first. -->
+      <!-- A clean partial single-rescue result lets cooperative rescue proceed first. -->
       <Fallback>
         <Inverter><PersistentMission/></Inverter>
-        <Inverter><RescueTargetAvailable type="normal" target_ids="{normal_targets}"/></Inverter>
-        <RetryMissionStage stage="single_rescue"><ExecuteTask task="single_rescue" target_ids="{normal_targets}"/></RetryMissionStage>
+        <Inverter><RescueTargetAvailable type="single" target_ids="{single_targets}"/></Inverter>
+        <RetryMissionStage stage="single_rescue"><ExecuteTask task="single_rescue" target_ids="{single_targets}"/></RetryMissionStage>
       </Fallback>
     </Sequence>
   </BehaviorTree>

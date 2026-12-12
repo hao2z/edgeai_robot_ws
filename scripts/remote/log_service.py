@@ -126,7 +126,7 @@ def server(root, token, host, port, *, inference_url='http://127.0.0.1:18080', c
     return ThreadingHTTPServer((host, port), Handler)
 
 
-def sync_once(url, token, destination, *, session=None):
+def sync_once(url, token, destination, *, session=None, strip_session=False):
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     checkpoint = destination / '.log-cursors.json'
@@ -140,7 +140,7 @@ def sync_once(url, token, destination, *, session=None):
     for name in get('/files')['files']:
         if session is not None and not name.startswith(session+'/'):
             continue
-        target = log_path(destination, name)
+        target = log_path(destination, name[len(session)+1:] if session and strip_session else name)
         previous = state.get(name, {}) if target.exists() else {}
         if previous and target.stat().st_size < previous.get('offset', 0):
             previous = {}
@@ -213,22 +213,25 @@ def main():
     p.add_argument('--url')
     p.add_argument('--inference-url', default='http://127.0.0.1:18080',
                    help='Server-side LLM endpoint; never accepted from command clients')
+    p.add_argument('--session-root',type=Path,help='Command session parent when only one run is exported as logs')
     p.add_argument('--interval', type=float, default=1.0)
     p.add_argument('--once', action='store_true')
+    p.add_argument('--session', help='Only mirror this session, without its parent directory')
     a = p.parse_args()
     token = a.token_file.read_text().strip()
     if not token:
         p.error('Empty log credential')
     if a.mode == 'serve':
         a.directory.mkdir(parents=True, exist_ok=True)
-        server(a.directory, token, a.host, a.port, inference_url=a.inference_url).serve_forever()
+        commands=Commands(a.session_root or a.directory,a.inference_url)
+        server(a.directory, token, a.host, a.port, inference_url=a.inference_url,commands=commands).serve_forever()
     else:
         if not a.url or a.interval <= 0:
             p.error('sync requires --url and positive --interval')
         disconnected = False
         while True:
             try:
-                sync_once(a.url, token, a.directory)
+                sync_once(a.url, token, a.directory, session=a.session, strip_session=bool(a.session))
                 if disconnected:
                     print('Log service reconnected', flush=True)
                 disconnected = False

@@ -101,11 +101,13 @@ class FakeNavigation(Node):
     def manual(self, request, response):
         self.mode='MANUAL'; self.sequence+=1
         response.success=True
+        response.message=json.dumps(dict(command_sequence=self.sequence))
         return response
 
     def stop(self, request, response):
         self.mode='STOPPED'; self.sequence+=1
         response.success=True
+        response.message=json.dumps(dict(command_sequence=self.sequence))
         return response
 
     def navigate(self, handle, arrival):
@@ -119,7 +121,7 @@ class FakeNavigation(Node):
             if len(self.calls) == self.search_discover_at:
                 Path(self.search_file).write_text(json.dumps(dict(frame_id='map',targets=[
                     *getattr(self,'retained_search_targets',[]),
-                    dict(id=getattr(self,'search_target_id',1),type=getattr(self,'search_target_type','normal'),x=handle.request.pose.pose.position.x+.7,
+                    dict(id=getattr(self,'search_target_id',1),type=getattr(self,'search_target_type','single'),x=handle.request.pose.pose.position.x+.7,
                          y=handle.request.pose.pose.position.y,yaw=3.141592653589793,spread_m=.01)])))
                 deadline=time.monotonic()+5
                 while not handle.is_cancel_requested and time.monotonic()<deadline:
@@ -132,8 +134,8 @@ class FakeNavigation(Node):
             self.phase = 'ACTIVE'
             self.publish()
             registry = dict(frame_id='map', targets=[
-                dict(id=1, type='normal', x=2.7, y=2., yaw=3.141592653589793, spread_m=.01),
-                dict(id=3, type='normal', x=9., y=9., yaw=0., spread_m=.001, observations=100)])
+                dict(id=1, type='single', x=2.7, y=2., yaw=3.141592653589793, spread_m=.01),
+                dict(id=3, type='single', x=9., y=9., yaw=0., spread_m=.001, observations=100)])
             Path(self.update_file).write_text(json.dumps(registry))
             deadline = time.monotonic()+5
             while not handle.is_cancel_requested and time.monotonic() < deadline:
@@ -172,7 +174,7 @@ class FakeNavigation(Node):
             return result
         if self.discover_on_spin:
             Path(self.search_file).write_text(json.dumps(dict(frame_id='map',targets=[
-                dict(id=1,type='normal',x=self.transform.transform.translation.x+.7,
+                dict(id=1,type='single',x=self.transform.transform.translation.x+.7,
                      y=self.transform.transform.translation.y,yaw=math.pi,spread_m=.01)])))
             deadline = time.monotonic()+5.
             while not handle.is_cancel_requested and time.monotonic()<deadline:

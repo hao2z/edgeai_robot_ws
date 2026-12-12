@@ -12,6 +12,7 @@ from edgeai_tasks.fleet_assignment import distance, rescue_approach_score
 from edgeai_tasks.fleet_rescue import FleetRescueUnits
 from edgeai_tasks.rescue_policy import select_goal
 from edgeai_tasks.live_instructions import LiveInstructions
+from edgeai_tasks.single_rescue import live_graph_registry
 import yaml
 
 
@@ -35,7 +36,8 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
             child.node.deadline = self.deadline
         self.required = {t['id']: t['type'] for t in config['required_targets']}
         self.requested = set(config['requested_target_ids'])
-        self.cooperative_ids = sorted(i for i in self.requested if self.required[i] == 'cooperative')
+        self.cooperative_ids = sorted(i for i in self.requested
+                                      if self.required[i] == 'cooperative' and i not in self.completed_target_ids())
         self.cooperative_goals = {}
         self.cooperative_arrivals = set()
         self.cooperative_failures = {}
@@ -51,7 +53,8 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
         self.joint = None
         self.parking_block_reason = None
         handover = self.directory/'handover-targets.json'
-        self.map_binding = json.loads(handover.read_text()).get('map_binding', {}) if handover.is_file() else {}
+        self.map_binding = (json.loads(handover.read_text()).get('map_binding', {})
+                            if not config.get('mapping', {}).get('continuous') and handover.is_file() else {})
         self.cooperative_targets = {}
         for marker in self.cooperative_ids:
             self.add_cooperative_context(marker)
@@ -131,7 +134,7 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
 
     def select_targets(self):
         requested = self.c['requested_target_ids']
-        self.c['requested_target_ids'] = [i for i in requested if self.required[i] == 'normal']
+        self.c['requested_target_ids'] = [i for i in requested if self.required[i] == 'single']
         try:
             return super().select_targets()
         finally:
@@ -145,13 +148,18 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
         frozen = first.read_target_registry(allow_handover=True) or {}
         binding = self.map_binding
         current = live.get('map_binding', {})
-        if not (binding.get('finalized') and current.get('finalized') and
+        continuous = self.c.get('mapping', {}).get('continuous', False)
+        if continuous:
+            if not live_graph_registry(live, frozen.get('map_binding') or binding):
+                return
+            live = frozen
+        elif not (binding.get('finalized') and current.get('finalized') and
                 current.get('mode') == 'fixed_map' and current.get('epoch') == binding.get('epoch')):
             return
         for row in live.get('targets', []):
             marker = row.get('id')
-            if (self.required.get(marker) != 'normal' or marker in self.remaining
-                    or marker in self.completed
+            if (self.required.get(marker) != 'single' or marker in self.remaining
+                    or marker in self.completed_target_ids()
                     or (marker in self.skipped and self.skipped[marker]['category'] != 'not_localized')
                     or (self.directory/f'rescue-target-{marker}.json').is_file()):
                 continue
@@ -161,7 +169,7 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
                 continue
             self.skipped.pop(marker, None)
             self.remaining[marker] = goal
-            for child in self.children.values():
+            for child in (() if continuous else self.children.values()):
                 node = child.node
                 registry = node.read_target_registry(allow_handover=True) or frozen
                 if not any(t['id'] == marker for t in registry.get('targets', [])):
@@ -182,6 +190,8 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
                 if goal.get('cooperative') else super().navigation_client(robot, goal))
 
     def action_succeeded(self, robot, entry):
+        self.finish_navigation_window(robot,entry)
+        if robot in getattr(self,'quarantined',{}):return
         if entry['goal'].get('cooperative'):
             with self.target_context(entry['goal']['target_id']):
                 return self.cooperative_action_succeeded(robot, entry)
@@ -199,6 +209,7 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
             super().action_succeeded(robot, entry)
 
     def _failure(self, robot, entry, reason):
+        self.finish_navigation_window(robot,entry)
         if not entry['goal'].get('cooperative'):
             return super()._failure(robot, entry, reason)
         with self.target_context(entry['goal']['target_id']):
@@ -278,6 +289,8 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
         node.target = joint.joint_target(node.targets)
         node.target_observation_floor = node.targets.get('stamp_ns', 0)
         node.refresh_target(force=True)
+        if node.c.get('continuous_mapping'):
+            joint.parking_target = dict(node.target)
         self.assignment_deadline = min(self.work_deadline, now+node.c['execution_timeout_s'])
         self.parking_block_reason = None
         self.event('COOPERATIVE_TARGET_SELECTED', target_id=self.cooperative_id,
@@ -316,6 +329,10 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
             if not any(self.ready_for_rescue(robot) for robot in self.robots):
                 return
             self.start_cooperative_target(now)
+        if joint.node.c.get('continuous_mapping') and (
+                not joint.node.target_ready or any(
+                    r in self.pending and self.pending[r]['cancel_reason'] is not None for r in locked)):
+            return
         poses = {}
         allowed = self.c.get('instruction_tasks', {}).get(str(self.cooperative_id), {}).get('robots') or self.robots
         eligible = [r for r in self.robots if r in allowed and self.cooperative_available(r)]
@@ -326,6 +343,7 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
             and self.target_ready(int(marker)) for marker,spec in self.c.get('instruction_tasks',{}).items())]
         for robot in eligible:
             if (robot in self.held_assignments or not self.ready_for_rescue(robot)
+                    or self.timeout_cooling(robot,self.cooperative_id)
                     or now < self.cooperative_retry_at.get(robot, 0.)
                     or not joint.node.nav[robot].server_is_ready()):
                 continue
@@ -438,7 +456,10 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
                     self.joint_started = False
                     return
                 if getattr(error, 'category', '') in ('fatal', 'budget_exhausted'):
-                    raise
+                    for robot in joint.joint_robots:
+                        self.quarantine(robot,'Cooperative check failed: '+str(error))
+                    joint.fatal_reason=None
+                    return
                 # Preserve the car still inside tolerance and retry only rejected parking slots.
                 self.cooperative_repairs += 1
                 self.cooperative_check_retry_at = now+self.settings['settle_s']
@@ -493,6 +514,25 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
                 self.cooperative_arrivals.remove(robot)
                 self.cooperative_goals.pop(robot, None)
                 self.event('COOPERATIVE_PARKING_RELEASED_FOR_YIELD', robot=robot)
+        if self.cooperative_id is not None and self.joint.node.c.get('continuous_mapping'):
+            joint = self.joint
+            node = joint.node
+            node.refresh_target()
+            if not self.joint_started and node.target_ready:
+                previous = joint.parking_target
+                target = node.target
+                shift = distance(previous, target)
+                angle = abs(math.remainder(target['yaw']-previous['yaw'], 2*math.pi))
+                if (shift >= node.c.get('target_update_distance_m', .10)
+                        or angle >= node.c.get('target_update_yaw_rad', .25)):
+                    for robot in list(self.cooperative_goals):
+                        if robot in self.pending:
+                            self._cancel(self.pending[robot], 'target_updated')
+                        else:
+                            self.cooperative_goals.pop(robot)
+                            self.cooperative_arrivals.discard(robot)
+                    joint.parking_target = dict(target)
+                    joint.reset_dwell()
         self.check_joint_rescue(self.now())
 
     def dispatch_rescues(self):
@@ -548,7 +588,7 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
     def check_complete(self):
         return dict(complete=not (getattr(self,'instruction_blocked_targets',set()) or
                     getattr(self,'instruction_blocked_robots',set()) or
-                    self.remaining or self.cooperative_ids or self.pending or
+                    self.remaining or self.cooperative_ids or self.pending or self.held_assignments or
                     any(c['cooperative_id'] is not None for c in self.cooperative_targets.values())))
 
     def close(self):

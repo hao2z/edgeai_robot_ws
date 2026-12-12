@@ -17,8 +17,8 @@ from lifecycle_msgs.msg import Transition
 from lifecycle_msgs.srv import GetState, ChangeState
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path[:0]=[str(ROOT/'src/edgeai_mission'),str(ROOT/'src/edgeai_navigation')]
-from edgeai_tasks.robot_runtime import RobotRuntime
+sys.path[:0]=[str(ROOT/'src/edgeai_mission'), str(ROOT/'src/edgeai_runtime'), str(ROOT/'src/edgeai_mapping'),str(ROOT/'src/edgeai_navigation')]
+from edgeai_runtime.robot_runtime import RobotRuntime
 
 
 class RuntimeLifecycleROS(unittest.TestCase):

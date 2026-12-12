@@ -1,0 +1,13 @@
+# Physical placement; simulation exercises the same per-robot owners.
+mode: distributed
+application_domain: 86
+robot_domains: {}  # Auto: session_host uses application_domain; other robots use +2, +4, +6. Explicit IDs may override.
+session_host: robot1  # Session/bootstrap owner; per-robot SLAM exchanges scans via R1.
+bridge_mode: per_robot  # Also used in distributed simulation.
+coordinator_domain: 196
+status_timeout_s: 5.0
+# Preserve the site's DDS configuration (CYCLONEDDS_URI / ROS_DISCOVERY_SERVER).
+# Every robot bridge connects to this existing R1 router; no laptop relay.
+r1_endpoint: tcp/130.237.11.123:18988
+# Monitoring connects to the same R1 router; routes follow DDS discovery and subscriptions.
+# Select images and costmap displays in the monitor/RViz configuration.

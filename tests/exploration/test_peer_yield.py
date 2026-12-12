@@ -60,7 +60,40 @@ class PeerYieldTests(unittest.TestCase):
         node.c['yielding']['yield_nearby_radius_m'] = 1.4
         with self.assertRaisesRegex(RuntimeError, 'No confirmed'):
             unit.diagnose([dict(robot='robot1', goal=[4.45,2.05,0.])])
-        self.assertFalse(events)
+        self.assertEqual(len(events), 1)
+        phase, details = events[0]
+        self.assertEqual(phase, 'BLOCKAGE_PEERS')
+        self.assertEqual(details['peers'], [])
+        self.assertEqual(details['skipped']['robot2'],
+                         dict(reason='outside_range', distance_m=2.0))
+
+    def test_continue_after_actual_navigation_failure_retains_peer_without_circle_recheck(self):
+        unit,node,poses,events=self.make_unit()
+        unit.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
+        previous=unit.context
+        poses['robot2']=[1.,1.,0.]
+        with self.assertRaisesRegex(RuntimeError,'No confirmed'):
+            unit.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
+        unit.continue_yield(previous)
+        self.assertEqual(unit.context['candidates'],('robot2',))
+        self.assertEqual(unit.context['peers']['robot2'],poses['robot2'])
+        self.assertEqual(events[-1][0],'YIELD_CONTINUED')
+        node.c['yielding']['yield_nearby_radius_m']=.1
+        with self.assertRaisesRegex(RuntimeError,'no longer nearby'):
+            unit.continue_yield(previous)
+
+    def test_missing_peer_pose_is_reported_in_diagnosis(self):
+        unit, node, _, events = self.make_unit()
+        original = node.tf_pose
+        def lookup(frame):
+            if frame.startswith('robot2/'):
+                raise RuntimeError('Yield TF stale: '+frame)
+            return original(frame)
+        node.tf_pose = lookup
+        with self.assertRaisesRegex(RuntimeError, 'No confirmed'):
+            unit.diagnose([dict(robot='robot1', goal=[4.45,2.05,0.])])
+        self.assertEqual(events[0][1]['skipped']['robot2']['reason'], 'pose_unavailable')
+        self.assertIn('Yield TF stale', events[0][1]['skipped']['robot2']['detail'])
 
     def test_active_peer_cannot_be_ordered_to_yield(self):
         u,n,_,_=self.make_unit();n.states['robot2']['phase']='NAVIGATING'
@@ -82,17 +115,45 @@ class PeerYieldTests(unittest.TestCase):
         self.assertEqual(u.pending,{})
         self.assertEqual(n.handles,[])
 
+    def test_selection_does_not_require_stopped_requester_or_peer_odometry(self):
+        u,n,_,_=self.make_unit()
+        n.states['robot1']['phase']='ACTIVE'
+        n.odom.clear()
+        u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
+        n.goal_pose=lambda p:p;n.plan={'robot2':object()}
+        n.action=lambda *args:S(status=4,result=S(error_code=0,path=S(poses=[object()],header=S(frame_id='map'))))
+        u.select()
+        self.assertIn('yield_goal',u.context)
+
     def completed(self,u,n,poses,after,status=4):
         future=Future();future.set_result(S(status=status,result=S(error_code=0)))
         handle=object();u.pending['robot2']=(handle,future,[1.,1.,0.]);n.handles.append(handle)
         poses['robot2']=after
         return u.poll()
 
-    def test_action_success_without_movement_does_not_release_route(self):
+    def test_success_is_not_overturned_by_unchanged_tf_or_blocked_approximate_route(self):
         u,n,poses,_=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
-        u.context['terminal_seen']=time.monotonic()-1.
-        with self.assertRaisesRegex(RuntimeError,'did not restore'):self.completed(u,n,poses,poses['robot2'])
+        result=self.completed(u,n,poses,poses['robot2'])
+        self.assertTrue(result['complete'])
+        self.assertFalse(result['route_released'])
         self.assertEqual(u.pending,{})
+
+    def test_stale_tf_after_success_is_diagnostic_and_cleans_pending_action(self):
+        u,n,poses,events=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
+        def stale(_):raise RuntimeError('Yield TF stale: robot2/base_footprint')
+        n.tf_pose=stale
+        result=self.completed(u,n,poses,poses['robot2'])
+        self.assertTrue(result['complete']);self.assertIsNone(result['route_released'])
+        self.assertTrue(events[-1][1]['success'])
+        self.assertIn('Yield TF stale',events[-1][1]['diagnostic_reason'])
+        self.assertFalse(u.pending);self.assertFalse(n.handles)
+
+    def test_navigation_failure_does_not_read_tf_or_report_success(self):
+        u,n,poses,events=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
+        n.tf_pose=lambda _:self.fail('Failed navigation should not require TF')
+        with self.assertRaisesRegex(RuntimeError,'Yield navigation failed'):
+            self.completed(u,n,poses,poses['robot2'],6)
+        self.assertFalse(events[-1][1]['success']);self.assertFalse(u.pending)
 
     def test_measured_yield_releases_route_and_cleans_action(self):
         u,n,poses,events=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
@@ -107,6 +168,10 @@ class PeerYieldTests(unittest.TestCase):
 
     def test_yield_uses_position_navigation_and_registers_pending_action(self):
         u,n,poses,_=self.make_unit();u.diagnose([dict(robot='robot1',goal=[4.45,2.05,0.])])
+        # Motion samples can change while native planning runs; they must not
+        # revoke an idle peer's verified yielding request.
+        n.odom['robot1'].twist.twist.angular.z=.2
+        n.now=lambda:100.
         u.context['yield_goal']=[1.2,1.,0.]
         result=Future();sent=Future()
         handle=S(accepted=True,get_result_async=lambda:result)
@@ -127,7 +192,7 @@ class PeerYieldTests(unittest.TestCase):
         u.context['deadline']=n.now()+90.
         handle=S(cancel_goal_async=lambda:self.fail('Premature wall-clock cancellation'))
         u.pending['robot2']=(handle,Future(),[1.,1.,0.])
-        with patch('edgeai_nav.peer_yield.time.monotonic',return_value=100000.):
+        with patch('time.monotonic',return_value=100000.):
             self.assertFalse(u.poll()['complete'])
 
     def test_timeout_requires_confirmed_terminal_before_retry(self):

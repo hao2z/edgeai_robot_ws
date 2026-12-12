@@ -79,6 +79,9 @@ class PeerYieldROS(unittest.TestCase):
                 if case=='cancel':
                     await gate
                 p=h.request.pose.pose.position;poses[robot]=[p.x,p.y];h.succeed()
+                if case=='stale_after_success':
+                    def stale(_):raise RuntimeError('Yield TF stale after confirmed navigation success')
+                    server.unit.pose=stale
                 states[robot]['phase']='IDLE'
                 return NavigateToPose.Result()
             return navigate
@@ -125,20 +128,35 @@ class PeerYieldROS(unittest.TestCase):
                 self.assertFalse(canceled.is_set())
                 gate.set_result(True)
             wait(result.done)
-            self.assertEqual(result.result().status,4 if case in ('cancel','success','third_only','both') else 6,
+            self.assertEqual(result.result().status,4 if case in ('cancel','success','third_only','both','stale_after_success') else 6,
                              result.result().result.error_msg)
             self.assertFalse(server.pending)
             self.assertFalse(server.handles)
             self.assertEqual(len(server.odom_subscriptions),len(poses))
             self.assertIsNotNone(server.listener)
             self.assertFalse(server.motion_inputs_active)
-            self.assertEqual(sum(event['phase']=='BLOCKAGE_DIAGNOSIS' for event in events), 2 if case=='both' else 1)
+            self.assertEqual(sum(event['phase']=='BLOCKAGE_DIAGNOSIS' for event in events),1)
             if case=='success':
                 self.assertEqual(plan_calls,['GridBased']);self.assertEqual(len(nav_calls),1)
                 self.assertTrue(any(e.get('route_released') for e in events))
+                # A real planner/controller can still fail after the circle
+                # route was released. Continue without requiring it to block again.
+                repeated=client.send_goal_async(goal);wait(repeated.done)
+                again=repeated.result();self.assertTrue(again.accepted)
+                terminal=again.get_result_async();wait(terminal.done)
+                self.assertEqual(terminal.result().status,4,terminal.result().result.error_msg)
+                self.assertEqual(len(nav_calls),2)
+                self.assertTrue(any(e['phase']=='YIELD_CONTINUED' for e in events))
+                self.assertEqual(sum(e['phase']=='BLOCKAGE_DIAGNOSIS' for e in events),1)
             elif case=='cancel':self.assertFalse(canceled.is_set())
             elif case=='third_only':self.assertEqual(nav_calls,['robot3'])
-            elif case=='both':self.assertEqual(nav_calls,['robot2','robot3'])
+            elif case=='both':self.assertEqual(nav_calls,['robot2'])
+            elif case=='stale_after_success':
+                self.assertEqual(nav_calls,['robot2'])
+                wait(lambda:any(e['phase']=='YIELD_RESULT' for e in events))
+                diagnostic=next(e for e in events if e['phase']=='YIELD_RESULT')
+                self.assertTrue(diagnostic['success']);self.assertIsNone(diagnostic['route_released'])
+                self.assertIn('TF stale',diagnostic['diagnostic_reason'])
             else:self.assertFalse(nav_calls)
             if case=='third_only':
                 # Repeated lifecycle transitions used to destroy subscriptions
@@ -162,7 +180,7 @@ class PeerYieldROS(unittest.TestCase):
 
     def test_selects_third_robot_when_it_blocks_the_route(self):self.exercise('third_only')
 
-    def test_moves_two_blocking_peers_in_sequence(self):self.exercise('both')
+    def test_one_successful_yield_returns_for_actual_navigation_before_moving_next_peer(self):self.exercise('both')
 
     def test_generated_tree_endpoints_are_available(self):
         # Exercise the installed entry and generated endpoints together: TF
@@ -237,6 +255,7 @@ class PeerYieldROS(unittest.TestCase):
                 self.assertEqual(manager['parameters'][0]['node_names'], launched)
 
     def test_active_stopped_requester_and_idle_peer(self):self.exercise('success')
+    def test_successful_navigation_survives_stale_terminal_tf(self):self.exercise('stale_after_success')
     def test_busy_peer_is_never_dispatched(self):self.exercise('busy_peer')
     def test_unconfirmed_blockage_never_dispatched(self):self.exercise('no_blockage')
     def test_native_planner_rejection_never_dispatched(self):self.exercise('planner_reject')

@@ -135,7 +135,7 @@ def freeze_session_stage(run, stage, reason, **records):
     mapping = {}
     for row in config.get('required_targets', []):
         kind = row['type']
-        mapping[row['id']] = dict(type=kind, robots_required={'normal': 1, 'cooperative': 2}.get(kind))
+        mapping[row['id']] = dict(type=kind, robots_required={'single': 1, 'cooperative': 2}.get(kind))
     for marker, row in config.get('submission_target_mapping', {}).items():
         mapping[int(marker)] = dict(mapping.get(int(marker), {}), **row)
     records.setdefault('target_mapping', mapping)

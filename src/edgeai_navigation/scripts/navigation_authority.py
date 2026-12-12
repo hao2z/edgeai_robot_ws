@@ -208,8 +208,11 @@ class NavigationAuthority(Node):
             self.policy.uncertain(context['token'], str(error))
 
     def change_mode(self, mode):
-        self.command_sequence += 1
         changed = self.policy.set_mode(mode)
+        # Desired-state commands are idempotent, including duplicated STOP.
+        # Callers consume the returned epoch instead of predicting an increment.
+        if changed:
+            self.command_sequence += 1
         if not changed:
             self.event('MODE_ALREADY_REQUESTED', '重复控制请求已合并，无需再次调用 ROS 服务', requested=mode)
             return
@@ -229,7 +232,8 @@ class NavigationAuthority(Node):
 
     def stop(self, request, response):
         self.change_mode('STOPPED')
-        response.success, response.message = True, 'Stop requested; waiting for Nav2 terminal result'
+        response.success, response.message = True, json.dumps(dict(
+            command_sequence=self.command_sequence,mode=self.policy.mode,phase=self.policy.phase))
         return response
 
 

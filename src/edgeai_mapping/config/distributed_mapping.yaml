@@ -1,0 +1,20 @@
+# Each robot keeps an independent upstream SLAM graph; R1 routes accepted scans.
+# Start poses define a common odometry reference and must be measured on real robots.
+slam:
+  peer_scan_queue_size: 50  # Bounded startup queue for asynchronous mapper activation.
+  use_scan_barycenter: false
+  loop_search_maximum_distance: 1.5
+  loop_search_space_dimension: 1.0
+  map_update_interval: 0.5
+  minimum_time_interval: 0.2
+  minimum_travel_distance: 0.20
+  minimum_travel_heading: 0.20
+  anchor_graph_publish_period_s: 0.5
+peer_filter:
+  enabled: true
+  margin_m: 0.05  # Extra beyond the configured navigation footprint.
+  initial_pose_margin_m: 0.15  # Parked non-SLAM peers: coarse initial XY/yaw uncertainty; normal tracked peers retain margin_m.
+  max_age_s: 0.6  # ROS-time age of the source peer estimate.
+  tf_wait_s: 0.3  # Wall seconds: queue scans until exact-time TF arrives; never forward raw on timeout.
+  queue_size: 12  # Bounded scan buffer; no extra sensor subscriptions.
+  retry_interval_s: 0.02  # Wall seconds: nonblocking TF retry.

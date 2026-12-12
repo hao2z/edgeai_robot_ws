@@ -26,29 +26,28 @@ def resume_exploration(node, robots, timeout_s=25.):
         for robot in peers:
             subscriptions.append(node.create_subscription(String,f'/{robot}/navigation_authority/state',
                 lambda message,r=robot:receive(r,message),
-                QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)))
+                QoSProfile(depth=1)))
             clients[robot]=node.create_client(Trigger,f'/{robot}/navigation_authority/stop')
         def snapshots():
             return {root:(node.state or {},node.state_received),
                     **{robot:peer_states.get(robot,({},0.)) for robot in peers}}
         wait(lambda:all(clients[name].service_is_ready() and 'command_sequence' in state
              and time.monotonic()-received<2. for name,(state,received) in snapshots().items()),10.)
-        sequences={name:state['command_sequence']+1 for name,(state,_) in snapshots().items()}
+        sequences={}
         requested=time.monotonic()
         mode='STOPPED'
         futures={name:client.call_async(Trigger.Request()) for name,client in clients.items()}
         for name,future in futures.items():
             wait(future.done,10.)
             if not future.result().success:raise RuntimeError(name+': authority rejected '+mode+' resume')
+            sequences[name]=json.loads(future.result().message)['command_sequence']
         def resumed():
             ready=True
             for name,(state,received) in snapshots().items():
                 sequence=sequences[name]
-                if state.get('command_sequence',-1)>sequence:
-                    raise RuntimeError(name+': authority changed during '+mode+' resume')
                 phase=state.get('phase')
                 valid_phase=phase=='IDLE'
-                ready=ready and (state.get('command_sequence')==sequence and state.get('mode')==mode
+                ready=ready and (state.get('command_sequence',-1)>=sequence and state.get('mode')==mode
                     and state.get('explorer_paused') is True and valid_phase
                     and not state.get('cancel_requested',False) and not state.get('fault')
                     and not state.get('explorer_error') and received>=requested
@@ -65,7 +64,7 @@ def resume_exploration(node, robots, timeout_s=25.):
 def run(step, c):
     import rclpy
     import yaml
-    from edgeai_tasks.normal_rescue import Rescue
+    from edgeai_tasks.single_rescue import Rescue
     from edgeai_search.search_policy import observation_positions
     from nav2_msgs.action import NavigateToPose
     from tf2_ros import TransformException

@@ -21,8 +21,8 @@
 #include "behaviortree_cpp/bt_factory.h"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
-#include "edgeai_mission/action/execute_task.hpp"
-#include "edgeai_mission/action/manage_stage.hpp"
+#include "edgeai_interfaces/action/execute_task.hpp"
+#include "edgeai_interfaces/action/manage_stage.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "std_msgs/msg/empty.hpp"
 #include "std_msgs/msg/bool.hpp"
@@ -61,6 +61,8 @@ public:
   Json rescue_results=Json::array();
   Json task2b_results=Json::array();
   bool localization_ready = false;
+  bool operator_start = false;
+  std::string checkpoint_json;
   Json runtime_state = Json::object();
   Clock::time_point runtime_received{};
   Clock::time_point runtime_started = Clock::now();
@@ -83,6 +85,18 @@ public:
   {
     config = declare_parameter<std::string>("config", "");
     c = readJson(config); directory = c.at("directory").get<std::string>();
+    operator_start = declare_parameter<bool>("operator_start",false);
+    if(operator_start && fs::exists(directory/"coordinator-checkpoint.json")) {
+      const auto saved=readJson(directory/"coordinator-checkpoint.json");
+      if(saved.at("session")!=directory.filename().string()) {
+        throw std::runtime_error("Coordinator checkpoint belongs to another session");
+      }
+      if(saved.contains("missing_targets")) {missing_targets=saved.at("missing_targets");}
+      localization_ready=saved.value("localization_ready",false);
+      rescue_results=saved.value("rescue_results",Json::array());
+      task2b_results=saved.value("task2b_results",Json::array());
+      selected_stage=saved.value("stage",std::string("integrated"));
+    }
     set_parameter(rclcpp::Parameter("use_sim_time",c.at("use_sim_time").get<bool>()));
     if (c.value("joint_mapping",false)) {
       joint_subscription=create_subscription<std_msgs::msg::String>("/joint_mapping/status",rclcpp::QoS(1).transient_local(),
@@ -162,6 +176,15 @@ public:
   }
   void event(const std::string & name, Json extra = Json::object())
   {
+    Json checkpoint{{"session",directory.filename().string()},{"stage",selected_stage},
+      {"localization_ready",localization_ready},{"rescue_results",rescue_results},
+      {"task2b_results",task2b_results}};
+    if(missing_targets) {checkpoint["missing_targets"]=*missing_targets;}
+    const auto serialized=checkpoint.dump();
+    if(serialized!=checkpoint_json) {
+      writeJson(directory/"coordinator-checkpoint.json",checkpoint);
+      checkpoint_json=serialized;
+    }
     phase = name; extra["phase"] = name; extra["sim_time"] = now().seconds();
     extra["wall_monotonic_s"] = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
     std_msgs::msg::String m; m.data = extra.dump(); state->publish(m);
@@ -227,6 +250,12 @@ public:
       }
     }
     if (localization_ready) {
+      // A restarted coordinator must receive the surviving stage owner's first
+      // snapshot before evaluating its restored localization checkpoint.
+      if(runtime_received==Clock::time_point{} && Clock::now()-runtime_started<
+          std::chrono::duration<double>(c.value("stage_management",Json::object()).value("status_timeout_s",5.))) {
+        return true;
+      }
       if(!runtimeFresh()) {
         reason="Stage manager status expired";return false;
       }
@@ -237,7 +266,10 @@ public:
     if(c.value("joint_mapping",false)) {
       if(exploration_task_server.done()) {reason="Exploration task server exited";return false;}
       if(!joint_failure.empty()) {reason="Joint SLAM failure: "+joint_failure;return false;}
-      if(joint_seen && !joint_finalized && Clock::now()-joint_received>std::chrono::seconds(5)) {
+      // Stopping/restarting mapping profiles intentionally interrupts graph updates.
+      // Only enforce this watchdog while the stage owner reports mapping ready.
+      if(runtime_state.value("mapping_ready",false) && joint_seen && !joint_finalized &&
+         Clock::now()-joint_received>std::chrono::seconds(5)) {
         reason="Joint SLAM status stopped updating";return false;
       }
     }
@@ -341,7 +373,7 @@ public:
 
 class ExecuteTask : public BT::StatefulActionNode
 {
-  using Action=edgeai_mission::action::ExecuteTask;
+  using Action=edgeai_interfaces::action::ExecuteTask;
   using Handle=rclcpp_action::ClientGoalHandle<Action>;
   Coordinator & n;
   rclcpp_action::Client<Action>::SharedPtr client;
@@ -454,11 +486,13 @@ public:
         okay=data.value("stage_completed",false);
       }
     }
-    if(task=="find_targets" && okay) {
+    if(task=="find_targets" && (okay || (clean_failure && getInput<bool>("allow_partial").value()))) {
       const auto result=Json::parse(terminal.result->result_json);
       n.missing_targets=result.at("task_result").at("missing");
       if(!n.missing_targets->is_array()) {throw std::runtime_error("Invalid target search result");}
       details["missing_targets"]=*n.missing_targets;
+      details["partial"]=!okay;
+      okay=true;
     }
     n.event("TASK_FINISHED",details);
     if(task=="explore" && okay) {n.exploration_done=true;n.event("FRONTIERS_EXHAUSTED",{{"source","exploration_task"}});}
@@ -562,7 +596,20 @@ class Task2BPlan : public BT::DecoratorNode
   {
     if(!n.c.contains("task2b_plan")) {return;}
     const auto path=n.directory/"task2b-active-plan.json";
-    std::ofstream(path.string()+".tmp") << Json{{"round",round},{"tasks",n.c.at("task2b_plan")},{"states",states}}.dump() << '\n';
+    Json active=Json::array(),active_states=Json::object();
+    for(auto task:n.c.at("task2b_plan")) {
+      const auto name=task.at("id").get<std::string>();
+      if(states.count(name) && states.at(name)=="succeeded") {continue;}
+      Json dependencies=Json::array();
+      for(const auto & dep:task.at("requires_success")) {
+        const auto id=dep.get<std::string>();
+        if(!states.count(id) || states.at(id)!="succeeded") {dependencies.push_back(dep);}
+      }
+      task["requires_success"]=dependencies;
+      active.push_back(task);
+      if(states.count(name)) {active_states[name]=states.at(name);}
+    }
+    std::ofstream(path.string()+".tmp") << Json{{"round",round},{"tasks",active},{"states",active_states}}.dump() << '\n';
     std::filesystem::rename(path.string()+".tmp",path);
   }
 
@@ -576,12 +623,31 @@ class Task2BPlan : public BT::DecoratorNode
   }
   void record(const Json & task, const std::string & state, const std::string & reason)
   {
-    states[task.at("id").get<std::string>()]=state;
+    const auto name=task.at("id").get<std::string>();
+    states[name]=state;
+    if(state=="succeeded" || state=="canceled") {retries.erase(name);}
     Json details{{"id",task.at("id")},{"target_id",task.at("target_id")},{"state",state},{"reason",reason}};
     if(round) {details["round"]=round;}
     if(state!="running") {n.task2b_results.push_back(details);}
     n.event("TASK2B_TASK",details);
     publishPlan();
+  }
+
+  void refreshCompletions()
+  {
+    if(!round || !n.c.contains("task2b_plan")) {return;}
+    std::ifstream input(n.directory/"rescue-fleet-status.json");
+    if(!input) {return;}
+    const auto status=Json::parse(input,nullptr,false);
+    if(status.is_discarded() || status.value("session_id",std::string())!=n.directory.filename().string() ||
+       status.value("instruction_revision",0u)!=round) {return;}
+    const auto completed=status.value("completed_target_ids",std::vector<int32_t>{});
+    for(const auto & task:n.c.at("task2b_plan")) {
+      const auto name=task.at("id").get<std::string>();
+      const auto id=task.at("target_id").get<int32_t>();
+      if(states.count(name) && states.at(name)=="running" &&
+         std::find(completed.begin(),completed.end(),id)!=completed.end()) {record(task,"succeeded","");}
+    }
   }
 public:
   Task2BPlan(const std::string & name,const BT::NodeConfig & config,Coordinator & node)
@@ -590,6 +656,7 @@ public:
 
   BT::NodeStatus tick() override
   {
+    refreshCompletions();
     if(n.c.value("task2b_interactive",false) && n.c.contains("task2b_plan") && round &&
        (std::filesystem::exists(n.directory/("task2b-round-"+std::to_string(round+1))/"task2b-submitted.json") ||
         std::filesystem::exists(n.directory/("task2b-round-"+std::to_string(round+1))/"finish"))) {
@@ -606,10 +673,13 @@ public:
         std::set<std::string> retained;
         for(const auto & task:updated) {retained.insert(task.at("id").get<std::string>());}
         for(const auto & task:n.c.at("task2b_plan")) {
-          if(!retained.count(task.at("id").get<std::string>())) {record(task,"canceled","Canceled by a new instruction");}
+          const auto name=task.at("id").get<std::string>();
+          if(!retained.count(name) && (!states.count(name) || states.at(name)!="succeeded")) {
+            record(task,"canceled","Canceled by a new instruction");
+          }
         }
         for(auto it=states.begin();it!=states.end();) {
-          if(!retained.count(it->first)) {it=states.erase(it);} else {++it;}
+          if(!retained.count(it->first)) {retries.erase(it->first);it=states.erase(it);} else {++it;}
         }
         batch.clear();
         n.c["task2b_plan"]=updated;
@@ -669,7 +739,7 @@ public:
       // Each submitted command has its own action budget and another idle window.
       double extra=900.;
       for(const auto & task:n.c.at("task2b_plan")) {
-        extra+=2*n.c.at("task_timeout_s").at(task.at("kind")=="normal"?"single_rescue":"cooperative_rescue").get<double>();
+        extra+=2*n.c.at("task_timeout_s").at(task.at("kind")=="single"?"single_rescue":"cooperative_rescue").get<double>();
       }
       n.c["execution_timeout_s"]=n.c.at("execution_timeout_s").get<double>()+extra;
     }
@@ -738,9 +808,10 @@ public:
     const bool safe=outcome.value("safe_to_continue",false);
     for(const auto * task:batch) {
       const auto id=task->at("target_id").get<int32_t>();
+      const auto name=task->at("id").get<std::string>();
+      if(states.at(name)=="succeeded") {continue;}
       const bool current=outcome.value("instruction_revision",round)==round;
       const bool done=current && std::find(completed.begin(),completed.end(),id)!=completed.end();
-      const auto name=task->at("id").get<std::string>();
       if(!done && safe && (!retries.count(name) || (n.persistent() && round==0))) {
         retries.insert_or_assign(name,n.now()+(n.persistent()?n.retryDelay():rclcpp::Duration::from_seconds(0.)));
         states[name]="pending";
@@ -880,7 +951,8 @@ int main(int argc, char ** argv)
     blackboard->set("localization_attempts", n->c.value("localization",Json::object()).value("startup_attempts",2));
     tree.emplace(f.createTreeFromFile(n->c.at("tree").get<std::string>(), blackboard));
     auto begin = n->now();
-    bool waiting_for_operator=false;
+    bool waiting_for_operator=n->operator_start;
+    if(waiting_for_operator) {n->event("WAITING_FOR_OPERATOR_STAGE");}
     while (rclcpp::ok()) {
       rclcpp::spin_some(n);
       if (interrupted || n->cancel) {n->reason = "Mission canceled"; break;}

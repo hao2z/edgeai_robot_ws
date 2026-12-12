@@ -1,0 +1,15 @@
+# Gazebo world poses: four robots side by side, facing north in a clear starting area.
+# Physical spawn perturbations are collision-checked separately; task membership is unchanged.
+robot_count: 4
+mapping_robots: [robot1, robot2]
+search_robots: [robot1, robot2, robot3]
+rescue_robots: [robot1, robot2, robot3]
+robots:
+  - name: robot1
+    pose: [0.60, 0.65, 0.01, 0, 0, 1.5707963267948966]
+  - name: robot2
+    pose: [1.30, 0.65, 0.01, 0, 0, 1.5707963267948966]
+  - name: robot3
+    pose: [2.00, 0.65, 0.01, 0, 0, 1.5707963267948966]
+  - name: robot4
+    pose: [2.70, 0.65, 0.01, 0, 0, 1.5707963267948966]

@@ -20,9 +20,9 @@ from rosgraph_msgs.msg import Clock
 import yaml
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path[:0]=[str(ROOT/'src/edgeai_mission'),str(ROOT/'src/edgeai_navigation'),
+sys.path[:0]=[str(ROOT/'src/edgeai_mission'), str(ROOT/'src/edgeai_runtime'), str(ROOT/'src/edgeai_mapping'),str(ROOT/'src/edgeai_navigation'),
               str(ROOT/'src/edgeai_navigation/scripts')]
-from edgeai_tasks.localization_runtime import LocalizationRuntime
+from edgeai_mapping.localization_runtime import LocalizationRuntime
 from edgeai_nav.fleet_config import namespaced_config
 from navigation_config import load_navigation
 
@@ -61,7 +61,7 @@ class LocalizationLifecycleROS(unittest.TestCase):
                 for ns in namespaces:
                     config=namespaced_config(nav,ns)
                     ((directory/'robot2' if ns=='robot2' else directory)/'nav2-runtime.yaml').write_text(yaml.safe_dump(config))
-                config=yaml.safe_load((ROOT/'src/edgeai_mission/config/fleet_localization.yaml').read_text())
+                config=yaml.safe_load((ROOT/'src/edgeai_mapping/config/fleet_localization.yaml').read_text())
                 config.update(backend='amcl',localization_namespaces=list(namespaces))
                 node=LocalizationRuntime(directory,config,node_name='localization_lifecycle_probe')
                 node.deadline=time.monotonic()+70.

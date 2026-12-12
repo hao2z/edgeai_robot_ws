@@ -6,6 +6,7 @@
 #include <tuple>
 #include "behaviortree_cpp/bt_factory.h"
 #include "behaviortree_cpp/decorator_node.h"
+#include "behaviortree_cpp/control_node.h"
 #include "geometry_msgs/msg/polygon_stamped.hpp"
 #include "nav2_msgs/msg/costmap.hpp"
 #include "nav2_behavior_tree/bt_utils.hpp"
@@ -25,6 +26,32 @@
 
 namespace edgeai_navigation
 {
+// Retry actual navigation after each successful yield. Only a failed yield
+// releases this branch to the remaining recovery choices.
+class NavigateAfterYield : public BT::ControlNode
+{
+public:
+  NavigateAfterYield(const std::string & name, const BT::NodeConfig & config)
+  : BT::ControlNode(name, config) {}
+  static BT::PortsList providedPorts() {return {};}
+  BT::NodeStatus tick() override
+  {
+    if(childrenCount()!=2) {throw BT::RuntimeError("NavigateAfterYield requires yield and navigation children");}
+    setStatus(BT::NodeStatus::RUNNING);
+    const auto result=children_nodes_[current_]->executeTick();
+    if(result==BT::NodeStatus::RUNNING) {return result;}
+    const bool yielding=current_==0;
+    haltChildren();
+    if(yielding && result==BT::NodeStatus::FAILURE) {current_=0;return BT::NodeStatus::FAILURE;}
+    if(!yielding && result==BT::NodeStatus::SUCCESS) {current_=0;return BT::NodeStatus::SUCCESS;}
+    current_=yielding?1:0;
+    return BT::NodeStatus::RUNNING;
+  }
+  void halt() override {current_=0;BT::ControlNode::halt();}
+private:
+  size_t current_=0;
+};
+
 // Unlike generic retry, stop as soon as the selector has no candidates left.
 class RetryRecovery : public BT::DecoratorNode
 {
@@ -33,11 +60,12 @@ public:
   : BT::DecoratorNode(name, config) {}
   static BT::PortsList providedPorts()
   {return {BT::InputPort<int>("num_attempts", 30, "Maximum failed actions"),
+    BT::InputPort<int>("max_total_attempts", 90, "Hard cap even when measured progress refreshes the budget"),
     BT::InputPort<bool>("exhausted", false, "Selector has no remaining candidates"),
     BT::InputPort<bool>("made_progress", false, "Measured progress refreshes the failed-action budget")};}
   BT::NodeStatus tick() override
   {
-    if (status() == BT::NodeStatus::IDLE) {attempts_ = 0;}
+    if (status() == BT::NodeStatus::IDLE) {attempts_ = 0; total_ = 0;}
     setStatus(BT::NodeStatus::RUNNING);
     const auto result = child_node_->executeTick();
     if (result == BT::NodeStatus::RUNNING) {return result;}
@@ -45,13 +73,14 @@ public:
     resetChild();
     if (result == BT::NodeStatus::SUCCESS) {return result;}
     if (getInput<bool>("made_progress").value()) {attempts_ = 0;}
-    if (exhausted || ++attempts_ >= getInput<int>("num_attempts").value()) {
+    if (exhausted || ++total_ >= getInput<int>("max_total_attempts").value() ||
+      ++attempts_ >= getInput<int>("num_attempts").value()) {
       return BT::NodeStatus::FAILURE;
     }
     return BT::NodeStatus::RUNNING;
   }
 private:
-  int attempts_ = 0;
+  int attempts_ = 0, total_ = 0;
 };
 
 class PublishActivePath : public BT::DecoratorNode
@@ -213,7 +242,8 @@ class SelectRecovery : public BT::StatefulActionNode
   {
     std::optional<uint64_t> progress_epoch;
     std::optional<geometry_msgs::msg::PoseStamped> goal;
-    RecoveryHistory history;
+    RecoveryHistory history, unchecked_history;
+    AdaptiveRecovery adaptive;
     std::optional<RecoveryPose> progress_pose;
   };
 
@@ -261,6 +291,18 @@ public:
       BT::InputPort<double>("max_distance"), BT::InputPort<double>("max_angle"),
       BT::InputPort<uint16_t>("planner_error"),
       BT::InputPort<double>("retry_progress_m", .03, "Measured displacement before retrying a motion at a new position"),
+      BT::InputPort<double>("retry_progress_rad", .08, "Measured rotation before retry at a new heading"),
+      BT::InputPort<double>("adaptive_progress_m", .005, "Minimum measured directional translation"),
+      BT::InputPort<double>("adaptive_progress_rad", .05, "Minimum measured directional rotation"),
+      BT::InputPort<double>("adaptive_contact_tolerance_m2", .00005, "Contact area noise tolerance"),
+      BT::InputPort<double>("adaptive_cost_tolerance", .01, "Normalized endpoint cost noise tolerance"),
+      BT::InputPort<double>("contact_weight", 100., "Penalty per square metre of endpoint obstacle overlap"),
+      BT::InputPort<double>("continuation_bonus", .10, "Prefer preserving measured non-worsening motion"),
+      BT::InputPort<double>("reverse_penalty", .20, "Discourage immediately undoing useful motion"),
+      BT::InputPort<unsigned>("max_same_direction", 3, "Bound continuous same-direction recovery actions"),
+      BT::InputPort<bool>("unchecked", false, "Final fallback bypasses swept-footprint rejection only"),
+      BT::InputPort<double>("unchecked_distance", .10, "Final fallback translation"),
+      BT::InputPort<double>("unchecked_angle", .35, "Final fallback rotation"),
       BT::InputPort<bool>("self_yield_only", false, "Select a translation away from the confirmed blocking peer"),
       BT::InputPort<std::string>("occupied_distances"),
       BT::InputPort<std::string>("occupied_angles"),
@@ -311,13 +353,13 @@ public:
       geometry_msgs::msg::PoseStamped goal;
       getInput("goal", goal);
       const auto & previous = attempts_->goal;
-      auto & history = attempts_->history;
+      auto & history = getInput<bool>("unchecked").value() ? attempts_->unchecked_history : attempts_->history;
       auto & progress_epoch = attempts_->progress_epoch;
       if (!previous || goal.header.frame_id != previous->header.frame_id ||
         std::hypot(goal.pose.position.x - previous->pose.position.x, goal.pose.position.y - previous->pose.position.y) > .1 ||
         std::abs(angles::shortest_angular_distance(tf2::getYaw(previous->pose.orientation), tf2::getYaw(goal.pose.orientation))) > .35)
       {
-        history.clear(); attempts_->goal = goal; progress_epoch.reset(); attempts_->progress_pose = pose;
+        attempts_->history.clear(); attempts_->unchecked_history.clear(); attempts_->adaptive.clear(); attempts_->goal = goal; progress_epoch.reset(); attempts_->progress_pose = pose;
       }
       const double retry_progress = getInput<double>("retry_progress_m").value();
       if (!std::isfinite(retry_progress) || retry_progress <= 0.) {
@@ -340,7 +382,7 @@ public:
         const auto epoch = rpp_.value<uint64_t>("progress_epoch", 0);
         if (progress_epoch && epoch > *progress_epoch) {
           RCLCPP_INFO(node_->get_logger(), "RECOVERY_HISTORY_RESET: sustained measured RPP tracking; previous attempts %zu", history.size());
-          history.clear();
+          attempts_->history.clear(); attempts_->unchecked_history.clear(); attempts_->adaptive.clear();
         }
         progress_epoch = epoch;
       }
@@ -360,7 +402,25 @@ public:
       const double initial_peer_clearance = nearest_peer(pose);
       const auto overlap = occupiedOverlap(grid, body, pose);
       const bool occupied = recoveryStartOccupied(grid, body, pose, overlap);
-      if (occupied && actual_.size() < 3) {
+      auto & adaptive = attempts_->adaptive;
+      const bool unchecked = getInput<bool>("unchecked").value();
+      const double retry_angle = getInput<double>("retry_progress_rad").value();
+      const unsigned continuation_limit = getInput<unsigned>("max_same_direction").value();
+      if (adaptive.pose) {
+        const auto before = occupiedOverlap(grid, body, *adaptive.pose);
+        if (before.valid && overlap.valid) {
+          adaptive.observe(pose, before.area, overlap.area,
+            footprintPreference(grid, body, *adaptive.pose), footprintPreference(grid, body, pose),
+            getInput<double>("adaptive_progress_m").value(), getInput<double>("adaptive_progress_rad").value(),
+            getInput<double>("adaptive_contact_tolerance_m2").value(), getInput<double>("adaptive_cost_tolerance").value());
+        } else {adaptive.progress = false;}
+        if (adaptive.progress) {
+          RCLCPP_INFO(node_->get_logger(), "RECOVERY_PROGRESS: %s %.3f; contact %.6f -> %.6f; consecutive %u",
+            adaptive.motion->kind.c_str(), adaptive.motion->amount, before.area, overlap.area, adaptive.consecutive);
+        }
+      }
+
+      if (!unchecked && occupied && actual_.size() < 3) {
         RCLCPP_WARN(node_->get_logger(), "RECOVERY_NO_SAFE_MOTION: actual footprint unavailable");
         return BT::NodeStatus::FAILURE;
       }
@@ -381,17 +441,34 @@ public:
           candidates.push_back({"spin", angle}); candidates.push_back({"spin", -angle});
         }
       }
+      if (unchecked) {
+        const double distance = getInput<double>("unchecked_distance").value();
+        const double angle = getInput<double>("unchecked_angle").value();
+        if (!(distance > 0 && distance <= getInput<double>("max_distance").value() &&
+          angle > 0 && angle <= getInput<double>("max_angle").value())) {
+          throw std::runtime_error("Unchecked recovery exceeds configured bounds");
+        }
+        candidates = {{"backup", distance}, {"forward", distance}, {"spin", angle}, {"spin", -angle}};
+      }
       std::optional<RecoveryMotion> best; double best_score = -INFINITY;
       bool best_connection = false;
       for (const auto & motion : candidates) {
-        if (history.tried(pose, motion, retry_progress)) {continue;}
+        if (adaptive.continuationLimited(motion, continuation_limit)) {continue;}
+        if (history.tried(pose, motion, retry_progress, retry_angle) &&
+          !(adaptive.progress && adaptive.motion &&
+          AdaptiveRecovery::direction(motion) == AdaptiveRecovery::direction(*adaptive.motion))) {continue;}
         const auto end = advanced(pose, motion, 1.0);
         if (self_yield && nearest_peer(end) <= initial_peer_clearance) {continue;}
-        if (occupied ? !occupiedEscapeFree(grid, actual_, body, pose, motion, overlap) :
-          !motionFree(grid, body, pose, motion)) {continue;}
+        if (!unchecked && (occupied ? !occupiedEscapeFree(grid, actual_, body, pose, motion, overlap) :
+          !motionFree(grid, body, pose, motion))) {continue;}
         const bool connection = reference && rppConnectionFree(grid, body, end,
           rpp_["carrot_x"].get<double>(), rpp_["carrot_y"].get<double>(), rpp_.value("allow_reversing", false));
-        const double score = footprintPreference(grid, body, end) + (motion.kind == "spin" ? 0.0 : .02) +
+        const double adaptive_score = adaptive.preference(motion, continuation_limit,
+          getInput<double>("continuation_bonus").value(), getInput<double>("reverse_penalty").value());
+        const double endpoint_preference = footprintPreference(grid, body, end);
+        const auto end_overlap = occupied || unchecked ? occupiedOverlap(grid, body, end) : OccupancyOverlap{};
+        const double contact_penalty = end_overlap.valid ? end_overlap.area * getInput<double>("contact_weight").value() : 1.;
+        const double score = endpoint_preference + adaptive_score - contact_penalty + (motion.kind == "spin" ? 0.0 : .02) +
           (motion.kind == "backup" ? .01 : 0.0) + std::abs(motion.amount) * .01;
         if (!best || std::make_tuple(connection, score) >
           std::make_tuple(best_connection, best_score))
@@ -405,12 +482,13 @@ public:
         return BT::NodeStatus::FAILURE;
       }
       history.add(pose, *best);
+      adaptive.selected(pose, *best);
       if (self_yield) {
         RCLCPP_INFO(node_->get_logger(), "RECOVERY_SELF_YIELD: %s %.3f m",
           best->kind.c_str(), best->amount);
       }
-      setOutput("kind", occupied ? std::string(best->kind == "spin" ? "occupied_spin" : "occupied") : best->kind);
-      setOutput("distance", best->kind == "spin" ? 0.0 : (occupied && best->kind == "backup" ? -best->amount : best->amount));
+      setOutput("kind", unchecked ? std::string(best->kind == "spin" ? "unchecked_spin" : "unchecked") : occupied ? std::string(best->kind == "spin" ? "occupied_spin" : "occupied") : best->kind);
+      setOutput("distance", best->kind == "spin" ? 0.0 : ((occupied || unchecked) && best->kind == "backup" ? -best->amount : best->amount));
       setOutput("angle", best->kind == "spin" ? best->amount : 0.0);
       nav_msgs::msg::Path path; path.header = map_->header; path.header.stamp = node_->now();
       for (int i = 0; i <= 20; ++i) {
@@ -421,7 +499,7 @@ public:
       }
       path_pub_->publish(path);
       RCLCPP_INFO(node_->get_logger(), "RECOVERY_SELECTED: %s %s %.3f; history %zu; RPP short-arc %s; map age %.3f s",
-        occupied ? (poseFree(grid, actual_, pose) ? "padding_escape" : "body_overlap_escape") : "free", best->kind.c_str(), best->amount, history.size(),
+        unchecked ? "unchecked_adaptive" : occupied ? (poseFree(grid, actual_, pose) ? "padding_escape" : "body_overlap_escape") : "free", best->kind.c_str(), best->amount, history.size(),
         !reference ? "unavailable" : best_connection ? "clear" : "blocked",
         (node_->now() - rclcpp::Time(map_->header.stamp)).seconds());
       return BT::NodeStatus::SUCCESS;
@@ -476,6 +554,7 @@ private:
 BT_REGISTER_NODES(factory)
 {
   factory.registerNodeType<edgeai_navigation::RetryRecovery>("RetryRecovery");
+  factory.registerNodeType<edgeai_navigation::NavigateAfterYield>("NavigateAfterYield");
   factory.registerNodeType<edgeai_navigation::OptionalPeerAction>("OptionalPeerAction");
   factory.registerNodeType<edgeai_navigation::InvalidatePath>("InvalidatePath");
   factory.registerNodeType<edgeai_navigation::PublishActivePath>("PublishActivePath");

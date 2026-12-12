@@ -20,7 +20,8 @@ class ResumeProtocol(unittest.TestCase):
             self.assertFalse(hasattr(req,'data'))
             requests.append(name)
             success=not (name==robots[-1] and scenario=='rejected')
-            return SimpleNamespace(done=lambda:True,result=lambda:SimpleNamespace(success=success))
+            return SimpleNamespace(done=lambda:True,result=lambda:SimpleNamespace(success=success,
+                message=json.dumps(dict(command_sequence=8))))
         def client(name):
             return SimpleNamespace(service_is_ready=lambda:True,call_async=lambda req:request(name,req))
         node.manual=client('robot1')
@@ -43,7 +44,7 @@ class ResumeProtocol(unittest.TestCase):
                         phase='IDLE',owner='',explorer_paused=True)
                 node.state=dict(state);node.state_received=now[0]
                 for receive in callbacks.values():
-                    if requests and scenario=='superseded':state['command_sequence']=9
+                    if requests and scenario=='superseded':state.update(command_sequence=9,mode='MANUAL')
                     if requests and scenario=='unknown':state['phase']='UNKNOWN'
                     if requests and scenario=='canceling':state.update(phase='CANCELING',cancel_requested=True)
                     if requests and scenario=='old_sequence':state['command_sequence']=7
@@ -75,7 +76,7 @@ class ResumeProtocol(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'robot2: authority rejected'):self.exercise('rejected')
 
     def test_operator_command_supersedes_resume(self):
-        with self.assertRaisesRegex(RuntimeError,'robot2: authority changed'):self.exercise('superseded')
+        with self.assertRaisesRegex(RuntimeError,'Timed out'):self.exercise('superseded')
 
     def test_missing_or_invalid_acknowledgement_is_bounded(self):
         for scenario in ('missing_ack','old_sequence','unknown','canceling'):

@@ -8,35 +8,80 @@ import unittest
 from unittest.mock import Mock, patch
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path[:0]=[str(ROOT/'src/edgeai_mission'),str(ROOT/'src/edgeai_navigation')]
+sys.path[:0]=[str(ROOT/'src/edgeai_mission'), str(ROOT/'src/edgeai_runtime'), str(ROOT/'src/edgeai_mapping'),str(ROOT/'src/edgeai_navigation')]
 from edgeai_tasks.instruction_updates import merge_instruction
 from edgeai_tasks.mixed_rescue import MixedRescueUnits
 from edgeai_tasks.fleet_rescue import FleetRescueUnits
 
 
 class InstructionUpdates(unittest.TestCase):
-    def test_scoped_assignment_replaces_owned_work_and_keeps_completed_dependencies(self):
+    def test_target_selection_does_not_requeue_completed_rescues_or_navigation(self):
+        u=object.__new__(FleetRescueUnits)
+        u.c=dict(requested_target_ids=[1,2,100001],
+                instruction_options=dict(completed_target_ids=[1,100001]),
+                instruction_tasks={'100001':dict(operation='navigate',map_goal=dict(target_id=100001))})
+        u.completed={2:dict(success=True,target_id=2)};u.remaining={};u.skipped={}
+        node=NS(c=dict(goal_source='registry'),read_target_registry=Mock(return_value={}))
+        u.robots=('robot1',);u.children={'robot1':NS(node=node)};u.check_owner=Mock()
+        with patch('edgeai_tasks.fleet_rescue.select_goal') as select:
+            self.assertEqual(u.select_targets(),dict(target_ids=[]))
+            select.assert_not_called()
+        self.assertFalse(u.target_ready(1));self.assertFalse(u.target_ready(2))
+        u.c['instruction_tasks']['3']=dict(requires_success=['target_1','target_2'])
+        self.assertTrue(u.target_ready(3))
+
+    def test_live_update_keeps_completion_unless_target_explicitly_reassigned(self):
+        for changed in ([],[100001]):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
+                u=object.__new__(MixedRescueUnits)
+                u.directory=Path(directory);u.instruction_revision=1;u.robots=('robot1',)
+                u.c=dict(instruction_tasks={'100001':{}},
+                         instruction_options=dict(completed_target_ids=[100001]))
+                u.completed={};u.skipped={};u.remaining={};u.waiting_since={}
+                u.pending={};u.held_assignments={};u.cooperative_targets={};u.cooperative_ids=[]
+                u.children={'robot1':NS(node=NS(c={}))};u.event=Mock()
+                task=dict(id='target_100001',target_id=100001,kind='single',operation='navigate',
+                          robots=[],requires_success=[],map_goal=dict(target_id=100001,x=1.,y=2.))
+                prepared=dict(instruction_tasks={'100001':task},required_targets=[dict(id=100001,type='single')],
+                              instruction_registry={},instruction_options=dict(completed_target_ids=[100001]))
+                (u.directory/'task2b-live-update.json').write_text(json.dumps(dict(revision=2,
+                    tasks=[task],changed_target_ids=changed)))
+                with patch('edgeai_tasks.live_instructions.prepare_instruction',return_value=prepared):
+                    u.apply_live_instruction()
+                self.assertEqual(100001 in u.remaining,bool(changed))
+                self.assertEqual(100001 in u.completed_target_ids(),not changed)
+
+    def test_scoped_assignment_drops_completed_work_and_consumes_its_dependencies(self):
         previous=self.previous()
         previous[0]['required_robots']=['robot1']
-        previous.append(dict(id='target_2',target_id=2,kind='normal',operation='rescue',
+        previous[1]['requires_success']=['target_1']
+        previous.append(dict(id='target_2',target_id=2,kind='single',operation='rescue',
                              robots=[],requires_success=[],required_robots=['robot1']))
         plan=dict(action='assign',tasks=[dict(target_id=3,requires_success=[],required_robots=['robot1'])])
-        effective,delta=merge_instruction(plan,previous,{}, {1:'normal',2:'normal',3:'normal',10:'cooperative'},completed={1})
-        self.assertEqual({t['target_id'] for t in effective['tasks']},{1,3,10})
+        effective,delta=merge_instruction(plan,previous,{}, {1:'single',2:'single',3:'single',10:'cooperative'},completed={1})
+        self.assertEqual({t['target_id'] for t in effective['tasks']},{3,10})
+        self.assertEqual(next(t for t in effective['tasks'] if t['target_id']==10)['requires_success'],[])
         self.assertEqual(delta['replace_robots'],['robot1'])
 
     def test_stop_robot_removes_its_group_preserving_unrelated_tasks(self):
         effective,delta=merge_instruction(dict(action='cancel_robot',cancel_robots=['robot2'],tasks=[]),
-            self.previous(),{10:['robot2','robot3']},{1:'normal',10:'cooperative'},
+            self.previous(),{10:['robot2','robot3']},{1:'single',10:'cooperative'},
             robot_names=['robot1','robot2','robot3'])
         self.assertEqual([t['target_id'] for t in effective['tasks']],[1])
         self.assertEqual(effective['tasks'][0]['robots'],['robot1','robot3'])
         self.assertEqual(delta['cancel_robots'],['robot2'])
 
+    def test_explicit_new_assignment_can_repeat_a_completed_target(self):
+        plan=dict(tasks=[dict(target_id=1,requires_success=[],required_robots=['robot2'])])
+        effective,delta=merge_instruction(plan,self.previous(),{}, {1:'single',10:'cooperative'},completed={1})
+        repeated=next(t for t in effective['tasks'] if t['target_id']==1)
+        self.assertEqual(repeated['required_robots'],['robot2'])
+        self.assertEqual(delta['changed_target_ids'],[1])
+
     def test_cancel_prerequisite_also_cancels_its_unfinished_dependents(self):
         previous=self.previous();previous[1]['requires_success']=['target_1']
         effective,delta=merge_instruction(dict(action='cancel_target',cancel_targets=[1],tasks=[]),
-            previous,{}, {1:'normal',10:'cooperative'})
+            previous,{}, {1:'single',10:'cooperative'})
         self.assertEqual(effective['tasks'],[])
         self.assertEqual(delta['canceled_dependency_targets'],[10])
 
@@ -51,11 +96,11 @@ class InstructionUpdates(unittest.TestCase):
             u.cooperative_ids=[];u.cooperative_targets={}
             u.children={r:NS(node=NS(c={})) for r in u.robots}
             u._cancel=Mock();u.event=Mock();u.release=Mock(side_effect=lambda r:u.held_assignments.pop(r))
-            task=dict(id='target_100001',target_id=100001,kind='normal',operation='navigate',
+            task=dict(id='target_100001',target_id=100001,kind='single',operation='navigate',
                       robots=[],required_robots=['robot1'],requires_success=[])
             goal=dict(target_id=100001,x=1.,y=2.,yaw=0.)
             prepared=dict(instruction_tasks={'100001':dict(task,map_goal=goal)},
-                required_targets=[dict(id=100001,type='normal')],instruction_registry={})
+                required_targets=[dict(id=100001,type='single')],instruction_registry={})
             (u.directory/'task2b-live-update.json').write_text(json.dumps(dict(revision=2,
                 tasks=[task],changed_target_ids=[100001],replace_robots=['robot1'])))
             with patch('edgeai_tasks.live_instructions.prepare_instruction',return_value=prepared):
@@ -75,13 +120,13 @@ class InstructionUpdates(unittest.TestCase):
             self.assertEqual(json.loads((u.directory/'task2b-live-update-applied.json').read_text())['revision'],2)
 
     def previous(self):
-        return [dict(id='target_1',target_id=1,kind='normal',operation='rescue',robots=[],requires_success=[]),
+        return [dict(id='target_1',target_id=1,kind='single',operation='rescue',robots=[],requires_success=[]),
                 dict(id='target_10',target_id=10,kind='cooperative',operation='rescue',robots=[],requires_success=[])]
 
     def test_reinforcement_preserves_unrelated_work_and_incumbents(self):
         plan=dict(tasks=[dict(target_id=10,update='reinforce',required_robots=['robot3'],
                               additional_robots=1,requires_success=[])])
-        merged,delta=merge_instruction(plan,self.previous(),{10:['robot1','robot2']},{1:'normal',10:'cooperative'})
+        merged,delta=merge_instruction(plan,self.previous(),{10:['robot1','robot2']},{1:'single',10:'cooperative'})
         self.assertEqual(merged['tasks'][0]['target_id'],1)
         group=merged['tasks'][1]
         self.assertEqual(group['robot_count'],3)
@@ -89,15 +134,15 @@ class InstructionUpdates(unittest.TestCase):
         self.assertEqual(delta['reinforced_target_ids'],[10])
 
     def test_replace_and_target_cancellation_are_explicit(self):
-        merged,_=merge_instruction(dict(tasks=[],mode='replace'),self.previous(),{}, {1:'normal',10:'cooperative'})
+        merged,_=merge_instruction(dict(tasks=[],mode='replace'),self.previous(),{}, {1:'single',10:'cooperative'})
         self.assertEqual(merged['tasks'],[])
-        merged,_=merge_instruction(dict(tasks=[],cancel_targets=[10]),self.previous(),{}, {1:'normal',10:'cooperative'})
+        merged,_=merge_instruction(dict(tasks=[],cancel_targets=[10]),self.previous(),{}, {1:'single',10:'cooperative'})
         self.assertEqual([t['target_id'] for t in merged['tasks']],[1])
 
     def test_reinforcement_keeps_previous_completion_overrides(self):
         previous=self.previous();previous[1].update(robot_count=3,radius_m=.8,dwell_s=4.)
         merged,_=merge_instruction(dict(tasks=[dict(target_id=10,update='reinforce',requires_success=[])]),
-                                   previous,{}, {1:'normal',10:'cooperative'})
+                                   previous,{}, {1:'single',10:'cooperative'})
         group=merged['tasks'][1]
         self.assertEqual((group['robot_count'],group['radius_m'],group['dwell_s']),(4,.8,4.))
 

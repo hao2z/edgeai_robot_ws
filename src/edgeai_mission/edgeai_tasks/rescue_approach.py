@@ -22,9 +22,9 @@ def approach_goal(nominal,config,angle=0.,radius=None):
     radius=config['normal_offset_m'] if radius is None else radius
     center_x=nominal['x']+config['normal_offset_m']*math.cos(nominal['yaw'])
     center_y=nominal['y']+config['normal_offset_m']*math.sin(nominal['yaw'])
-    normal=nominal['yaw']+math.pi+angle
-    result=dict(nominal,x=center_x+radius*math.cos(normal),y=center_y+radius*math.sin(normal),
-                yaw=math.atan2(-math.sin(normal),-math.cos(normal)))
+    normal_yaw=nominal['yaw']+math.pi+angle
+    result=dict(nominal,x=center_x+radius*math.cos(normal_yaw),y=center_y+radius*math.sin(normal_yaw),
+                yaw=math.atan2(-math.sin(normal_yaw),-math.cos(normal_yaw)))
     result.update(approach_angle_rad=angle,approach_distance_m=radius)
     return result
 

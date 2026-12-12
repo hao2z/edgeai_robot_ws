@@ -44,6 +44,12 @@ class DepthObstacles(unittest.TestCase):
             for profile in ('rectangle',):
                 off = load_navigation(ROOT/'src/edgeai_navigation/config', controller, profile, False)
                 on = load_navigation(ROOT/'src/edgeai_navigation/config', controller, profile, True)
+                monitor = on['collision_monitor']['ros__parameters']
+                self.assertIn('depth', monitor['observation_sources'])
+                self.assertTrue(monitor['depth']['enabled'])
+                self.assertFalse(off['collision_monitor']['ros__parameters']['depth']['enabled'])
+                self.assertEqual(monitor['depth']['topic'], on['depth_obstacle_filter']['ros__parameters']['output_topic'])
+                monitor['depth']['enabled'] = False
                 local = on['local_costmap']['local_costmap']['ros__parameters']
                 self.assertLess(local['plugins'].index('static_layer'), local['plugins'].index('obstacle_layer'))
                 self.assertEqual(local['static_layer']['map_topic'], '/map')
@@ -70,6 +76,7 @@ class DepthObstacles(unittest.TestCase):
         self.assertEqual(local['depth_layer']['depth']['topic'], '/robot2/camera/obstacle_points')
         self.assertEqual(local['depth_layer']['depth_clear']['topic'], '/robot2/camera/obstacle_points')
         self.assertEqual(local['obstacle_layer']['scan']['topic'], '/robot2/scan')
+        self.assertEqual(config['collision_monitor']['ros__parameters']['depth']['topic'], 'camera/obstacle_points')
 
     def test_fleet_recovery_costmaps_share_static_map_and_keep_sensor_namespaces(self):
         for robot in ('robot1', 'robot2', 'robot3'):

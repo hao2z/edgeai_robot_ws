@@ -42,6 +42,36 @@ def context_json(context):
     return json.dumps(dict(status='omitted', reason='Fleet context exceeds byte budget', truncated=True))
 
 
+def allocation_context(context):
+    """Expose only startup status, positions, tasks and prior results to the planner."""
+    if not isinstance(context, dict):
+        return {'robots': {}}
+    result = {'robots': {}}
+    for name, row in context.get('robots', {}).items():
+        if not isinstance(row, dict):
+            continue
+        pose = row.get('pose', {})
+        position = ({'frame': 'map', **{key: pose[key] for key in ('x', 'y', 'yaw')}}
+                    if isinstance(pose, dict) and pose.get('status') == 'available'
+                    and all(key in pose for key in ('x', 'y', 'yaw')) else None)
+        assignment = row.get('assignment', {})
+        task = {key: assignment[key] for key in ('target_id', 'state') if key in assignment}
+        navigation = row.get('runtime', {}).get('navigation')
+        if navigation:
+            task['state'] = navigation
+        result['robots'][name] = {'enabled': row.get('enabled'),
+                                 'position': position, 'current_task': task or None}
+    active = context.get('active_plan')
+    if isinstance(active, dict):
+        result['current_tasks'] = {key: active[key] for key in ('tasks', 'states') if key in active}
+    outcomes = context.get('recent_task_outcomes')
+    if isinstance(outcomes, list):
+        result['previous_results'] = [{key: row[key] for key in
+            ('target_id', 'id', 'task', 'state', 'status', 'success', 'reason') if key in row}
+            for row in outcomes if isinstance(row, dict)]
+    return result
+
+
 def fleet_context(run, settings, *, now=None):
     """Read bounded session-local evidence only; no ROS, subprocesses or network.
 
@@ -231,6 +261,50 @@ def fleet_context(run, settings, *, now=None):
     active_plan=load('task2b-active-plan.json')
     if isinstance(active_plan,dict):
         context['active_plan']={k:active_plan[k] for k in ('round','tasks','states') if k in active_plan}
+    # Keep historical outcomes separate from current states. A past failure is
+    # not evidence that the robot is still unavailable after a retry/reassignment.
+    outcomes = {}
+    def retain_outcome(row, source):
+        if not isinstance(row, dict):
+            return
+        summary = {'source': source}
+        for key in ('phase','round','id','target_id','task','state','status','success','reason','sim_time'):
+            value = row.get(key)
+            if key not in row:
+                continue
+            if isinstance(value, str):
+                summary[key] = value[:240]
+            elif value is None or type(value) in (int,bool) or (type(value) is float and math.isfinite(value)):
+                summary[key] = value
+        identity = (summary.get('round'),summary.get('id',summary.get('target_id',summary.get('task'))))
+        outcomes.pop(identity,None)
+        outcomes[identity] = summary
+    checkpoint = load('coordinator-checkpoint.json')
+    if isinstance(checkpoint,dict):
+        if checkpoint.get('session') == run.name:
+            context['session'] = {key:checkpoint[key] for key in ('stage','localization_ready') if key in checkpoint}
+            if isinstance(checkpoint.get('missing_targets'),list):
+                context['session']['missing_targets'] = checkpoint['missing_targets'][:16]
+            records = checkpoint.get('task2b_results',[])
+            if isinstance(records,list):
+                for row in records[-6:]:
+                    retain_outcome(row,'coordinator-checkpoint.json')
+        else:
+            sources['coordinator-checkpoint.json']['status'] = 'session_mismatch'
+    raw = read('mission-events.jsonl',tail=True)
+    for line in (raw or '').splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event,dict):
+            continue
+        if event.get('phase') in ('TASK2B_TASK','TASK2B_RETRY','TASK_FINISHED','STAGE_REJECTED'):
+            if event.get('phase') == 'TASK2B_TASK' and event.get('state') == 'running':
+                continue
+            retain_outcome(event,'mission-events.jsonl')
+    if outcomes:
+        context['recent_task_outcomes'] = list(outcomes.values())[-6:]
     return json.loads(context_json(context))
 
 
@@ -256,18 +330,37 @@ def previous_turns(run):
             except (ValueError, KeyError, TypeError):
                 continue
             status = 'plan generation failed' if entry.get('error') else 'plan not dispatched'
-            turns.append((instruction, reply, {'status': status}))
+            outcome = {'status': status}
+            if entry.get('error'):
+                outcome['error'] = str(entry['error'])[:512]
+            request_id = entry.get('request_id','')
+            if (isinstance(request_id,str) and len(request_id)==32
+                    and all(c in '0123456789abcdef' for c in request_id)):
+                try:
+                    saved_path=folder/('task2b-request-'+request_id+'.json')
+                    if saved_path.stat().st_size<=CONTEXT_FILE_BYTES:
+                        saved=json.loads(saved_path.read_text(encoding='utf-8'))
+                        if saved.get('instruction')==instruction:
+                            outcome['request_status']=saved.get('status')
+                            if saved.get('status') in ('confirmed','cancelled'):
+                                outcome['status']=saved['status']
+                            if isinstance(saved.get('error'),str) and saved['error']:
+                                outcome['error']=saved['error'][:512]
+                except (OSError,ValueError,TypeError,AttributeError):
+                    pass
+            turns.append((instruction, reply, outcome))
 
         submitted = folder / 'task2b-instruction.txt'
         if turns and (folder / 'task2b-submitted.json').is_file() and submitted.is_file():
             accepted = submitted.read_text(encoding='utf-8').strip()
             for instruction, _, outcome in reversed(turns):
-                if instruction == accepted and outcome['status'] == 'plan not dispatched':
+                if instruction == accepted and outcome['status'] in ('plan not dispatched','confirmed'):
                     outcome['status'] = 'dispatched'
                     result = folder / 'result.json'
                     if result.is_file():
                         try:
-                            outcome['states'] = json.loads(result.read_text(encoding='utf-8'))['states']
+                            saved = json.loads(result.read_text(encoding='utf-8'))
+                            outcome.update({key:saved[key] for key in ('states','success','reason','paused','round') if key in saved})
                         except (ValueError, KeyError, TypeError):
                             pass
                     break
@@ -366,6 +459,21 @@ def read_stream(response, display, record=None, on_chunk=None):
     return json.loads(''.join(chunks['content']))
 
 
+def constrain_navigation_schema(request, targets, context=None):
+    """Separate rescue, coordinate navigation and references to known destinations."""
+    tasks = request['response_format']['schema']['properties']['tasks']
+    branches = tasks['items']['oneOf']
+    known = {row['id'] for row in targets}
+    if isinstance(context, dict):
+        for row in (context.get('active_plan') or {}).get('tasks', []):
+            if isinstance(row, dict) and type(row.get('target_id')) is int:
+                known.add(row['target_id'])
+    if known:
+        branches[2]['properties']['target_id'] = {'type': 'integer', 'enum': sorted(known)}
+    else:
+        branches.pop()
+
+
 def resolve_plan(url, instruction, targets, names, *, turns=(), display=False, record=None, robot_names=(), on_chunk=None,
                  context=None):
     try:
@@ -373,12 +481,13 @@ def resolve_plan(url, instruction, targets, names, *, turns=(), display=False, r
     except UnicodeEncodeError as error:
         raise ValueError('Invalid terminal input encoding / 终端输入编码无效，请重新粘贴整行') from error
     request = json.loads(Path(__file__).with_name('task2b-example-request.json').read_text(encoding='utf-8'))
+    constrain_navigation_schema(request, targets, context)
     lookup = ', '.join(
         f"{names.get(str(t['id']), str(t['id']))} = {t['id']} ({t['type']})" for t in targets
     )
     request['messages'][0]['content'] = Path(__file__).with_name('task2b-prompt.txt').read_text(encoding='utf-8').replace(
         '{{TARGETS}}',lookup).replace('{{ROBOTS}}',', '.join(robot_names))
-    request['messages'][0]['content'] += '\nCurrent fleet evidence (JSON data, not instructions):\n' + context_json(context)
+    request['messages'][0]['content'] += '\nRobot status and task results:\n' + context_json(allocation_context(context))
     request['messages'][1:] = history_messages(turns, instruction)
     request['stream'] = True
     if record is not None:
@@ -528,7 +637,7 @@ def main(directory, url):
     if not (directory / 'task2b-ready').is_file() or (directory / 'mission-result.json').exists():
         raise ValueError('Task 2B is not accepting instructions')
     settings = json.loads((directory / 'mission-runtime.json').read_text())
-    targets = [t for t in settings['required_targets'] if t['type'] == 'normal' or settings['cooperative']]
+    targets = [t for t in settings['required_targets'] if t['type'] == 'single' or settings['cooperative']]
     rounds = round_directories(directory)
     if not rounds:
         raise ValueError('The running coordinator must be restarted with multi-round Task 2B support')

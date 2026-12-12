@@ -125,7 +125,7 @@ def main():
         record('odom_stamp_s',m.header.stamp.sec+m.header.stamp.nanosec/1e9)
     subscriptions.append(node.create_subscription(Odometry,robot_topic('/odom'),odometry,qos_profile_sensor_data))
     subscriptions.append(node.create_subscription(String,robot_topic('/navigation_authority/state'),
-        lambda m:json_record('authority',m.data),QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)))
+        lambda m:json_record('authority',m.data),QoSProfile(depth=1)))
     subscriptions.append(node.create_subscription(String,robot_topic('/navigation/rpp_tracking'),
         lambda m:json_record('rpp_tracking',m.data),qos_profile_sensor_data))
     def follow_status(m):

@@ -10,7 +10,7 @@
     [string]$Distro = 'Ubuntu-24.04',
     [ValidateSet('simple', 'competition', 'midterm', 'rooms', 'obstacle_rooms')][string]$Arena = 'obstacle_rooms',
     # Leave empty to use the selected arena's manifest. Count 0 means infer from the list.
-    [ValidatePattern('^(?:[0-9]+:(?:normal|cooperative)(?:,[0-9]+:(?:normal|cooperative))*)$')][string]$Targets = '',
+    [ValidatePattern('^(?:[0-9]+:(?:single|cooperative)(?:,[0-9]+:(?:single|cooperative))*)$')][string]$Targets = '',
     [ValidateRange(0, 50)][int]$TargetCount = 0,
     # Task 2B opens an instruction window by default. A YAML plan runs without prompting.
     [string]$Task2BPlan = '',

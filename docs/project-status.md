@@ -18,7 +18,7 @@ Windows主任务入口改为`Start-Autonomous-Mission.ps1`；`Start-Simulation.p
 
 robot1在线建图并定位全部必需目标 → S1单机救援 → 冻结共享地图与目标 → 两机AMCL定位 → C1并发导航与共同停留。
 
-- 建图完成由协调行为树检查：已知栅格面积至少18 m²，位置在`edgeai_mission/config/mapping.yaml`。无有效前沿但面积不足时有界换位补图；换位期间探索器继续计算候选，发现可用前沿后交还导航。全部目标已定位后停止途中观察转圈。
+- 建图完成由协调行为树检查：已知栅格面积至少18 m²，位置在`edgeai_mapping/config/mapping.yaml`。无有效前沿但面积不足时有界换位补图；换位期间探索器继续计算候选，发现可用前沿后交还导航。全部目标已定位后停止途中观察转圈。
 - 前沿和普通点仅检查位置，输入朝向作为规划偏好。Lattice默认比较4个分散朝向，共享2秒预算，复用成功朝向；指定朝向和救援点保留固定朝向。仲裁器拆出请求适配与运动证据，继续负责唯一执行槽和确认取消。
 - C1两车均检查朝向，最小停车点间距0.70 m。候选预规划考虑对方停车车身；导航时双方全局/局部代价地图加入对方实时轮廓。AMCL扫描按同刻相对位置过滤对方，避障仍保留原始激光，深度障碍与其共同作用。
 - 疑似目标独立持续运行5 Hz，不依赖探索和搜寻心跳。保留RGB-D路径，增加不依赖颜色的深度几何候选与可选激光位置支持，记录筛选拒绝原因；实际发现率仍需新轮次验证。
@@ -58,7 +58,7 @@ bash edgeai.sh navigation
 | 调整内容 | 入口 |
 |---|---|
 | 协调流程、任务单位树 | `src/edgeai_mission/config/integrated.xml`、`tasks/*.xml` |
-| 18 m²门槛、补图次数 | `src/edgeai_mission/config/mapping.yaml` |
+| 18 m²门槛、补图次数 | `src/edgeai_mapping/config/mapping.yaml` |
 | 前沿提取、过滤、观察 | `src/edgeai_exploration/config/frontier_exploration.yaml` |
 | 多朝向模式、数量、预算 | `src/edgeai_navigation/config/smac_lattice.yaml` |
 | RPP/Shim与公共速度边界 | `rpp_controller.yaml`、`nav2_common.yaml`（navigation/config） |

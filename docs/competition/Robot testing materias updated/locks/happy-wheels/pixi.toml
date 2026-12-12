@@ -1,0 +1,34 @@
+[workspace]
+name = "student-robot"
+channels = ["https://prefix.dev/conda-forge", "https://prefix.dev/robostack-jazzy"]
+platforms = ["linux-64"]
+
+[dependencies]
+python = "3.12.*"
+pip = "*"
+setuptools = "*"
+wheel = "*"
+ros-jazzy-ros2cli = "*"
+ros-jazzy-ros2topic = "*"
+ros-jazzy-ros2pkg = "*"
+ros-jazzy-ros2run = "*"
+ros-jazzy-rclpy = "*"
+ros-jazzy-rmw-cyclonedds-cpp = "*"
+ros-jazzy-nav-msgs = "*"
+ros-jazzy-sensor-msgs = "*"
+ros-jazzy-geometry-msgs = "*"
+ros-jazzy-slam-toolbox = "==2.8.3"
+ros-jazzy-navigation2 = "==1.3.10"
+ros-jazzy-tf2-tools = ">=0.36.18,<0.37"
+ros-jazzy-ros2node = ">=0.32.7,<0.33"
+ros-jazzy-ros2launch = ">=0.26.10,<0.27"
+networkx = ">=3.7,<4"
+ros-jazzy-ros2param = ">=0.32.7,<0.33"
+ros-jazzy-ros2service = ">=0.32.7,<0.33"
+ros-jazzy-ros2lifecycle = ">=0.32.7,<0.33"
+ros-jazzy-ros2action = ">=0.32.7,<0.33"
+ros-jazzy-nav2-bringup = "==1.3.10"
+
+[activation.env]
+ROS_DOMAIN_ID = "2"
+RMW_IMPLEMENTATION = "rmw_cyclonedds_cpp"
