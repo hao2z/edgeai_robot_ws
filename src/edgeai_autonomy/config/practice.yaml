@@ -1,4 +1,4 @@
-# Development fixture ONLY. Official marker and rescue geometry are still TBD.
+# Legacy development fixture; midterm.yaml contains the separate midterm profile.
 marker_dictionary: DICT_4X4_50
 marker_size_m: 0.24
 normal_marker_ids: [23]

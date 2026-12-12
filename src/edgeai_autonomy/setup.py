@@ -15,6 +15,10 @@ setup(
         'drive_odometry = edgeai_autonomy.drive_odometry:main',
         'velocity_guard = edgeai_autonomy.guard:main',
         'mission = edgeai_autonomy.mission:main',
+        'task1 = edgeai_autonomy.task1:main',
+        'midterm = edgeai_autonomy.midterm:main',
+        'midterm_rescue = edgeai_autonomy.midterm_rescue:main',
+        'simulation_clock = edgeai_autonomy.simulation_clock:main',
         'demo = edgeai_autonomy.demo:main',
     ]},
 )

@@ -34,7 +34,7 @@ The script resolves the workspace relative to its own location, activates Pixi, 
 
 The launch file loads `edgeai_robot_real.urdf.xacro`, starts the world in `worlds/empty.sdf`, spawns `edgeai_robot_real`, and starts the ROS–Gazebo bridge and robot transforms. The old simple model and its launch script have been removed; `start_sim.sh` is the current entry point.
 
-The single-robot autonomy package below uses live SLAM for localization and Nav2 for navigation. Restarting into AMCL on a saved map is not implemented. This team repository is forked from `dongjw-hit/edgeai_robot_ws`.
+The single-robot autonomy package below uses live SLAM for localization and Nav2 for navigation. The separate midterm Part 2 runner uses AMCL on a prepared map for two independently namespaced robots. This team repository is forked from `dongjw-hit/edgeai_robot_ws`.
 
 ## ROS commands in another terminal
 
@@ -147,3 +147,11 @@ src/edgeai_robot_description/
 用户提供的 `competition_rooms.sdf` 已通过左上房间自主救援的 8 项验收：从空白地图探索、绕行进房、识别室内目标并连续停留 3 秒；独立真值检查无障碍重叠。探索通行间距为 0.40 m，整圈旋转观察间距为 0.60 m。运行 `./scripts/run_autonomy_demo.sh --scenario rooms --gui`，详见 [房间场景实测记录](docs/competition_rooms_review_zh.md)。两个 0.75 m 入口仍未完成通行验收。原 SDF 保持不变，练习标记只加在测试副本中。
 
 运行 `./scripts/run_autonomy_demo.sh --gui`，可启动未知地图探索、ArUco 视觉定位、Nav2 导航和普通救援连续停留演示。`--scenario east` 可换一个目标安装位置，`--scenario behind` 验证初始被障碍物遮挡的背面目标和自主绕行。任务不读取 Gazebo 真值；独立测试器在执行后核对定位、障碍间距和救援结果。所有标记/救援参数均为练习参数，详见 [中文自主闭环说明](docs/autonomy_closed_loop_zh.md)。
+
+## Midterm demonstration (in validation)
+
+See [中文中期运行说明](docs/midterm_zh.md) for the new arena, fresh-mapping Part 1, two-robot Part 2, evidence files, and validation limitations. Run `./scripts/run_midterm.sh --part all --gui` after building. This runner is separate from the original practice demo; passing unit tests alone does not establish midterm acceptance.
+
+## Task 1 development
+
+Run `./scripts/run_task1.sh` for one-robot exploration from an empty map (GUI on, requested 2x simulation). It continues beyond the first confirmed targets and exports a versioned map/target handover. See [Task 1 中文说明](docs/task1_zh.md) for completion criteria, marker configuration and validation limits.

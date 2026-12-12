@@ -1,0 +1,48 @@
+# Task 1 development marker catalogue; replace ID/type assignments with final official catalogue.
+# No target coordinates or prebuilt map.
+marker_dictionary: DICT_4X4_50
+marker_size_m: 0.16
+normal_marker_ids: [1]
+cooperative_marker_ids: [2]
+required_marker_ids: []
+exploration_completion: reachable_viewpoints_exhausted
+task_mode: mapping_only
+optical_frame: camera_optical_frame
+min_observations: 3
+max_reprojection_error_px: 2.0
+exploration_min_goals: 1
+exploration_max_goals: 80
+# 0.381 m encloses the padded chassis through a full turn around the axle.
+global_planner_radius_m: 0.39
+exploration_clearance_m: 0.40
+# Padded turning radius (~0.381 m) plus one 0.05 m map cell, rounded up.
+observation_clearance_m: 0.45
+# Final draft pressure-test value. Use --budget 1200 for long practice runs.
+mission_timeout_sim_seconds: 360.0
+# Supplement camera scans according to newly visible mapped surfaces, not distance alone.
+surface_visibility_range_m: 4.0
+completion_recheck_seconds: 3.0
+require_survey_camera_progress: true
+initial_observation_required: false
+navigation_timeout_sim_seconds: 45.0
+failed_goal_cooldown_sim_seconds: 120.0
+max_consecutive_navigation_failures: 3
+guard_stall_sim_seconds: 6.0
+escape_max_sim_seconds: 4.0
+turn_staging_clearance_m: 0.44
+# Midterm simulator only; a physical camera needs matching mounting/calibration.
+simulation_camera_upward_pitch_deg: 15.0
+# Keep 640x480 for marker detail; avoid 30 Hz RGB+depth readback per robot.
+simulation_camera_rate_hz: 15.0
+camera_aware_observation: true
+observation_settle_seconds: 3.0
+cruise_speed_mps: 0.15
+turn_speed_radps: 0.40
+
+# Longer known-free segments reduce repeated braking and alignment.
+navigation_segment_length_m: 1.4
+approach_velocity_scaling_dist_m: 0.25
+min_approach_speed_mps: 0.05
+
+# Track turns more closely to avoid cutting into planner inflation.
+controller_lookahead_m: 0.25

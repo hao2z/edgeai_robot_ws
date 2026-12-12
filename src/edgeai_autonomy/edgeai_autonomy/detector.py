@@ -40,16 +40,21 @@ class Detector(Node):
         self.observations = {}
         self.hints = {}
         self.last_processed = -1.0
+        self.last_processed_image_stamp = None
+        self.processed_frames = 0
         self.last_debug = -10.0
         self.rejected, self.detected = 0, 0
         self.targets = self.create_publisher(String, '/autonomy/targets',
                                              QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.hint_publisher = self.create_publisher(String, '/autonomy/observation_hints',
                                              QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.status_publisher = self.create_publisher(String, '/autonomy/perception_status',
+                                             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_subscription(CameraInfo, '/camera/camera_info', self.on_info, qos_profile_sensor_data)
         self.create_subscription(Image, '/camera/depth_image', lambda msg: self.depth.append(msg), qos_profile_sensor_data)
         self.create_subscription(Image, '/camera/image', self.on_image, qos_profile_sensor_data)
         self.create_timer(1.0, self.publish)
+        self.create_timer(1.0, self.publish_status)
 
     def on_info(self, msg):
         self.info = msg
@@ -68,10 +73,13 @@ class Detector(Node):
         rgb = np.ndarray((image.height, image.width, 3), np.uint8,
                          buffer=image.data, strides=(image.step, 3, 1)).copy()
         if stamp-self.last_debug > 2:
-            cv2.imwrite(str(self.output/'camera_latest.png'), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
             cv2.imwrite(str(self.output/f'camera_{int(stamp):04d}.png'), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
             self.last_debug = stamp
         corners, ids, _ = self.detector.detectMarkers(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+        # A marker-free image still verifies camera processing during a survey.
+        # Keep this separate from the throttle timestamp and marker/TF results.
+        self.last_processed_image_stamp = stamp
+        self.processed_frames += 1
         if ids is None:
             return
         self.detected += len(ids)
@@ -87,7 +95,7 @@ class Detector(Node):
         distortion = np.array(self.info.d)
         for points, marker in zip(corners, ids.flatten()):
             marker = int(marker)
-            if marker not in self.config['normal_marker_ids']:
+            if marker not in self.config['normal_marker_ids'] + self.config.get('cooperative_marker_ids', []):
                 continue
             points = points.reshape(4, 2)
             min_side = min(np.linalg.norm(points[(i+1)%4]-points[i]) for i in range(4))
@@ -139,9 +147,19 @@ class Detector(Node):
                 continue
             history.append({'position': position.tolist(), 'normal': normal.tolist(),
                             'quaternion': Rotation.from_matrix(map_marker[:3, :3]).as_quat().tolist(),
-                            'stamp': stamp, 'reprojection_error_px': error, 'depth_error_m': depth_error})
+                            'stamp': stamp, 'reprojection_error_px': error, 'depth_error_m': depth_error,
+                            'relative_position': tvec.flatten().tolist(),
+                            'relative_frame': self.config['optical_frame']})
+            with (self.output/'detections.jsonl').open('a') as log:
+                log.write(json.dumps({'id': marker, 'type': 'normal' if marker in self.config['normal_marker_ids'] else 'cooperative',
+                                      **history[-1]})+'\n')
             cv2.imwrite(str(self.output/f'marker_{marker}.png'), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
         self.publish()
+
+    def publish_status(self):
+        self.status_publisher.publish(String(data=json.dumps({
+            'last_processed_image_stamp': self.last_processed_image_stamp,
+            'processed_frames': self.processed_frames})))
 
     def publish(self):
         targets = []
@@ -151,11 +169,13 @@ class Detector(Node):
             position = np.median([h['position'] for h in history], axis=0)
             normal = np.mean([h['normal'] for h in history], axis=0)
             normal /= np.linalg.norm(normal)
-            targets.append({'id': marker, 'type': 'normal', 'frame_id': 'map',
+            targets.append({'id': marker, 'type': 'normal' if marker in self.config['normal_marker_ids'] else 'cooperative', 'frame_id': 'map',
                             'position': position.tolist(), 'normal': normal.tolist(),
                             'quaternion_xyzw': history[-1]['quaternion'], 'observations': len(history),
                             'position_std_m': np.std([h['position'] for h in history], axis=0).tolist(),
-                            'last_seen_sim_time': history[-1]['stamp']})
+                            'last_seen_sim_time': history[-1]['stamp'],
+                            'relative_position': history[-1]['relative_position'],
+                            'relative_frame': history[-1]['relative_frame']})
         self.targets.publish(String(data=json.dumps(targets)))
         self.hint_publisher.publish(String(data=json.dumps(list(self.hints.values()))))
         (self.output/'perception.json').write_text(json.dumps({'targets': targets, 'raw_detections': self.detected,

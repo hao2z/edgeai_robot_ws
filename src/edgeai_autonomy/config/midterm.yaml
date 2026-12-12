@@ -1,0 +1,32 @@
+# Midterm Part 1: no target coordinates or prebuilt map.
+marker_dictionary: DICT_4X4_50
+marker_size_m: 0.16
+normal_marker_ids: [1]
+cooperative_marker_ids: [2]
+required_marker_ids: [1, 2]
+task_mode: mapping_only
+optical_frame: camera_optical_frame
+min_observations: 3
+max_reprojection_error_px: 2.0
+exploration_min_goals: 1
+exploration_max_goals: 50
+exploration_clearance_m: 0.32
+observation_clearance_m: 0.60
+mission_timeout_sim_seconds: 780.0
+initial_observation_required: false
+navigation_timeout_sim_seconds: 45.0
+failed_goal_cooldown_sim_seconds: 120.0
+max_consecutive_navigation_failures: 3
+guard_stall_sim_seconds: 6.0
+escape_max_sim_seconds: 4.0
+turn_staging_clearance_m: 0.44
+# Midterm simulator only; a physical camera needs matching mounting/calibration.
+simulation_camera_upward_pitch_deg: 15.0
+# Keep 640x480 for marker detail; avoid 30 Hz RGB+depth readback per robot.
+simulation_camera_rate_hz: 15.0
+camera_aware_observation: true
+observation_settle_seconds: 3.0
+cruise_speed_mps: 0.12
+turn_speed_radps: 0.35
+part2_cruise_speed_mps: 0.15
+part2_turn_speed_radps: 0.40

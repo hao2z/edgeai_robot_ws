@@ -44,9 +44,9 @@ def chassis_odometry(raw):
 class DriveOdometry(Node):
     def __init__(self):
         super().__init__('drive_odometry')
-        self.publisher = self.create_publisher(Odometry, '/odom', 10)
+        self.publisher = self.create_publisher(Odometry, 'odom', 10)
         self.broadcaster = TransformBroadcaster(self)
-        self.create_subscription(Odometry, '/odom_raw', self.receive, qos_profile_sensor_data)
+        self.create_subscription(Odometry, 'odom_raw', self.receive, qos_profile_sensor_data)
 
     def receive(self, raw):
         msg = chassis_odometry(raw)

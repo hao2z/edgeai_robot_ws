@@ -7,8 +7,8 @@ import math
 from pathlib import Path
 import yaml
 import json
+import numpy as np
 from edgeai_autonomy.drive_odometry import AXLE_OFFSET_X
-from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Twist
 from sensor_msgs.msg import LaserScan
 from edgeai_autonomy.guard import Guard
@@ -34,8 +34,9 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(state.blocked)
 
     def test_transit_and_observation_have_separate_safety_margins(self):
-        config = yaml.safe_load((Path(get_package_share_directory('edgeai_autonomy'))/'config/nav2.yaml').read_text())
-        practice = yaml.safe_load((Path(get_package_share_directory('edgeai_autonomy'))/'config/practice.yaml').read_text())
+        config_dir = Path(__file__).resolve().parents[1]/'src/edgeai_autonomy/config'
+        config = yaml.safe_load((config_dir/'nav2.yaml').read_text())
+        practice = yaml.safe_load((config_dir/'practice.yaml').read_text())
         guard_radius = math.hypot(max(Guard.STOP_FRONT, Guard.STOP_REAR), Guard.STOP_HALF_WIDTH)
         goal_tolerance = config['controller_server']['ros__parameters']['general_goal_checker']['xy_goal_tolerance']
         exploration_clearance = inspect.signature(frontier_goals).parameters['clearance'].default
@@ -79,12 +80,75 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(state.status.publish.call_args.args[0].data,'stale_input')
 
     @patch('edgeai_autonomy.guard.time.monotonic',return_value=10.)
+    def test_missing_peer_data_and_peer_intrusion_stop_fleet_robot(self, clock):
+        state=self.state();state.require_peer_scan=True;state.peer_at=0.
+        Guard.tick(state)
+        self.assertEqual(state.publisher.publish.call_args.args[0].linear.x,0.)
+        state.peer_at=10.;state.peer_blocked=True
+        Guard.tick(state)
+        self.assertEqual(state.publisher.publish.call_args.args[0].linear.x,0.)
+        state.peer_blocked=False
+        Guard.tick(state)
+        self.assertEqual(state.publisher.publish.call_args.args[0].linear.x,.15)
+
+    @patch('edgeai_autonomy.guard.time.monotonic',return_value=10.)
     def test_obstacle_overrides_fresh_navigation(self, clock):
         state=self.state();state.blocked=True;Guard.tick(state)
         output=state.publisher.publish.call_args.args[0]
         self.assertEqual(output.linear.x,0.)
         self.assertEqual(output.angular.z,0.)
         self.assertEqual(state.status.publish.call_args.args[0].data,'footprint_obstacle')
+
+    @patch('edgeai_autonomy.guard.time.monotonic',return_value=10.)
+    def test_predictive_guard_allows_only_safe_requested_escape(self, clock):
+        state=self.state()
+        state.predictive_guard=True;state.scan_valid=True
+        state.lidar_points=np.array([[-.23145,-.194]])
+        state.peer_points=np.empty((0,2));state.blocked=True
+        state.raw.linear.x=0.;state.raw.angular.z=.06
+        Guard.tick(state)
+        self.assertEqual(state.publisher.publish.call_args.args[0].angular.z,0.)
+        self.assertEqual(state.status.publish.call_args.args[0].data,'predicted_collision')
+        state.raw.linear.x=.05;state.raw.angular.z=0.
+        Guard.tick(state)
+        self.assertEqual(state.publisher.publish.call_args.args[0].linear.x,.05)
+        state.scan_at=9.5
+        Guard.tick(state)
+        self.assertEqual(state.publisher.publish.call_args.args[0].linear.x,0.)
+        self.assertEqual(state.status.publish.call_args.args[0].data,'stale_input')
+
+    @patch('edgeai_autonomy.guard.time.monotonic',return_value=10.)
+    def test_nonfinite_command_is_not_converted_to_motion(self, clock):
+        state=self.state();state.raw.linear.x=float('nan')
+        Guard.tick(state)
+        self.assertEqual(state.publisher.publish.call_args.args[0].linear.x,0.)
+
+    @patch('edgeai_autonomy.guard.time.monotonic',return_value=10.)
+    def test_peer_in_motion_path_stops_then_resumes(self, clock):
+        state=self.state();state.predictive_guard=True;state.scan_valid=True
+        state.require_peer_scan=True;state.peer_at=10.
+        state.lidar_points=np.array([[2.,0.]])
+        state.peer_points=np.array([[.33,0.]])
+        state.raw.linear.x=.1;state.raw.angular.z=0.
+        Guard.tick(state)
+        self.assertEqual(state.publisher.publish.call_args.args[0].linear.x,0.)
+        self.assertEqual(state.status.publish.call_args.args[0].data,'peer_wait')
+        state.peer_points=np.empty((0,2))
+        Guard.tick(state)
+        self.assertEqual(state.publisher.publish.call_args.args[0].linear.x,.1)
+        state.peer_at=0.
+        Guard.tick(state)
+        self.assertEqual(state.publisher.publish.call_args.args[0].linear.x,0.)
+
+    @patch('edgeai_autonomy.guard.time.monotonic',return_value=10.)
+    def test_accelerated_scan_age_is_checked_in_simulation_time(self, clock):
+        state=self.state();state.predictive_guard=True;state.scan_valid=True
+        state.lidar_points=np.array([[2.,0.]]);state.peer_points=np.empty((0,2))
+        state.scan_sim_stamp=20.
+        state.get_clock=lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=20_500_000_000))
+        Guard.tick(state)
+        self.assertEqual(state.publisher.publish.call_args.args[0].linear.x,0.)
+        self.assertEqual(state.status.publish.call_args.args[0].data,'stale_input')
 
 
 if __name__=='__main__':unittest.main()

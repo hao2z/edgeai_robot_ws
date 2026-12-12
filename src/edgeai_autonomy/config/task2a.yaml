@@ -1,0 +1,63 @@
+# Midterm Part 1: no target coordinates or prebuilt map.
+marker_dictionary: DICT_4X4_50
+marker_size_m: 0.16
+normal_marker_ids: [1]
+cooperative_marker_ids: [2]
+required_marker_ids: [1, 2]
+task_mode: mapping_only
+optical_frame: camera_optical_frame
+min_observations: 3
+max_reprojection_error_px: 2.0
+exploration_min_goals: 1
+exploration_max_goals: 50
+exploration_clearance_m: 0.32
+observation_clearance_m: 0.60
+mission_timeout_sim_seconds: 780.0
+initial_observation_required: false
+navigation_timeout_sim_seconds: 45.0
+failed_goal_cooldown_sim_seconds: 120.0
+max_consecutive_navigation_failures: 3
+guard_stall_sim_seconds: 6.0
+escape_max_sim_seconds: 4.0
+turn_staging_clearance_m: 0.44
+# Midterm simulator only; a physical camera needs matching mounting/calibration.
+simulation_camera_upward_pitch_deg: 15.0
+# Keep 640x480 for marker detail; avoid 30 Hz RGB+depth readback per robot.
+simulation_camera_rate_hz: 15.0
+camera_aware_observation: true
+observation_settle_seconds: 3.0
+cruise_speed_mps: 0.12
+turn_speed_radps: 0.35
+part2_cruise_speed_mps: 0.15
+part2_turn_speed_radps: 0.40
+
+# Task 2A DEVELOPMENT parameters: official geometry, dwell and time are TBD.
+task_timeout_sim_seconds: 900.0
+task_timeout_wall_seconds: 900.0
+max_target_attempts: 2
+first_departure_robot: 2
+departure_delay_sim_seconds: 5.0
+initial_departure_distance_m: 0.85
+second_departure_distance_m: 0.25
+# Routing radius follows the existing rescue stack; full rectangular swept guard remains active.
+global_planner_radius_m: 0.32
+planning_clearance_m: 0.39
+controller_lookahead_m: 0.25
+zones:
+  normal:
+    normal_offset_m: 0.5
+    lateral_offsets_m: [0.0]
+    radius_m: 0.25
+  cooperative:
+    normal_offset_m: 0.6
+    lateral_offsets_m: [-0.30, 0.30]
+    radius_m: 0.25
+dwell_seconds:
+  normal: 5.0
+  cooperative: 5.0
+
+# Explicit simulator fixture setup, not navigation target coordinates.
+# Both initial footprints are inside the actual Task1 known-free map.
+development_spawn_poses_world:
+  - [0.55, 0.7, 1.5707963267948966]
+  - [1.1, 0.5, 1.5707963267948966]

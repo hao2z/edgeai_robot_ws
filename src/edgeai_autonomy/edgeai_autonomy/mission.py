@@ -15,13 +15,24 @@ from rclpy.duration import Duration
 from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
+from sensor_msgs.msg import CameraInfo
 from nav2_msgs.action import NavigateToPose, Spin
 from lifecycle_msgs.srv import GetState
 from std_msgs.msg import Empty, String
 from tf2_ros import Buffer, TransformListener, TransformException
 import yaml
-from .drive_odometry import axle_goal
-from .geometry import frontier_goals, observation_goals, coverage_goals, clearance_at, rescue_goal, yaw
+from .drive_odometry import AXLE_OFFSET_X, axle_goal
+from .diagnostics import feedback_logger
+from .geometry import planning_escape, prefer_turn_space, committed_goal, frontier_goals, observation_goals, coverage_goals, clearance_at, rescue_goal, yaw, matrix
+from .task1_artifacts import export_handover
+from .stage1 import StageOne, StageEnded, stamp
+from .viewpoints import camera_observation_goals, marker_framing
+
+
+def fresh_hints(node):
+    confirmed = {t['id'] for t in node.targets}
+    return [h for h in node.hints if h['id'] not in confirmed and
+            0 <= node.now()-h['last_seen_sim_time'] < 120]
 
 
 class Mission(Node):
@@ -34,9 +45,11 @@ class Mission(Node):
         self.output = Path(self.get_parameter('output').value)
         self.output.mkdir(parents=True, exist_ok=True)
         self.tf, self.grid, self.targets, self.odom = Buffer(), None, [], None
+        self.pending_goal = self.action_result = self.cancel_request = self.action_name = None
+        self.stage = StageOne(self) if self.config.get('stage1') else None
         self.listener = TransformListener(self.tf, self)
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.create_subscription(OccupancyGrid, '/map', lambda msg: setattr(self, 'grid', msg), qos)
+        self.create_subscription(OccupancyGrid, '/map', self.on_grid, qos)
         self.create_subscription(String, '/autonomy/targets', self.on_targets, qos)
         self.hints = []
         self.create_subscription(String, '/autonomy/observation_hints',
@@ -50,14 +63,50 @@ class Mission(Node):
         self.goal_handle = None
         self.state = 'starting'
         self.history, self.trajectory, self.visited = [], [], []
+        self.observation_visited = []
+        self.surveyed = []
+        self.surveyed_axle = []
+        self.perception_status = {}
+        self.create_subscription(String, '/autonomy/perception_status',
+            lambda msg: setattr(self, 'perception_status', json.loads(msg.data)), qos)
+        self.camera_info = None
+        self.create_subscription(CameraInfo, '/camera/camera_info',
+            lambda msg: setattr(self, 'camera_info', msg), qos_profile_sensor_data)
+        self.failed_goals = []
+        self.consecutive_failures = 0
+        self.last_action_result = {}
         self.start_time = None
         self.last_sample = -1.0
         self.nav_successes = 0
         self.observation_successes = 0
+        self.guard_detail, self.guard_received = {}, 0.
+        self.create_subscription(String, '/autonomy/guard_detail', self.on_guard, 10)
+
+    def on_guard(self, msg):
+        self.guard_detail = json.loads(msg.data)
+        self.guard_received = time.monotonic()
+
+    def on_grid(self, msg):
+        if self.stage:
+            if not self.stage.receiving() or not self.stage.clock.start <= stamp(msg) <= self.now()+1e-8:
+                return
+            if self.stage.pending:
+                self.stage.record_progress()
+            if self.grid is not None and stamp(msg) < stamp(self.grid):
+                return
+        self.grid = msg
 
     def on_targets(self, msg):
+        if self.stage and not self.stage.receiving():
+            return
         previous = {target['id'] for target in self.targets}
-        self.targets = json.loads(msg.data)
+        targets = json.loads(msg.data)
+        if self.stage and any(not self.stage.clock.start <= row['last_seen_sim_time'] <= self.now()+1e-8
+                              for row in targets):
+            return
+        if self.stage:
+            self.stage.record_progress()
+        self.targets = targets
         for target in self.targets:
             if target['id'] not in previous:
                 self.transition('target_confirmed', target_id=target['id'],
@@ -70,7 +119,8 @@ class Mission(Node):
         try:
             sample = self.tf.lookup_transform('map', 'base_footprint', Time())
             tr, stamp = sample.transform, sample.header.stamp
-            if self.now()-(stamp.sec+stamp.nanosec*1e-9) > 1.0:
+            self.pose_stamp = stamp.sec+stamp.nanosec*1e-9
+            if self.now()-self.pose_stamp > 1.0:
                 return None
             return tr.translation.x, tr.translation.y, yaw(tr.rotation)
         except TransformException:
@@ -78,9 +128,13 @@ class Mission(Node):
 
     def tick(self):
         rclpy.spin_once(self, timeout_sec=0.025)
+        if self.stage:
+            self.stage.check()
         self.heartbeat.publish(Empty())
         now = self.now()
         position = self.position()
+        if self.stage:
+            self.stage.sample(position)
         if position and now-self.last_sample > 0.1:
             self.trajectory.append([now, *position])
             self.last_sample = now
@@ -99,6 +153,8 @@ class Mission(Node):
         self.state = state
         event = {'state': state, 'sim_time': self.now(), 'robot_id': 'robot_1',
                  'robot_pose_map': self.position(), **data}
+        if getattr(self, 'stage', None) and self.stage.clock.start is not None:
+            event['stage_s'] = (self.stage.cutoff if self.stage.reason else self.now()) - self.stage.clock.start
         self.history.append(event)
         self.events.publish(String(data=json.dumps(event)))
         with open(self.output/'events.jsonl', 'a') as file:
@@ -106,34 +162,62 @@ class Mission(Node):
         self.get_logger().info(json.dumps(event))
 
     def action(self, client, goal, timeout_sim=90):
+        self.last_action_result = {'reason': 'pending'}
         self.wait(lambda: client.server_is_ready(), 90, 'Nav2 action server')
-        future = client.send_goal_async(goal)
+        self.action_name = 'navigate_to_pose' if isinstance(goal, NavigateToPose.Goal) else 'spin'
+        self.action_result = self.cancel_request = None
+        self.pending_goal = future = client.send_goal_async(goal, feedback_callback=feedback_logger(self, self.output, type(goal).__name__))
         self.wait(future.done, 10, 'goal acceptance')
         self.goal_handle = future.result()
+        self.pending_goal = None
         if not self.goal_handle.accepted:
+            self.last_action_result = {'reason': 'goal_rejected', 'accepted': False}
             self.goal_handle = None
             return False
-        result = self.goal_handle.get_result_async()
+        self.action_result = result = self.goal_handle.get_result_async()
         start, deadline = self.now(), time.monotonic()+max(120, timeout_sim*5)
+        stalled_since, stalled_pose = None, None
         while not result.done():
             self.tick()
-            if self.now()-start > timeout_sim or time.monotonic() > deadline:
-                cancel = self.goal_handle.cancel_goal_async()
+            detail = self.guard_detail
+            blocked = (time.monotonic()-self.guard_received < 1.5 and
+                       detail.get('reason') in ('predicted_collision', 'footprint_obstacle'))
+            pose = self.position()
+            moved = (pose is None or stalled_pose is None or math.dist(pose[:2], stalled_pose[:2]) > .02
+                     or abs(math.atan2(math.sin(pose[2]-stalled_pose[2]), math.cos(pose[2]-stalled_pose[2]))) > .05)
+            if not blocked or moved:
+                stalled_since, stalled_pose = (self.now(), pose) if blocked else (None, None)
+            stall_limit = self.config.get('guard_stall_sim_seconds', 0.)
+            guard_stalled = bool(stall_limit and stalled_since is not None and self.now()-stalled_since >= stall_limit)
+            if guard_stalled or self.now()-start > timeout_sim or time.monotonic() > deadline:
+                self.cancel_request = cancel = self.goal_handle.cancel_goal_async()
                 self.wait(cancel.done, 10, 'goal cancellation')
                 self.wait(result.done, 15, 'cancelled goal result')
                 self.goal_handle = None
                 self.stop.publish(Twist())
+                self.last_action_result = {'reason': 'guard_stalled' if guard_stalled else 'timeout', 'accepted': True,
+                                           'elapsed_sim_seconds': self.now()-start,
+                                           'cancelled_status': result.result().status,
+                                           'escape_v_w': detail.get('escape_v_w') if guard_stalled else None}
+                if guard_stalled:
+                    self.transition('guard_stalled', guard_detail=detail)
                 return False
         value = result.result()
         self.goal_handle = None
         self.stop.publish(Twist())
+        self.last_action_result = {'reason': 'action_result', 'accepted': True,
+                                   'status': value.status,
+                                   'error_code': getattr(value.result, 'error_code', None),
+                                   'error_msg': getattr(value.result, 'error_msg', '')}
         return value.status == 4
 
     def scan(self, radians=2*math.pi, required=True):
         grid = self.grid
+        pose = self.position()
+        spin_center = axle_goal(*pose) if pose is not None else None
         clearance = clearance_at(np.array(grid.data).reshape(grid.info.height, grid.info.width),
                                  grid.info.resolution,
-                                 (grid.info.origin.position.x, grid.info.origin.position.y), self.position())
+                                 (grid.info.origin.position.x, grid.info.origin.position.y), spin_center)
         if clearance < self.config['observation_clearance_m']:
             self.transition('observation_deferred', clearance_m=clearance,
                             reason='Continue mapping in transit; insufficient space for a full spin')
@@ -141,12 +225,29 @@ class Mission(Node):
         goal = Spin.Goal()
         goal.target_yaw = radians
         goal.time_allowance = Duration(seconds=65).to_msg()
+        camera_required = self.config.get('require_survey_camera_progress', False)
+        camera_frames_before = getattr(self, 'perception_status', {}).get('processed_frames', 0)
+        scan_started = self.now() if camera_required else None
         self.transition('scanning', radians=radians)
         succeeded = self.action(self.spin_action, goal, timeout_sim=70)
         if not succeeded:
             self.transition('observation_incomplete', reason='Nav2 observation spin could not finish')
             if required:
                 raise RuntimeError('Initial autonomous observation spin failed')
+        if succeeded and camera_required:
+            def fresh_camera():
+                status = self.perception_status
+                stamp = status.get('last_processed_image_stamp')
+                return (stamp is not None and stamp >= scan_started
+                        and 0 <= self.now()-stamp <= 2.0
+                        and status.get('processed_frames', 0)-camera_frames_before >= 10)
+            self.wait(fresh_camera, 5., 'fresh processed camera frames during survey')
+        pose = self.position()
+        if succeeded and pose is not None:
+            self.surveyed.append(pose[:2])
+            if hasattr(self, 'surveyed_axle'):
+                self.surveyed_axle.append(axle_goal(*pose))
+            self.transition('survey_completed', survey_count=len(self.surveyed))
         return succeeded
 
     def navigate(self, x, y, heading, purpose):
@@ -157,9 +258,103 @@ class Mission(Node):
         goal.pose.pose.position.x, goal.pose.pose.position.y = axle_goal(float(x), float(y), heading)
         goal.pose.pose.orientation.z, goal.pose.pose.orientation.w = math.sin(heading/2), math.cos(heading/2)
         self.transition('navigating', purpose=purpose, goal_map=[x, y, heading])
-        result = self.action(self.nav, goal, timeout_sim=100)
-        self.transition('navigation_result', purpose=purpose, succeeded=result)
+        result = self.action(self.nav, goal, timeout_sim=self.config.get('navigation_timeout_sim_seconds', 100))
+        self.transition('navigation_result', purpose=purpose, succeeded=result,
+                        goal_map=[x, y, heading], action_result=self.last_action_result)
+        if (not result and self.last_action_result.get('error_code') in (205,208)
+                and self.config.get('global_planner_radius_m') and self.recover_planning_clearance()):
+            self.transition('navigation_retry', purpose=purpose, reason='planner_start_clearance_restored')
+            result=self.action(self.nav,goal,timeout_sim=self.config.get('navigation_timeout_sim_seconds',100))
+            self.transition('navigation_result', purpose=purpose, succeeded=result, attempt=2,
+                            goal_map=[x,y,heading], action_result=self.last_action_result)
+        if (not result and self.last_action_result.get('reason') == 'guard_stalled'
+                and self.last_action_result.get('cancelled_status') == 5):
+            self.escape_guard(self.last_action_result.get('escape_v_w'))
         return result
+
+    def recover_planning_clearance(self):
+        """An ended Nav2 action may leave its start inside the inflated map."""
+        pose=self.position()
+        if pose is None or time.monotonic()-self.guard_received>1.5:
+            return False
+        grid=self.grid
+        target=self.config.get('exploration_clearance_m',self.config['global_planner_radius_m']+.01)
+        plan=planning_escape(np.asarray(grid.data).reshape(grid.info.height,grid.info.width),
+            grid.info.resolution,(grid.info.origin.position.x,grid.info.origin.position.y),
+            pose,target,AXLE_OFFSET_X)
+        if plan is None:
+            return False
+        self.transition('planning_escape_started', **plan)
+        start=self.now();deadline=time.monotonic()+15.;succeeded=False
+        try:
+            while self.now()-start<8. and time.monotonic()<deadline:
+                self.tick()
+                current=self.position();grid=self.grid
+                if current is None or time.monotonic()-self.guard_received>1.5 or self.guard_detail.get('reason')=='stale_input':
+                    break
+                stamp=grid.header.stamp
+                if self.now()-(stamp.sec+stamp.nanosec*1e-9)>3.:
+                    break
+                available=clearance_at(np.asarray(grid.data).reshape(grid.info.height,grid.info.width),
+                    grid.info.resolution,(grid.info.origin.position.x,grid.info.origin.position.y),axle_goal(*current))
+                if available>=target:
+                    succeeded=True
+                    break
+                if math.dist(current[:2],pose[:2])>=.35:
+                    break
+                command=Twist();command.linear.x=plan['v']
+                self.stop.publish(command)
+        finally:
+            self.stop.publish(Twist())
+        self.transition('planning_escape_result', succeeded=succeeded, elapsed_sim_seconds=self.now()-start)
+        return succeeded
+
+    def wait_for_blocked_retry(self):
+        """No alternative remains: allow one old exclusion to be retried soon."""
+        delay=min(5.,max(.1,min(g[2] for g in self.failed_goals)
+                           +self.config.get('failed_goal_cooldown_sim_seconds',120.)-self.now()))
+        self.transition('waiting_for_blocked_retry', delay_sim_seconds=delay,
+                        consecutive_failures=self.consecutive_failures)
+        self.stop.publish(Twist())
+        until=self.now()+delay
+        self.wait(lambda:self.now()>=until,30.,'bounded blocked-goal retry delay')
+        self.failed_goals.remove(min(self.failed_goals,key=lambda g:g[2]))
+
+    def escape_guard(self, command):
+        """Nav2 has acknowledged cancellation before this bounded recovery starts."""
+        detail = self.guard_detail
+        start_pose = self.position()
+        if (time.monotonic()-self.guard_received > 1.5 or not command or start_pose is None
+                or abs(command[0]) > .05 or command[1] != 0.):
+            self.transition('escape_unavailable', guard_detail=detail)
+            return False
+        self.transition('escape_started', requested_v_w=command)
+        start, deadline = self.now(), time.monotonic()+8.
+        succeeded, reason = False, 'bounded_distance_or_time'
+        try:
+            while self.now()-start < self.config.get('escape_max_sim_seconds', 4.) and time.monotonic()<deadline:
+                self.tick()
+                pose, detail = self.position(), self.guard_detail
+                if pose is None or time.monotonic()-self.guard_received > 1.5 or detail.get('reason') == 'stale_input':
+                    reason = 'stale_pose_or_guard'
+                    break
+                distance = math.dist(pose[:2], start_pose[:2])
+                if distance >= .05 and (detail.get('clearance_m') or 0.) >= .04:
+                    succeeded, reason = True, 'clearance_restored'
+                    break
+                if distance >= .20:
+                    break
+                if self.now()-start > 1.5 and detail.get('reason') == 'predicted_collision':
+                    reason = 'escape_blocked'
+                    break
+                msg = Twist()
+                msg.linear.x = command[0]
+                self.stop.publish(msg)  # Same live swept-footprint guard as every Nav2 command.
+        finally:
+            self.stop.publish(Twist())
+        self.transition('escape_result', succeeded=succeeded, reason=reason,
+                        elapsed_sim_seconds=self.now()-start, start_pose_map=start_pose)
+        return succeeded
 
     def wait_for_navigation(self):
         for name in ['controller_server', 'planner_server', 'behavior_server', 'bt_navigator']:
@@ -178,56 +373,222 @@ class Mission(Node):
                     self.tick()
             self.destroy_client(client)
 
+    def targets_ready(self):
+        required = set(self.config.get('required_marker_ids', []))
+        return required.issubset({t['id'] for t in self.targets}) if required else bool(self.targets)
+
+    def camera_model(self):
+        info=self.camera_info
+        if info is None or not info.width or not info.height or any(abs(v)>1e-8 for v in info.d):return None
+        try:transform=self.tf.lookup_transform('base_footprint',self.config['optical_frame'],Time())
+        except TransformException:return None
+        return {'K':np.asarray(info.k).reshape(3,3),'width':info.width,'height':info.height,
+                'base_from_optical':matrix(transform.transform)}
+
+    def prioritize_marker(self, candidate, options):
+        """Defer only transit spins with an immediately usable camera viewpoint."""
+        if candidate.get('final_viewpoint', True) or not self.config.get('camera_aware_observation'):
+            return False
+        hints = fresh_hints(self)
+        if not hints:
+            return False
+        camera, pose, grid = self.camera_model(), self.position(), self.grid
+        if camera is None or pose is None or grid is None:
+            return False
+        origin = grid.info.origin.position
+        goals = camera_observation_goals(
+            np.asarray(grid.data).reshape(grid.info.height, grid.info.width), grid.info.resolution,
+            (origin.x, origin.y), pose, self.observation_visited, hints, camera,
+            **options, marker_size=self.config['marker_size_m'])
+        if not goals or not goals[0]['final_viewpoint']:
+            return False
+        self.transition('survey_deferred_for_marker', target_id=goals[0]['hint_id'])
+        return True
+
+    def select_exploration_goal(self, inputs, hints, options, exhaustive, pending_surface):
+        """Keep routing and viewpoint priority separate from task execution."""
+        candidates=[]
+        if pending_surface is not None:
+            candidates = committed_goal(*inputs[:4], pending_surface, **options)
+            if not candidates:
+                self.transition('observation_route_invalidated', destination=pending_surface)
+                pending_surface = None
+        if not candidates and (exhaustive or not self.targets_ready()) and hints:
+            if self.config.get('camera_aware_observation',False):
+                camera=self.camera_model()
+                if camera is not None:
+                    candidates=camera_observation_goals(*inputs[:-1],self.observation_visited,hints,camera,
+                        **options,marker_size=self.config['marker_size_m'])
+                if not candidates:
+                    self.transition('no_camera_viewpoint',hint_ids=[h['id'] for h in hints],
+                                    camera_geometry_available=camera is not None)
+            else:
+                candidates=observation_goals(*inputs[:-1],self.observation_visited,hints,**options,
+                    standoff=self.config.get('observation_standoff_m',1.0))
+        purpose = ('surface_observation' if pending_surface is not None else 'marker_observation') if candidates else 'exploration_frontier'
+        if not candidates:
+            candidates = frontier_goals(*inputs, **options)
+        if not candidates and (exhaustive or not self.targets_ready()):
+            visibility_range = self.config.get('surface_visibility_range_m') if exhaustive else None
+            surveys = self.surveyed_axle if visibility_range is not None else self.surveyed
+            survey_inputs = (*inputs[:4], surveys) if exhaustive else inputs
+            view_clearance = (self.config['observation_clearance_m'] + .10) if exhaustive else None
+            candidates = coverage_goals(*survey_inputs, **options,
+                visited_radius=self.config.get('surface_observation_spacing_m', .65),
+                viewpoint_clearance=view_clearance, allow_stationary=exhaustive,
+                visibility_range=visibility_range)
+            purpose = 'surface_observation'
+        # Prefer staging a large heading change in open space. Do not
+        # globally inflate away narrow passages that can be traversed straight.
+        if self.config.get('turn_staging_clearance_m'):
+            prefer_turn_space(candidates, *inputs[:4], self.config['turn_staging_clearance_m'])
+        return candidates, purpose, pending_surface
+
     def run(self):
         result = {'status': 'failed', 'practice_parameters': self.config}
+        stage = getattr(self, 'stage', None)
+        reason = 'exception'
         try:
             self.wait(lambda: self.grid is not None and self.position() is not None and self.odom is not None,
                       90, 'SLAM, TF and odometry')
             self.wait_for_navigation()
-            self.start_time = self.now()
+            if stage:
+                stage.ready = True
+            else:
+                self.start_time = self.now()
             self.transition('exploring')
-            self.scan()
+            self.scan(required=self.config.get('initial_observation_required', True))
+            exhaustive = self.config.get('exploration_completion') == 'reachable_viewpoints_exhausted'
+            exhausted = False
+            pending_surface = None
+            completion_pending = False
             for _ in range(self.config['exploration_max_goals']):
                 grid = self.grid
                 inputs = (np.array(grid.data).reshape(grid.info.height, grid.info.width), grid.info.resolution,
                           (grid.info.origin.position.x, grid.info.origin.position.y), self.position(), self.visited)
-                hints = [h for h in self.hints if self.now()-h['last_seen_sim_time'] < 120]
-                options = {'clearance': self.config['exploration_clearance_m']}
-                candidates = observation_goals(*inputs, hints, **options) if not self.targets and hints else []
-                purpose = 'marker_observation' if candidates else 'exploration_frontier'
-                if not candidates:
-                    candidates = frontier_goals(*inputs, **options)
-                if not candidates and not self.targets:
-                    candidates = coverage_goals(*inputs, **options)
-                    purpose = 'surface_observation'
+                hints = fresh_hints(self)
+                cooldown = self.config.get('failed_goal_cooldown_sim_seconds', 0.)
+                self.failed_goals = [g for g in self.failed_goals if self.now()-g[2] < cooldown]
+                options = {'clearance': self.config['exploration_clearance_m'],
+                           'blocked_goals': [g[:2] for g in self.failed_goals],
+                           'segment_length': self.config.get('navigation_segment_length_m', .9),
+                           'axle_offset': AXLE_OFFSET_X}
+                candidates, purpose, pending_surface = self.select_exploration_goal(
+                    inputs, hints, options, exhaustive, pending_surface)
                 self.transition('frontiers_selected' if purpose == 'exploration_frontier' else 'observation_viewpoints_selected',
                                 candidates=candidates[:5])
                 if not candidates:
+                    if self.failed_goals:
+                        # A historical failure does not imply unfinished work. Check
+                        # whether temporary exclusions actually hide a remaining goal.
+                        unblocked = dict(options, blocked_goals=[])
+                        remaining, _, _ = self.select_exploration_goal(inputs, hints, unblocked, exhaustive, None)
+                        if remaining:
+                            self.transition('no_safe_alternative', blocked_goals=self.failed_goals,
+                                            remaining_candidates=remaining[:3])
+                            if exhaustive or not self.targets_ready():
+                                self.wait_for_blocked_retry()
+                                pending_surface=None
+                                completion_pending = False
+                                continue
+                    recheck_seconds = float(self.config.get('completion_recheck_seconds', 0.))
+                    if exhaustive and recheck_seconds > 0 and not completion_pending:
+                        stamp = grid.header.stamp
+                        previous_stamp = (stamp.sec, stamp.nanosec)
+                        settle_until = self.now() + recheck_seconds
+                        self.transition('completion_pending', settle_seconds=recheck_seconds)
+                        self.stop.publish(Twist())
+                        # Rebuild all inputs on the next iteration. A new map
+                        # plus a bounded detector settling interval prevents a
+                        # single stale empty selection from ending exploration.
+                        self.wait(lambda: self.now() >= settle_until
+                                  and self.grid is not None
+                                  and (self.grid.header.stamp.sec, self.grid.header.stamp.nanosec) > previous_stamp
+                                  and self.position() is not None,
+                                  max(10., recheck_seconds * 3.),
+                                  'completion recheck: fresh map and detection settling')
+                        completion_pending = True
+                        continue
+                    exhausted = True
+                    self.transition('exploration_exhausted', completion_basis='reachable_unvisited_viewpoints',
+                                    confirmed_targets=len(self.targets))
                     break
+                completion_pending = False
                 candidate = candidates[0]
-                self.visited.append((candidate['x'], candidate['y']))
+                if exhaustive and purpose == 'surface_observation' and pending_surface is None:
+                    pending_surface = dict(x=candidate.get('frontier_x', candidate['x']),
+                        y=candidate.get('frontier_y', candidate['y']),
+                        yaw=candidate.get('final_yaw', candidate['yaw']), score=candidate['score'])
+                    self.transition('observation_destination_committed', destination=pending_surface)
                 if self.navigate(candidate['x'], candidate['y'], candidate['yaw'], purpose):
+                    self.visited.append((candidate['x'], candidate['y']))
+                    self.consecutive_failures = 0
+                    if purpose == 'marker_observation' and candidate.get('final_viewpoint', False):
+                        self.observation_visited.append((candidate['x'], candidate['y']))
+                        # Let several fresh camera frames arrive at the final heading.
+                        until=self.now()+self.config.get('observation_settle_seconds',1.)
+                        self.wait(lambda: self.now() >= until or any(t['id']==candidate['hint_id'] for t in self.targets),
+                                  8, 'camera observation after arrival')
+                        camera=self.camera_model();position=self.position()
+                        hint=next((h for h in hints if h['id']==candidate['hint_id']),None)
+                        framing=marker_framing(position,hint,camera,self.config['marker_size_m']) if camera is not None and position and hint else None
+                        self.transition('observation_check',target_id=candidate['hint_id'],
+                            confirmed=any(t['id']==candidate['hint_id'] for t in self.targets),actual_pose_framing=framing)
                     if purpose == 'exploration_frontier':
                         self.nav_successes += 1
                     else:
                         self.observation_successes += 1
                     # Observe from the newly reached frontier, not a prerecorded waypoint.
-                    self.scan(required=False)
-                if self.targets and self.nav_successes >= self.config['exploration_min_goals']:
+                    transit = (exhaustive and purpose == 'surface_observation'
+                               and not candidate.get('final_viewpoint', True))
+                    if stage and purpose == 'exploration_frontier' and self.prioritize_marker(candidate, options):
+                        # Replan on the next iteration. Never mark this location surveyed.
+                        continue
+                    if not transit and (exhaustive or not (self.config.get('task_mode')=='mapping_only' and self.targets_ready())):
+                        self.scan(required=False)
+                    if purpose == 'surface_observation' and not transit:
+                        pending_surface = None
+                else:
+                    pending_surface = None
+                    self.consecutive_failures += 1
+                    if cooldown > 0:
+                        self.failed_goals.append((candidate['x'], candidate['y'], self.now()))
+                        self.transition('goal_temporarily_blocked', goal_map=[candidate['x'], candidate['y']],
+                                        cooldown_sim_seconds=cooldown,
+                                        consecutive_failures=self.consecutive_failures)
+                    limit = self.config.get('max_consecutive_navigation_failures', 0)
+                    if limit and self.consecutive_failures >= limit:
+                        raise RuntimeError('Repeated navigation failures; stopped for offline diagnosis')
+                if not exhaustive and self.targets_ready() and self.nav_successes >= self.config['exploration_min_goals']:
                     break
-            if self.nav_successes < self.config['exploration_min_goals']:
-                raise RuntimeError('No frontier navigation completed')
-            self.wait(lambda: len(self.targets) > 0, 20, 'confirmed ArUco target')
+            # Mapping can progress through surface or camera viewpoints even
+            # when no frontier-labelled action succeeds. Task 1 accepts any
+            # successful exploration navigation; legacy demos retain their rule.
+            completed_goals = self.nav_successes + self.observation_successes if exhaustive else self.nav_successes
+            if completed_goals < self.config['exploration_min_goals']:
+                raise RuntimeError('Insufficient successful exploration navigation')
+            if exhaustive and not exhausted:
+                raise RuntimeError('Exploration goal budget exhausted before coverage completion')
+            if not exhaustive or self.config.get('required_marker_ids'):
+                self.wait(self.targets_ready, 20, 'all required ArUco targets')
+            if stage:
+                stage.check()
+                raise StageEnded('reachable_viewpoints_exhausted')
             # Freeze Task 1 outputs; new detections cannot silently add rescue targets.
             frozen = json.loads(json.dumps(self.targets))
             self.transition('handover', targets=frozen, completed_frontier_goals=self.nav_successes)
-            (self.output/'targets.json').write_text(json.dumps({'frame_id': 'map', 'targets': frozen}, indent=2)+'\n')
             saved = subprocess.run(['ros2', 'run', 'nav2_map_server', 'map_saver_cli', '-f', str(self.output/'map'),
                                     '--ros-args', '-p', 'use_sim_time:=true', '-p', 'save_map_timeout:=15.0'],
                                    capture_output=True, text=True, timeout=30)
             (self.output/'map_saver.log').write_text(saved.stdout+saved.stderr)
             if saved.returncode or not (self.output/'map.yaml').exists():
                 raise RuntimeError('Task 1 map export failed')
+            export_handover(self.output, frozen, self.now(),
+                            'reachable_viewpoints_exhausted' if exhaustive else 'required_targets_found')
+            if self.config.get('task_mode') == 'mapping_only':
+                self.transition('completed', required_marker_ids=self.config.get('required_marker_ids', []))
+                result.update(status='completed', completed_sim_time=self.now())
+                return True
             target = frozen[0]
             x, y, heading = rescue_goal(target, self.config['rescue_standoff_m'])
             self.transition('rescue_assigned', target_id=target['id'], goal_map=[x, y, heading])
@@ -261,21 +622,29 @@ class Mission(Node):
             result.update(status='completed', target=target, rescue_goal_map=[x, y, heading],
                           completed_frontier_goals=self.nav_successes, dwell_started_sim_time=inside_since,
                           completed_sim_time=self.now())
+        except StageEnded as exc:
+            reason = str(exc)
         except (Exception, KeyboardInterrupt) as exc:
             result['error'] = str(exc) or 'Interrupted'
-            self.transition('failed', reason=result['error'])
+            if not stage:
+                self.transition('failed', reason=result['error'])
         finally:
             result['completed_frontier_goals'] = self.nav_successes
             result['completed_observation_goals'] = self.observation_successes
-            if self.goal_handle:
-                self.goal_handle.cancel_goal_async()
-            for _ in range(10):
-                self.stop.publish(Twist())
-                rclpy.spin_once(self, timeout_sec=0.02)
+            if stage:
+                stage.finish(result, reason)
+            else:
+                if self.goal_handle:
+                    self.goal_handle.cancel_goal_async()
+                for _ in range(10):
+                    self.stop.publish(Twist())
+                    rclpy.spin_once(self, timeout_sec=0.02)
             result['events'] = self.history
             result['trajectory_map'] = self.trajectory
+            result['completed_surveys'] = self.surveyed
+            result['completed_survey_axles'] = getattr(self, 'surveyed_axle', [])
             (self.output/'mission.json').write_text(json.dumps(result, indent=2)+'\n')
-        return result['status'] == 'completed'
+        return result['status'] in ('completed', 'partial')
 
 
 def main():
