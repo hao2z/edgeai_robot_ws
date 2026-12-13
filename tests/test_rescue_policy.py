@@ -173,6 +173,11 @@ class RescuePolicyTests(unittest.TestCase):
                               get_clock=lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=30_000_000_000)))
         self.assertTrue(RobotState.sample(state)['valid'])
         self.assertAlmostEqual(RobotState.sample(state)['position_sigma_m'],.05)
+        amcl.pose.covariance[35]=-6.705747068735833e-14
+        self.assertTrue(RobotState.sample(state)['valid'])
+        amcl.pose.covariance[35]=-.001
+        self.assertFalse(RobotState.sample(state)['valid'])
+        amcl.pose.covariance[35]=.005
         odom.header.stamp.nanosec=20_000_000
         self.assertTrue(RobotState.sample(state)['valid'])
         odom.header.stamp.nanosec=60_000_000

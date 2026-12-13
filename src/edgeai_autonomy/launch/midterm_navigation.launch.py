@@ -57,16 +57,29 @@ def build(context):
         costmap['use_sim_time']=True
         costmap['static_layer']['map_topic']=prefix+'/map'
         for layer in ('voxel_layer','obstacle_layer'):
-            if layer in costmap:costmap[layer]['scan']['topic']=prefix+'/scan'
+            if layer in costmap:
+                sensor_layer = costmap[layer]
+                sensor_layer['scan']['topic']=prefix+'/scan'
+                if midterm.get('bench_peer_starts'):
+                    sensor_layer['observation_sources'] += ' peer_scan'
+                    sensor_layer['peer_scan'] = dict(sensor_layer['scan'], topic='/peer_scan',
+                                                     clearing=True, inf_is_valid=True,
+                                                     obstacle_max_range=6., raytrace_max_range=8.)
     # NavFn plans a point path using the inscribed radius. A rectangular
     # footprint alone permits passages too narrow to turn through (O2/W1).
     # Keep the measured rectangle locally; require 0.32 m global clearance.
     global_costmap=cfg['global_costmap']['global_costmap']['ros__parameters']
     global_costmap.update(footprint='', robot_radius=midterm.get('global_planner_radius_m', GLOBAL_PLANNER_RADIUS), footprint_padding=0.)
     if ns and map_file:
-        # Prepared Part 2 map supplies static geometry. Moving peers must not
-        # leave persistent global marks that disconnect an otherwise valid path.
+        # Track the current peer scan separately from the static map. Free rays
+        # clear old peer positions so a robot can route around a parked teammate.
         global_costmap['plugins']=['static_layer','inflation_layer']
+        if midterm.get('stage2'):
+            peer_layer = global_costmap['obstacle_layer']
+            peer_layer['observation_sources'] = 'peer_scan'
+            peer_layer['peer_scan'] = dict(peer_layer.pop('scan'), topic=prefix+'/peer_scan',
+                                           inf_is_valid=True, obstacle_max_range=6., raytrace_max_range=8.)
+            global_costmap['plugins'].insert(1, 'obstacle_layer')
         # Dynamic collision checking uses the guard's current laser + peer
         # samples, not persistent cells left behind in the rolling costmap.
         local['plugins']=['static_layer','inflation_layer']
@@ -92,11 +105,14 @@ def build(context):
     pairs=[('nav2_controller','controller_server'),('nav2_planner','planner_server'),('nav2_behaviors','behavior_server'),('nav2_bt_navigator','bt_navigator')]
     if map_file:pairs = [('nav2_map_server','map_server'),('nav2_amcl','amcl')] + pairs
     nodes=[Node(package=p,executable=n,name=n,namespace=ns,parameters=[str(path)],remappings=tf+[('cmd_vel','cmd_vel_nav')]) for p,n in pairs]
+    guard_remaps = [('stage1/'+topic, '/stage2/'+topic) for topic in ('start','end','halt')] if midterm.get('stage2') else []
     nodes += [Node(package='tf2_ros',executable='static_transform_publisher',namespace=ns,remappings=tf,
                    arguments=['--x',str(AXLE_OFFSET_X),'--frame-id','base_footprint','--child-frame-id','drive_axle']),
-              Node(package='edgeai_autonomy',executable='velocity_guard',namespace=ns,
-                   parameters=[{'require_peer_scan':bool(ns), 'predictive_guard':True,
-                                'stage_budget':float(midterm['mission_timeout_sim_seconds']) if midterm.get('stage1') else 0.,
+              Node(package='edgeai_autonomy',executable='velocity_guard',namespace=ns,remappings=guard_remaps,
+                   parameters=[{'require_peer_scan':bool(ns or midterm.get('bench_peer_starts')), 'predictive_guard':True,
+                                'max_linear':float(controller['desired_linear_vel']),
+                                'max_angular':float(controller['rotate_to_heading_angular_vel']),
+                                'stage_budget':float(midterm['mission_timeout_sim_seconds']) if midterm.get('stage1') else (float(midterm['task_timeout_sim_seconds']) if midterm.get('stage2') else 0.),
                                 'use_sim_time':True, 'check_frequency':20.*speed}]),
               Node(package='nav2_lifecycle_manager',executable='lifecycle_manager',namespace=ns,
                    parameters=[{'use_sim_time':True,'autostart':True,'node_names':[n for p,n in pairs]}])]

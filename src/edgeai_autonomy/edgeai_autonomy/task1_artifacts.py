@@ -89,7 +89,7 @@ def _write_grid(directory, grid):
         free_thresh=.196, occupied_thresh=.65)))
 
 
-def publish_snapshot(directory, grid, targets, robots, *, start, elapsed, reason, stopped, axle_x):
+def publish_snapshot(directory, grid, targets, robots, *, start, elapsed, reason, stopped, axle_x, base_frame='base_footprint'):
     """Use only the cutoff samples. Install immutable files without replacing any old run."""
     from .task2a_contract import load_handover
     directory = Path(directory)
@@ -111,8 +111,8 @@ def publish_snapshot(directory, grid, targets, robots, *, start, elapsed, reason
     stage = dict(status=status, stage_start_sim_s=start, stage_elapsed_s=elapsed,
                  map_sample_s=stamp-start, stop_confirmed=stopped,
                  robots_csv='robots.csv', targets_csv='targets.csv',
-                 frames=dict(localization='map -> odom -> base_footprint',
-                             chassis='base_footprint', drive_axle_in_chassis_m_rad=[axle_x, 0., 0.]))
+                 frames=dict(localization=f'map -> odom -> {base_frame}',
+                             chassis=base_frame, drive_axle_in_chassis_m_rad=[axle_x, 0., 0.]))
     with TemporaryDirectory(dir=directory, prefix='.freeze-') as tmp:
         tmp = Path(tmp)
         _write_grid(tmp, grid)

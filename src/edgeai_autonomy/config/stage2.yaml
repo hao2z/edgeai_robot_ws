@@ -1,0 +1,21 @@
+stage2: true
+# Local simulation only. Stage 1 poses take precedence over explicit test fixtures.
+fixture_poses_map:
+  robot_2: [0.60, -0.65, 0.0]
+  robot_3: [1.53, 0.10, 0.0]
+  robot_4: [0.09, 0.13, 0.0]
+task_timeout_sim_seconds: 360.0
+task_timeout_wall_seconds: 900.0
+max_target_attempts: 3
+cooperative_headway_s: 8.0
+global_planner_radius_m: 0.30
+controller_lookahead_m: 0.25
+cruise_speed_mps: 0.16
+turn_speed_radps: 0.40
+part2_cruise_speed_mps: 0.16
+part2_turn_speed_radps: 0.40
+hold_tolerances:
+  linear: 0.02
+  angular: 0.03
+  max_age: 0.25
+  max_gap: 0.25

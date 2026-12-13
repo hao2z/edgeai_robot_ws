@@ -16,6 +16,14 @@ class MotionSafetyTests(unittest.TestCase):
         self.assertTrue(swept_check([[.32,0.]],*command)['safe'])
         self.assertEqual(limited_command([[0.,0.]],.15,0.)[0],[0.,0.])
 
+    def test_bashful_uses_body_edge_instead_of_circumscribed_radius(self):
+        shape = (.20, .08, .17, .09)
+        side = [[0., .28]]
+        self.assertAlmostEqual(clearance(side, radius=.39, footprint=shape)[0], .02)
+        self.assertTrue(swept_check(side, .05, 0., radius=.39, footprint=shape)['safe'])
+        self.assertFalse(swept_check([[0., .25]], .05, 0., radius=.39, footprint=shape)['safe'])
+        self.assertFalse(swept_check([[.32, 0.]], .06, 0., radius=.39, footprint=shape)['safe'])
+
     def test_corner_margin_is_euclidean_not_double_axis_padding(self):
         self.assertAlmostEqual(float(clearance([[.235,.19]])[0]),np.hypot(.02,.02)-.025)
 

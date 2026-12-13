@@ -33,6 +33,34 @@ def rescue_goal(target, standoff):
     return float(goal[0]), float(goal[1]), math.atan2(-normal[1], -normal[0])
 
 
+def mask_peers(data, resolution, origin, peer_starts):
+    """Mark known stationary peer envelopes as occupied on a copy of the grid."""
+    grid = np.asarray(data)
+    if not peer_starts:
+        return grid
+    from .fleet import PEER_FRONT, PEER_REAR, PEER_HALF_WIDTH
+    masked = grid.copy()
+    height, width = masked.shape
+    for pose in peer_starts.values():
+        px, py, pyaw = float(pose[0]), float(pose[1]), float(pose[2])
+        radius = math.hypot(max(PEER_FRONT, PEER_REAR), PEER_HALF_WIDTH)
+        c0 = max(0, math.floor((px - radius - origin[0]) / resolution))
+        c1 = min(width - 1, math.ceil((px + radius - origin[0]) / resolution))
+        r0 = max(0, math.floor((py - radius - origin[1]) / resolution))
+        r1 = min(height - 1, math.ceil((py + radius - origin[1]) / resolution))
+        if r0 > r1 or c0 > c1:
+            continue
+        rr, cc = np.mgrid[r0:r1 + 1, c0:c1 + 1]
+        wx = origin[0] + (cc + 0.5) * resolution - px
+        wy = origin[1] + (rr + 0.5) * resolution - py
+        cos_y, sin_y = math.cos(pyaw), math.sin(pyaw)
+        lx = cos_y * wx + sin_y * wy
+        ly = -sin_y * wx + cos_y * wy
+        inside = (lx >= -PEER_REAR) & (lx <= PEER_FRONT) & (np.abs(ly) <= PEER_HALF_WIDTH)
+        masked[rr[inside], cc[inside]] = 100
+    return masked
+
+
 def clearance_at(data, resolution, origin, position):
     """Known-free clearance at the current pose; unknown is not safe space."""
     if position is None:
@@ -271,12 +299,18 @@ def incremental_goals(safe, seed, resolution, origin, robot, visited, candidates
     # Roadmap cells and committed destinations are drive-axle positions.
     # Return chassis poses only at the API boundary: Mission.navigate converts
     # them back once, so the actual Nav2 goal stays on the validated grid cell.
-    result = []
-    for candidate in sorted(candidates, key=lambda item: item['score'], reverse=True):
+    scored = []
+    for candidate in candidates:
         cell = (math.floor((candidate['y']-origin[1])/resolution),
                 math.floor((candidate['x']-origin[0])/resolution))
         if cell not in distances:
             continue
+        score = candidate['score']
+        if 'frontier_cells' in candidate:
+            score = candidate['frontier_cells']*resolution/(0.5+distances[cell])
+        scored.append((score, cell, candidate))
+    result = []
+    for score, cell, candidate in sorted(scored, key=lambda item: item[0], reverse=True):
         path = [cell]
         while cell != seed:
             cell = parents[cell]
@@ -294,7 +328,7 @@ def incremental_goals(safe, seed, resolution, origin, robot, visited, candidates
             continue
         if any(math.hypot(x-v[0],y-v[1]) < .45 for v in visited):
             continue
-        result.append(dict(candidate, frontier_x=candidate['x'], frontier_y=candidate['y'],
+        result.append(dict(candidate, score=score, frontier_x=candidate['x'], frontier_y=candidate['y'],
                            x=x, y=y, yaw=heading, final_yaw=candidate['yaw'],
                            final_viewpoint=selected == len(path)-1))
     return result

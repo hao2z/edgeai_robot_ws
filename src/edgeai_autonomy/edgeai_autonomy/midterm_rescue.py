@@ -19,7 +19,7 @@ from std_srvs.srv import Empty as EmptyService
 from tf2_ros import Buffer, TransformListener, TransformException
 from .drive_odometry import axle_goal
 from .geometry import yaw
-from .fleet import peer_scan, robot_markers
+from .fleet import fleet_scan, robot_markers
 from visualization_msgs.msg import MarkerArray
 from .diagnostics import feedback_logger
 from sensor_msgs.msg import LaserScan
@@ -65,7 +65,9 @@ class RobotState(Node):
         # update by a few milliseconds. This is bounded clock skew, not stale data.
         valid=(-.05<=now-stamp<.7 and -.1<=now-tfstamp<1. and -.05<=amcl_age<2.
                and eigenvalues[0]>=-1e-9 and sigma**2<.08
-               and 0<=covariance[5,5]<.08)
+               # A concentrated stationary cloud can yield -1e-13 in yaw
+               # from roundoff. Match the XY positive-semidefinite tolerance.
+               and -1e-9<=covariance[5,5]<.08)
         velocity=self.odom.twist.twist
         stationary=math.hypot(velocity.linear.x,velocity.linear.y)<.02 and abs(velocity.angular.z)<.03
         x,y,heading=t.transform.translation.x,t.transform.translation.y,yaw(t.transform.rotation)
@@ -76,10 +78,10 @@ class RobotState(Node):
 
 
 class Rescue(Node):
-    def __init__(self):
+    def __init__(self, robot_count=2):
         super().__init__('midterm_rescue',cli_args=['--ros-args','-p','use_sim_time:=true'])
         self.declare_parameter('output','');self.output=Path(self.get_parameter('output').value)
-        self.robots=[RobotState('robot1'),RobotState('robot2')]
+        self.robots=[RobotState(f'robot{i+1}') for i in range(robot_count)]
         self.runner=SingleThreadedExecutor();self.runner.add_node(self)
         for robot in self.robots:self.runner.add_node(robot)
         self.grid=None
@@ -87,7 +89,7 @@ class Rescue(Node):
         self.handles=[];self.parked=set();self.peer_at=0.;self.heartbeat_at=0.
         self.marker_publisher=self.create_publisher(MarkerArray,'/midterm/robots',10)
         self.event_publisher=self.create_publisher(String,'/midterm/events',10)
-        self.peer_publishers=[self.create_publisher(LaserScan,f'/robot{i+1}/peer_scan',10) for i in range(2)]
+        self.peer_publishers=[self.create_publisher(LaserScan,f'/robot{i+1}/peer_scan',10) for i in range(robot_count)]
 
     def tick(self):
         self.runner.spin_once(timeout_sec=.02)
@@ -99,13 +101,16 @@ class Rescue(Node):
             samples=[robot.sample() for robot in self.robots]
             self.marker_publisher.publish(robot_markers(samples,self.get_clock().now().to_msg()))
             for robot,sample in zip(self.robots,samples):
-                if (sample and (not sample['valid'] or sample['amcl_age_s']>1.) and time.monotonic()-robot.relocalize_at>.5
+                # A stationary AMCL may have published once before the observer joined.
+                needs_update = (not sample and robot.odom is not None) or (
+                    sample and (not sample['valid'] or sample['amcl_age_s']>1.))
+                if (needs_update and time.monotonic()-robot.relocalize_at>.5
                         and robot.relocalize.service_is_ready()
                         and (robot.relocalize_pending is None or robot.relocalize_pending.done())):
                     robot.relocalize_pending=robot.relocalize.call_async(EmptyService.Request())
                     robot.relocalize_at=time.monotonic()
             if all(s and s['valid'] for s in samples):
-                for i,publisher in enumerate(self.peer_publishers):publisher.publish(peer_scan(samples[i],samples[1-i],self.get_clock().now().to_msg()))
+                for i,publisher in enumerate(self.peer_publishers):publisher.publish(fleet_scan(samples,i,self.get_clock().now().to_msg()))
             self.peer_at=time.monotonic()
 
     def now(self):
@@ -159,7 +164,9 @@ class Rescue(Node):
             latest_feedback.update(stamp=self.now(),distance=float(message.feedback.distance_remaining))
             if log_feedback is not None:log_feedback(message)
         sent=robot.nav.send_goal_async(goal,feedback_callback=on_feedback)
+        self.pending_goal = sent
         self.wait(sent.done,10,'goal acceptance')
+        self.pending_goal = None
         handle=sent.result()
         if not handle.accepted:
             self.event('navigation_result',robot=index+1,succeeded=False,goal_map=list(pose),reason='goal_rejected')
@@ -171,7 +178,7 @@ class Rescue(Node):
             while time.monotonic()<wall_deadline:
                 yield
                 sample=robot.sample()
-                peer=self.robots[1-index].sample()
+                peer=self.robots[1-index].sample() if len(self.robots)==2 else None
                 now=self.now()
                 peer_wait=(time.monotonic()-getattr(robot,'guard_at',0.)<1.5 and
                            getattr(robot,'guard_detail',{}).get('reason')=='peer_wait')
@@ -181,6 +188,8 @@ class Rescue(Node):
                     progress.start+=elapsed;progress.last_progress+=elapsed
                     if peer_wait_start is None:
                         peer_wait_start=now;self.event('peer_wait_started',robot=index+1)
+                    if len(self.robots)>2 and now-peer_wait_start>=6.:
+                        reason='temporary_peer_block';break
                 elif peer_wait_start is not None:
                     self.event('peer_wait_ended',robot=index+1,wait_sim_seconds=now-peer_wait_start)
                     peer_wait_start=None
@@ -217,7 +226,7 @@ class Rescue(Node):
     def wait_route_task(self,index,pose):
         robot=self.robots[index];start=self.now();deadline=time.monotonic()+120
         next_check=-math.inf;announced=False
-        while self.now()-start<90. and time.monotonic()<deadline:
+        while self.now()-start<(8. if len(self.robots)>2 else 90.) and time.monotonic()<deadline:
             if self.now()>=next_check:
                 next_check=self.now()+.5
                 g=robot.costmap;p=robot.sample()

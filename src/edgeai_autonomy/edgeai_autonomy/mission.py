@@ -21,9 +21,10 @@ from lifecycle_msgs.srv import GetState
 from std_msgs.msg import Empty, String
 from tf2_ros import Buffer, TransformListener, TransformException
 import yaml
-from .drive_odometry import AXLE_OFFSET_X, axle_goal
+from .drive_odometry import AXLE_OFFSET_X
+from .geometry import planning_position
 from .diagnostics import feedback_logger
-from .geometry import planning_escape, prefer_turn_space, committed_goal, frontier_goals, observation_goals, coverage_goals, clearance_at, rescue_goal, yaw, matrix
+from .geometry import planning_escape, prefer_turn_space, committed_goal, frontier_goals, observation_goals, coverage_goals, clearance_at, rescue_goal, yaw, matrix, mask_peers
 from .task1_artifacts import export_handover
 from .stage1 import StageOne, StageEnded, stamp
 from .viewpoints import camera_observation_goals, marker_framing
@@ -38,10 +39,13 @@ def fresh_hints(node):
 class Mission(Node):
     def __init__(self):
         super().__init__('autonomous_mission')
-        self.set_parameters([Parameter('use_sim_time', value=True)])
+        use_sim_time = self.declare_parameter('simulation', True).value
+        self.set_parameters([Parameter('use_sim_time', value=use_sim_time)])
         self.declare_parameter('config', '')
         self.declare_parameter('output', '')
         self.config = yaml.safe_load(Path(self.get_parameter('config').value).read_text())
+        self.base_frame = self.config.get('base_frame', 'base_footprint')
+        self.axle_offset = self.config.get('axle_offset_m', AXLE_OFFSET_X)
         self.output = Path(self.get_parameter('output').value)
         self.output.mkdir(parents=True, exist_ok=True)
         self.tf, self.grid, self.targets, self.odom = Buffer(), None, [], None
@@ -117,7 +121,7 @@ class Mission(Node):
 
     def position(self):
         try:
-            sample = self.tf.lookup_transform('map', 'base_footprint', Time())
+            sample = self.tf.lookup_transform('map', self.base_frame, Time())
             tr, stamp = sample.transform, sample.header.stamp
             self.pose_stamp = stamp.sec+stamp.nanosec*1e-9
             if self.now()-self.pose_stamp > 1.0:
@@ -177,28 +181,34 @@ class Mission(Node):
         self.action_result = result = self.goal_handle.get_result_async()
         start, deadline = self.now(), time.monotonic()+max(120, timeout_sim*5)
         stalled_since, stalled_pose = None, None
+        progress_since, progress_pose = start, self.position()
         while not result.done():
             self.tick()
             detail = self.guard_detail
             blocked = (time.monotonic()-self.guard_received < 1.5 and
-                       detail.get('reason') in ('predicted_collision', 'footprint_obstacle'))
+                       detail.get('reason') in ('predicted_collision', 'footprint_obstacle', 'peer_wait'))
             pose = self.position()
             moved = (pose is None or stalled_pose is None or math.dist(pose[:2], stalled_pose[:2]) > .02
                      or abs(math.atan2(math.sin(pose[2]-stalled_pose[2]), math.cos(pose[2]-stalled_pose[2]))) > .05)
             if not blocked or moved:
                 stalled_since, stalled_pose = (self.now(), pose) if blocked else (None, None)
+            if pose is None or progress_pose is None or math.dist(pose[:2], progress_pose[:2]) > .10:
+                progress_since, progress_pose = self.now(), pose
             stall_limit = self.config.get('guard_stall_sim_seconds', 0.)
+            nav_stall_limit = self.config.get('nav_stall_sim_seconds', 0.) if isinstance(goal, NavigateToPose.Goal) else 0.
             guard_stalled = bool(stall_limit and stalled_since is not None and self.now()-stalled_since >= stall_limit)
-            if guard_stalled or self.now()-start > timeout_sim or time.monotonic() > deadline:
+            nav_stalled = bool(nav_stall_limit and self.now()-progress_since >= nav_stall_limit)
+            if guard_stalled or nav_stalled or self.now()-start > timeout_sim or time.monotonic() > deadline:
                 self.cancel_request = cancel = self.goal_handle.cancel_goal_async()
                 self.wait(cancel.done, 10, 'goal cancellation')
                 self.wait(result.done, 15, 'cancelled goal result')
                 self.goal_handle = None
                 self.stop.publish(Twist())
-                self.last_action_result = {'reason': 'guard_stalled' if guard_stalled else 'timeout', 'accepted': True,
+                reason = 'guard_stalled' if guard_stalled else 'nav_stalled' if nav_stalled else 'timeout'
+                self.last_action_result = {'reason': reason, 'accepted': True,
                                            'elapsed_sim_seconds': self.now()-start,
                                            'cancelled_status': result.result().status,
-                                           'escape_v_w': detail.get('escape_v_w') if guard_stalled else None}
+                                           'escape_v_w': detail.get('escape_v_w') if (guard_stalled or nav_stalled) else None}
                 if guard_stalled:
                     self.transition('guard_stalled', guard_detail=detail)
                 return False
@@ -214,8 +224,12 @@ class Mission(Node):
     def scan(self, radians=2*math.pi, required=True):
         grid = self.grid
         pose = self.position()
-        spin_center = axle_goal(*pose) if pose is not None else None
-        clearance = clearance_at(np.array(grid.data).reshape(grid.info.height, grid.info.width),
+        spin_center = planning_position(pose, getattr(self, 'axle_offset', AXLE_OFFSET_X)) if pose is not None else None
+        grid_data = mask_peers(np.array(grid.data).reshape(grid.info.height, grid.info.width),
+                               grid.info.resolution,
+                               (grid.info.origin.position.x, grid.info.origin.position.y),
+                               getattr(self, 'config', {}).get('bench_peer_starts'))
+        clearance = clearance_at(grid_data,
                                  grid.info.resolution,
                                  (grid.info.origin.position.x, grid.info.origin.position.y), spin_center)
         if clearance < self.config['observation_clearance_m']:
@@ -246,7 +260,7 @@ class Mission(Node):
         if succeeded and pose is not None:
             self.surveyed.append(pose[:2])
             if hasattr(self, 'surveyed_axle'):
-                self.surveyed_axle.append(axle_goal(*pose))
+                self.surveyed_axle.append(planning_position(pose, getattr(self, 'axle_offset', AXLE_OFFSET_X)))
             self.transition('survey_completed', survey_count=len(self.surveyed))
         return succeeded
 
@@ -255,7 +269,7 @@ class Mission(Node):
         goal.pose = PoseStamped()
         goal.pose.header.frame_id = 'map'
         goal.pose.header.stamp = self.get_clock().now().to_msg()
-        goal.pose.pose.position.x, goal.pose.pose.position.y = axle_goal(float(x), float(y), heading)
+        goal.pose.pose.position.x, goal.pose.pose.position.y = planning_position((float(x), float(y), heading), getattr(self, 'axle_offset', AXLE_OFFSET_X))
         goal.pose.pose.orientation.z, goal.pose.pose.orientation.w = math.sin(heading/2), math.cos(heading/2)
         self.transition('navigating', purpose=purpose, goal_map=[x, y, heading])
         result = self.action(self.nav, goal, timeout_sim=self.config.get('navigation_timeout_sim_seconds', 100))
@@ -267,9 +281,17 @@ class Mission(Node):
             result=self.action(self.nav,goal,timeout_sim=self.config.get('navigation_timeout_sim_seconds',100))
             self.transition('navigation_result', purpose=purpose, succeeded=result, attempt=2,
                             goal_map=[x,y,heading], action_result=self.last_action_result)
-        if (not result and self.last_action_result.get('reason') == 'guard_stalled'
+        self.last_escape_succeeded = False
+        if (not result and self.last_action_result.get('reason') in ('guard_stalled', 'nav_stalled', 'timeout')
                 and self.last_action_result.get('cancelled_status') == 5):
-            self.escape_guard(self.last_action_result.get('escape_v_w'))
+            cmd = self.last_action_result.get('escape_v_w')
+            if cmd:
+                self.last_escape_succeeded = bool(self.escape_guard(cmd))
+            if not self.last_escape_succeeded and self.last_action_result.get('reason') in ('nav_stalled', 'timeout'):
+                self.last_escape_succeeded = bool(
+                    self.recover_planning_clearance()
+                    or self.escape_guard([-0.05, 0.0])
+                    or self.escape_guard([0.05, 0.0]))
         return result
 
     def recover_planning_clearance(self):
@@ -279,9 +301,12 @@ class Mission(Node):
             return False
         grid=self.grid
         target=self.config.get('exploration_clearance_m',self.config['global_planner_radius_m']+.01)
-        plan=planning_escape(np.asarray(grid.data).reshape(grid.info.height,grid.info.width),
+        peers = getattr(self, 'config', {}).get('bench_peer_starts')
+        grid_data = mask_peers(np.asarray(grid.data).reshape(grid.info.height,grid.info.width),
+                               grid.info.resolution,(grid.info.origin.position.x,grid.info.origin.position.y), peers)
+        plan=planning_escape(grid_data,
             grid.info.resolution,(grid.info.origin.position.x,grid.info.origin.position.y),
-            pose,target,AXLE_OFFSET_X)
+            pose,target,getattr(self, 'axle_offset', AXLE_OFFSET_X))
         if plan is None:
             return False
         self.transition('planning_escape_started', **plan)
@@ -296,7 +321,7 @@ class Mission(Node):
                 if self.now()-(stamp.sec+stamp.nanosec*1e-9)>3.:
                     break
                 available=clearance_at(np.asarray(grid.data).reshape(grid.info.height,grid.info.width),
-                    grid.info.resolution,(grid.info.origin.position.x,grid.info.origin.position.y),axle_goal(*current))
+                    grid.info.resolution,(grid.info.origin.position.x,grid.info.origin.position.y),planning_position(current, getattr(self, 'axle_offset', AXLE_OFFSET_X)))
                 if available>=target:
                     succeeded=True
                     break
@@ -339,10 +364,12 @@ class Mission(Node):
                     reason = 'stale_pose_or_guard'
                     break
                 distance = math.dist(pose[:2], start_pose[:2])
-                if distance >= .05 and (detail.get('clearance_m') or 0.) >= .04:
+                min_dist = float(self.config.get('escape_min_distance_m', .05))
+                max_dist = float(self.config.get('escape_max_distance_m', .20))
+                if distance >= min_dist and (detail.get('clearance_m') or 0.) >= .04:
                     succeeded, reason = True, 'clearance_restored'
                     break
-                if distance >= .20:
+                if distance >= max_dist:
                     break
                 if self.now()-start > 1.5 and detail.get('reason') == 'predicted_collision':
                     reason = 'escape_blocked'
@@ -380,7 +407,7 @@ class Mission(Node):
     def camera_model(self):
         info=self.camera_info
         if info is None or not info.width or not info.height or any(abs(v)>1e-8 for v in info.d):return None
-        try:transform=self.tf.lookup_transform('base_footprint',self.config['optical_frame'],Time())
+        try:transform=self.tf.lookup_transform(self.base_frame,self.config['optical_frame'],Time())
         except TransformException:return None
         return {'K':np.asarray(info.k).reshape(3,3),'width':info.width,'height':info.height,
                 'base_from_optical':matrix(transform.transform)}
@@ -464,15 +491,18 @@ class Mission(Node):
             completion_pending = False
             for _ in range(self.config['exploration_max_goals']):
                 grid = self.grid
-                inputs = (np.array(grid.data).reshape(grid.info.height, grid.info.width), grid.info.resolution,
-                          (grid.info.origin.position.x, grid.info.origin.position.y), self.position(), self.visited)
+                grid_origin = (grid.info.origin.position.x, grid.info.origin.position.y)
+                grid_data = mask_peers(np.array(grid.data).reshape(grid.info.height, grid.info.width),
+                                       grid.info.resolution, grid_origin, self.config.get('bench_peer_starts'))
+                inputs = (grid_data, grid.info.resolution,
+                          grid_origin, self.position(), self.visited)
                 hints = fresh_hints(self)
                 cooldown = self.config.get('failed_goal_cooldown_sim_seconds', 0.)
                 self.failed_goals = [g for g in self.failed_goals if self.now()-g[2] < cooldown]
                 options = {'clearance': self.config['exploration_clearance_m'],
                            'blocked_goals': [g[:2] for g in self.failed_goals],
                            'segment_length': self.config.get('navigation_segment_length_m', .9),
-                           'axle_offset': AXLE_OFFSET_X}
+                           'axle_offset': getattr(self, 'axle_offset', AXLE_OFFSET_X)}
                 candidates, purpose, pending_surface = self.select_exploration_goal(
                     inputs, hints, options, exhaustive, pending_surface)
                 self.transition('frontiers_selected' if purpose == 'exploration_frontier' else 'observation_viewpoints_selected',
@@ -539,18 +569,28 @@ class Mission(Node):
                     else:
                         self.observation_successes += 1
                     # Observe from the newly reached frontier, not a prerecorded waypoint.
-                    transit = (exhaustive and purpose == 'surface_observation'
+                    transit = (exhaustive and (
+                                   purpose == 'surface_observation'
+                                   or (purpose == 'exploration_frontier' and self.config.get('skip_frontier_transit_scan', False)))
                                and not candidate.get('final_viewpoint', True))
                     if stage and purpose == 'exploration_frontier' and self.prioritize_marker(candidate, options):
                         # Replan on the next iteration. Never mark this location surveyed.
                         continue
-                    if not transit and (exhaustive or not (self.config.get('task_mode')=='mapping_only' and self.targets_ready())):
+                    scan_spacing = float(self.config.get('min_frontier_scan_spacing_m', 0.))
+                    pose_now = self.position()
+                    recently_surveyed = (
+                        purpose == 'exploration_frontier' and scan_spacing > 0. and pose_now is not None
+                        and any(math.hypot(pose_now[0]-s[0], pose_now[1]-s[1]) < scan_spacing for s in self.surveyed))
+                    if not transit and not recently_surveyed and (exhaustive or not (self.config.get('task_mode')=='mapping_only' and self.targets_ready())):
                         self.scan(required=False)
                     if purpose == 'surface_observation' and not transit:
                         pending_surface = None
                 else:
                     pending_surface = None
-                    self.consecutive_failures += 1
+                    if getattr(self, 'last_escape_succeeded', False):
+                        self.consecutive_failures = 0
+                    else:
+                        self.consecutive_failures += 1
                     if cooldown > 0:
                         self.failed_goals.append((candidate['x'], candidate['y'], self.now()))
                         self.transition('goal_temporarily_blocked', goal_map=[candidate['x'], candidate['y']],

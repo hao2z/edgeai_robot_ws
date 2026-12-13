@@ -1,0 +1,18 @@
+{
+  "test_only": true,
+  "events": [
+    {
+      "id": "test-1", "at_s": 0,
+      "english": "Send robot_3 to a new normal rescue at (0.35, 0.0) in the global map.",
+      "test_output": {"op": "create", "task": "s3-a", "map_xy": [0.35, 0.0], "count": 1, "robots": ["robot_3"]}
+    },
+    {
+      "id": "test-2", "at_s": 4,
+      "english": "Move that rescue to 3.25 metres west and 0.20 metres south of marker_1. Keep robot_3 assigned.",
+      "test_output": {"op": "update", "task": "s3-a", "relative_to": "marker_1", "offset_m": [-3.25, -0.2]}
+    }
+  ],
+  "expected": [
+    {"task": "s3-a", "version": 2, "relative_to": "marker_1", "offset_m": [-3.25, -0.2], "robots": ["robot_3"]}
+  ]
+}

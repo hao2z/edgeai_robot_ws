@@ -155,3 +155,7 @@ See [中文中期运行说明](docs/midterm_zh.md) for the new arena, fresh-mapp
 ## Task 1 development
 
 Run `./scripts/run_task1.sh` for one-robot exploration from an empty map (GUI on, requested 2x simulation). It continues beyond the first confirmed targets and exports a versioned map/target handover. See [Task 1 中文说明](docs/task1_zh.md) for completion criteria, marker configuration and validation limits.
+
+## Final Stage 2 local simulation
+
+Run `./scripts/run_stage2.sh --handover artifacts/<stage1-run>/part1` for the four-robot practice arena. See [Stage 2 本地四车救援](docs/stage2_zh.md) for frozen inputs, explicit simulated start poses, joint dwell checks and current limitations.

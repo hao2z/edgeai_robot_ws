@@ -79,10 +79,10 @@ def static_route_available(grid, resolution, origin, start, goal, radius):
 
 
 class Task2ARescue(Rescue):
-    def __init__(self, handover, config):
-        super().__init__()
+    def __init__(self, handover, config, *, robot_count=2, allow_partial=False):
+        super().__init__(robot_count)
         self.config=config
-        self.bundle=load_handover(handover)
+        self.bundle=load_handover(handover, allow_partial=allow_partial)
         self.targets=self.bundle['targets']
         self.completed={}
         self.attempts={t['id']:0 for t in self.targets}
@@ -92,7 +92,7 @@ class Task2ARescue(Rescue):
         self.safe_mode=False
         self.map_data=self.bundle['map_data']
         self.map_origin=self.bundle['origin'][:2]
-        self.zones={t['id']:target_zones(t,config['zones'][t['type']]) for t in self.targets}
+        self.zones={t['id']:target_zones(t,config['zones'][t['type']]) for t in self.targets} if 'zones' in config else {}
 
     def tick(self):
         super().tick()
@@ -112,7 +112,7 @@ class Task2ARescue(Rescue):
             return False
         return (yield from super().wait_route_task(index,pose))
 
-    def ready(self):
+    def ready(self, task='2A'):
         for robot in self.robots:
             for name in ('amcl','map_server','controller_server','planner_server','behavior_server','bt_navigator'):
                 client=robot.create_client(GetState,name+'/get_state')
@@ -128,7 +128,7 @@ class Task2ARescue(Rescue):
         self.wait(lambda:self.grid is not None and all(r.nav.server_is_ready() and r.sample() and r.sample()['valid']
                                                        for r in self.robots),90,'AMCL and Nav2')
         self.task_started=self.now();self.wall_started=time.monotonic()
-        self.event('ready',task='2A',target_ids=[t['id'] for t in self.targets],
+        self.event('ready',task=task,target_ids=[t['id'] for t in self.targets],
                    handover=str(self.bundle['directory']),development_parameters=True)
 
     def departure(self):
@@ -265,6 +265,11 @@ class Task2ARescue(Rescue):
     def enter_safe_mode(self):
         self.safe_mode=True
         results=[]
+        pending = getattr(self, 'pending_goal', None)
+        if pending is not None:
+            self.wait(pending.done, 4., 'last goal acceptance')
+            if pending.result().accepted:
+                self.handles.append(pending.result())
         for handle in list(self.handles):
             handle.cancel_goal_async()
             results.append(handle.get_result_async())

@@ -32,6 +32,25 @@ def _local_file(directory, name):
     return path
 
 
+def read_robot_states(path, cutoff=math.inf):
+    robots = []
+    with path.open(newline='', encoding='utf-8') as stream:
+        for row in csv.DictReader(stream):
+            if row.get('localized') not in ('True', 'False'):
+                raise ValueError('Invalid localization flag')
+            row['localized'] = row['localized'] == 'True'
+            row['task_id'] = row['task_id'] or None
+            for key in ('sample_s', 'x_m', 'y_m', 'yaw_rad', 'linear_mps', 'angular_radps'):
+                row[key] = float(row[key]) if row[key] else None
+            robot = RobotState(**row)
+            if robot.sample_s is not None and robot.sample_s > cutoff:
+                raise ValueError('Post-cutoff robot sample')
+            robots.append(robot)
+    if len(robots) != 4 or len({r.robot_id for r in robots}) != 4:
+        raise ValueError('Expected four distinct robots')
+    return robots
+
+
 def _stage_rows(verified, manifest, targets):
     """Version 1 extensions are optional only for historical completed bundles."""
     if manifest.get('stop_confirmed') is not True:
@@ -43,21 +62,7 @@ def _stage_rows(verified, manifest, targets):
         raise ValueError('Inconsistent stage window')
     if manifest.get('robots_csv') != 'robots.csv' or manifest.get('targets_csv') != 'targets.csv':
         raise ValueError('Unexpected CSV reference')
-    robots = []
-    with verified['robots.csv'].open(newline='', encoding='utf-8') as stream:
-        for row in csv.DictReader(stream):
-            if row.get('localized') not in ('True', 'False'):
-                raise ValueError('Invalid localization flag')
-            row['localized'] = row['localized'] == 'True'
-            row['task_id'] = row['task_id'] or None
-            for key in ('sample_s', 'x_m', 'y_m', 'yaw_rad', 'linear_mps', 'angular_radps'):
-                row[key] = float(row[key]) if row[key] else None
-            robot = RobotState(**row)
-            if robot.sample_s is not None and robot.sample_s > elapsed:
-                raise ValueError('Post-cutoff robot sample')
-            robots.append(robot)
-    if len(robots) != 4 or len({r.robot_id for r in robots}) != 4:
-        raise ValueError('Expected four distinct robots')
+    robots = read_robot_states(verified['robots.csv'], elapsed)
     with verified['targets.csv'].open(newline='', encoding='utf-8') as stream:
         rows = [Target(r['target_id'], int(r['marker_id']), r['kind'], float(r['x_m']),
                        float(r['y_m']), int(r['required_robots']), r['frame_id'])

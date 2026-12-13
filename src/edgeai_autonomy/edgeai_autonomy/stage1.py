@@ -6,10 +6,14 @@ import time
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Twist
-from rclpy.qos import QoSProfile, DurabilityPolicy
+from nav_msgs.msg import Odometry
+from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
+from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Empty, Float64, String
 
 from .drive_odometry import AXLE_OFFSET_X
+from .fleet import fleet_scan
+from .geometry import yaw
 from .stage_contract import Fleet, RobotState, StageClock
 from .task1_artifacts import publish_snapshot
 
@@ -39,6 +43,34 @@ class StageOne:
         node.create_subscription(Empty, '/stage1/end', lambda _: self.end('referee_stop'), 10)
         node.create_subscription(String, '/stage1/robot_state', self.on_peer, 10)
         self.halt = node.create_publisher(Empty, '/stage1/halt', qos)
+        self.peer_starts = node.config.get('bench_peer_starts', {})
+        self.peer_odom = {}
+        self.peer_publisher = None
+        if self.peer_starts:
+            self.peer_publisher = node.create_publisher(LaserScan, '/peer_scan', qos_profile_sensor_data)
+            for name in self.peer_starts:
+                node.create_subscription(Odometry, f'/{name}/odom',
+                    lambda message, name=name: self.peer_odom.__setitem__(name, message),
+                    qos_profile_sensor_data)
+            node.create_timer(.1, self.publish_peer_scan)
+
+    def publish_peer_scan(self):
+        """Track the standby robots from their nominated starts and wheel odometry."""
+        node = self.node
+        pose = node.position()
+        if pose is None:
+            return
+        now = node.now()
+        samples = [dict(zip(('x', 'y', 'yaw'), pose))]
+        for name, (x, y, heading) in self.peer_starts.items():
+            msg = self.peer_odom.get(name)
+            if msg is None or not 0 <= now-stamp(msg) <= .35:
+                return
+            p = msg.pose.pose.position
+            c, s = math.cos(heading), math.sin(heading)
+            samples.append(dict(x=x+c*p.x-s*p.y, y=y+s*p.x+c*p.y,
+                                yaw=heading+yaw(msg.pose.pose.orientation)))
+        self.peer_publisher.publish(fleet_scan(samples, 0, node.get_clock().now().to_msg()))
 
     def receiving(self):
         return (self.reason is None and self.clock.start is not None
@@ -183,7 +215,8 @@ class StageOne:
             try:
                 package = publish_snapshot(node.output, grid, targets, robots, start=start,
                     elapsed=elapsed, reason=self.reason if self.ready and reason != 'exception' else 'exception',
-                    stopped=report['stop']['confirmed'], axle_x=AXLE_OFFSET_X)
+                    stopped=report['stop']['confirmed'], axle_x=getattr(node,'axle_offset',AXLE_OFFSET_X),
+                    base_frame=getattr(node,'base_frame','base_footprint'))
                 report['status'] = package['status']
             except Exception as exc:
                 errors.append('export_failed')

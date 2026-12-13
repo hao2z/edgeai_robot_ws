@@ -14,21 +14,29 @@ FRONT, REAR, HALF_WIDTH = .215, .225, .17
 SAFETY_MARGIN = .025
 
 
-def clearance(points):
+def _clearance_xy(x, y, footprint=None):
+    """Signed distance to a padded rectangle, including its rounded corners."""
+    front, rear, half_width, margin = footprint or (FRONT, REAR, HALF_WIDTH, SAFETY_MARGIN)
+    dx = np.abs(x - (front-rear)/2) - (front+rear)/2
+    dy = np.abs(y) - half_width
+    return (np.hypot(np.maximum(dx, 0.), np.maximum(dy, 0.))
+            + np.minimum(np.maximum(dx, dy), 0.) - margin)
+
+
+def clearance(points, *, radius=0., footprint=None):
     points = np.asarray(points, dtype=float).reshape(-1, 2)
-    # Euclidean distance creates rounded clearance at corners, unlike enlarging
-    # both rectangle axes and accidentally adding sqrt(2) times the corner margin.
-    q = np.abs(points - [(FRONT-REAR)/2, 0.]) - [(FRONT+REAR)/2, HALF_WIDTH]
-    return np.linalg.norm(np.maximum(q, 0.), axis=1) + np.minimum(np.max(q, axis=1), 0.) - SAFETY_MARGIN
+    if radius and footprint is None:
+        return np.linalg.norm(points, axis=1)-radius
+    return _clearance_xy(*points.T, footprint)
 
 
-def swept_check(points, v, w, horizon=None):
+def swept_check(points, v, w, horizon=None, *, radius=0., footprint=None):
     points = np.asarray(points, dtype=float).reshape(-1, 2)
     if not np.all(np.isfinite(points)) or not math.isfinite(v+w):
         return {'safe': False, 'reason': 'invalid_geometry'}
     if not len(points):
         return {'safe': True, 'reason': 'clear', 'clearance_m': None}
-    initial = clearance(points)
+    initial = clearance(points, radius=radius, footprint=footprint)
     intrusion = initial < 0.
     if initial.min() < -.005:
         return {'safe': False, 'reason': 'deep_intrusion', 'clearance_m': float(initial.min())}
@@ -44,11 +52,12 @@ def swept_check(points, v, w, horizon=None):
     # Python iterations per command (two robots, 40 checks/s each).
     times=np.linspace(horizon/steps,horizon,steps)
     c,s=np.cos(w*times)[:,None],np.sin(w*times)[:,None]
-    ax=AXLE_X+(v*s/w if abs(w)>1e-8 else v*times[:,None])
+    axle_x = 0. if radius or footprint else AXLE_X
+    ax=axle_x+(v*s/w if abs(w)>1e-8 else v*times[:,None])
     ay=v*(1-c)/w if abs(w)>1e-8 else 0.
     dx,dy=points[:,0]-ax,points[:,1]-ay
-    local=np.stack((c*dx+s*dy+AXLE_X,-s*dx+c*dy),axis=-1)
-    distances=clearance(local).reshape(steps,len(points))
+    distances = (np.hypot(dx, dy)-radius if radius and footprint is None
+                 else _clearance_xy(c*dx+s*dy+axle_x, -s*dx+c*dy, footprint))
     previous_steps=np.vstack((initial,distances[:-1]))
     collisions=np.any(distances[:,~intrusion]<0.,axis=1) | np.any(
         distances[:,intrusion]<previous_steps[:,intrusion]-1e-7,axis=1)
@@ -62,16 +71,18 @@ def swept_check(points, v, w, horizon=None):
             'clearance_m': float(initial.min()), 'end_clearance_m': float(previous.min())}
 
 
-def limited_command(points, v, w):
+def limited_command(points, v, w, *, radius=0., footprint=None):
     """Preserve requested direction/curvature; reduce speed before a full stop.
 
     Never invent a turn or an escape inside the safety layer. Recheck the entire
     conservative one-second sweep at each candidate speed.
     """
-    original=swept_check(points,v,w)
+    original=swept_check(points,v,w,radius=radius, footprint=footprint)
     if original['safe']:return [v,w],dict(original,speed_scale=1.)
+    if v == w == 0.:
+        return [0.,0.],dict(original,speed_scale=0.)
     for scale in (.75,.5,.25):
-        check=swept_check(points,v*scale,w*scale)
+        check=swept_check(points,v*scale,w*scale,radius=radius, footprint=footprint)
         if check['safe']:
             return [v*scale,w*scale],dict(check,speed_scale=scale,limited_by=original)
     return [0.,0.],dict(original,speed_scale=0.)

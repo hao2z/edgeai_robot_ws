@@ -1,6 +1,7 @@
 """Independent midterm demonstrations and a shared wall-clock task budget."""
 import argparse
 import hashlib
+from itertools import combinations
 import json
 import math
 import os
@@ -55,14 +56,15 @@ def slam_position_errors(trace, trajectory, spawn=SINGLE_SPAWN):
 
 
 class TruthMonitor(Node):
-    def __init__(self, directory, part):
+    def __init__(self, directory, part, robot_count=2):
         super().__init__('midterm_independent_evaluator');self.stamp=0.;self.poses={};self.trace=[];self.last=-1.
         self.create_subscription(Clock,'/clock',self.clock,qos_profile_sensor_data)
         self.mapping_started=None
         self.mapping_sim_started=None
         self.create_subscription(OccupancyGrid,'/map',self.map_received,QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.robot_names = {f'robot{i+1}' for i in range(robot_count)}
         self.gz=GzNode();self.gz.subscribe(Pose_V,'/world/empty/dynamic_pose/info',self.receive)
-        self.recorder=RunRecorder(self,directory,[''] if part=='part1' else ['robot1','robot2'])
+        self.recorder=RunRecorder(self,directory,[''] if part=='part1' else sorted(self.robot_names))
 
     def map_received(self,msg):
         if self.mapping_started is None:
@@ -72,7 +74,7 @@ class TruthMonitor(Node):
     def clock(self,msg):self.stamp=msg.clock.sec+msg.clock.nanosec*1e-9
     def receive(self,msg):
         for p in msg.pose:
-            if p.name in ('robot1','robot2'):self.poses[p.name]=(p.position.x,p.position.y,yaw(p.orientation))
+            if p.name in self.robot_names:self.poses[p.name]=(p.position.x,p.position.y,yaw(p.orientation))
     def tick(self):
         rclpy.spin_once(self,timeout_sec=.02)
         self.recorder.tick(self.stamp)
@@ -80,14 +82,14 @@ class TruthMonitor(Node):
             self.trace.append({'time':self.stamp,'robots':dict(self.poses)});self.last=self.stamp
 
 
-def evaluate(directory,world,part,trace):
+def evaluate(directory,world,part,trace,spawn=SINGLE_SPAWN,arena_targets=None):
     obstacles=collision_polygons(world);overlaps=0;minimum=math.inf;robot_overlap=0
     for sample in trace:
         footprints=[rectangle(*p,.44,.34,offset_x=-.005) for p in sample['robots'].values()]
         for footprint in footprints:
             distance=min(polygon_distance(footprint,o) for o in obstacles)
             minimum=min(minimum,distance);overlaps+=distance==0.
-        if len(footprints)==2:robot_overlap+=polygon_distance(*footprints)==0.
+        robot_overlap+=sum(polygon_distance(a,b)==0. for a,b in combinations(footprints,2))
     checks={'no_static_overlap':overlaps==0,'no_robot_overlap':robot_overlap==0,'truth_samples':len(trace)>10}
     details={'minimum_clearance_m':minimum if math.isfinite(minimum) else None,'overlap_samples':overlaps,'robot_overlap_samples':robot_overlap}
     if part=='part1':
@@ -99,7 +101,7 @@ def evaluate(directory,world,part,trace):
             details['stop'] = evaluate_stop(trace, mission['cutoff_sim_s'])
             checks['stopped_at_cutoff'] = details['stop']['passed']
         # A false loop closure can yield a saved but geometrically wrong map.
-        errors=slam_position_errors(trace,mission.get('trajectory_map',[]))
+        errors=slam_position_errors(trace,mission.get('trajectory_map',[]),spawn)
         details['max_slam_position_error_m']=max(errors) if errors else None
         checks['stable_slam_pose']=len(errors)>10 and max(errors,default=math.inf)<.3
 
@@ -109,8 +111,9 @@ def evaluate(directory,world,part,trace):
             pixels=np.array(Image.open(directory/metadata['image']))
             details['known_free_area_m2']=float(np.count_nonzero(pixels>=250)*metadata['resolution']**2)
             plot_saved_map(directory,metadata,pixels,mission)
-        checks['both_visual_targets']=all(any(d['id']==marker and len(d['relative_position'])==3 and d['relative_frame']=='camera_optical_frame' for d in detections)
-                                          and (directory/f'marker_{marker}.png').exists() for marker in TARGETS)
+        checks['all_visual_targets' if arena_targets else 'both_visual_targets']=all(
+            any(d['id']==marker and len(d['relative_position'])==3 and d['relative_frame']=='camera_optical_frame' for d in detections)
+            and (directory/f'marker_{marker}.png').exists() for marker in (arena_targets or TARGETS))
     else:
         mission=json.loads((directory/'rescue.json').read_text()) if (directory/'rescue.json').exists() else {}
         rescue_events=JsonlTail(directory/'rescue_events.jsonl').poll()
@@ -128,7 +131,7 @@ def evaluate(directory,world,part,trace):
             checks[target['name']+'_true_continuous_hold']=valid
     result={'status':'passed' if all(checks.values()) else 'failed','checks':checks,'details':details}
     (directory/'evaluation.json').write_text(json.dumps(result,indent=2))
-    plot_trace(directory,world,trace)
+    plot_trace(directory,world,trace,arena_targets)
     return result
 
 
@@ -152,19 +155,26 @@ def plot_saved_map(directory, metadata, pixels, mission):
     fig.tight_layout();fig.savefig(directory/'slam_map.png',dpi=150);plt.close(fig)
 
 
-def plot_trace(directory, world, trace):
+def plot_trace(directory, world, trace, arena_targets=None):
     """Human-review artifact; truth is used only after navigation finishes."""
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     from matplotlib.patches import Polygon, Circle, Rectangle
     fig, ax = plt.subplots(figsize=(8, 8))
-    for polygon in collision_polygons(world):
+    polygons = collision_polygons(world)
+    for polygon in polygons:
         ax.add_patch(Polygon(polygon, color='#555555'))
-    ax.add_patch(Rectangle((0, 0), 1.4, 1., facecolor='green', alpha=.12))
-    for target in TARGETS.values():
-        ax.add_patch(Circle(target['center'], target['radius'], fill=False, linestyle='--'))
-        ax.text(*target['center'], target['name'])
+    if arena_targets:
+        for target in arena_targets.values():
+            ax.text(*target['pose'][:2], target['name'])
+        low, high = np.vstack(polygons).min(axis=0)-.1, np.vstack(polygons).max(axis=0)+.1
+    else:
+        ax.add_patch(Rectangle((0, 0), 1.4, 1., facecolor='green', alpha=.12))
+        for target in TARGETS.values():
+            ax.add_patch(Circle(target['center'], target['radius'], fill=False, linestyle='--'))
+            ax.text(*target['center'], target['name'])
+        low, high = (-.2,-.2), (5.2,5.2)
     names=sorted({name for sample in trace for name in sample['robots']})
     for name in names:
         points=np.array([sample['robots'][name][:2] for sample in trace if name in sample['robots']])
@@ -172,8 +182,8 @@ def plot_trace(directory, world, trace):
         line,=ax.plot(points[:,0], points[:,1], label=name)
         ax.plot(*points[0], 'o', color=line.get_color())
         ax.plot(*points[-1], '*', color=line.get_color(), markersize=12)
-    ax.set(xlim=(-.2,5.2), ylim=(-.2,5.2), xlabel='World x (m)', ylabel='World y (m)',
-           title='Midterm ground-truth trajectory (independent evaluation)', aspect='equal')
+    ax.set(xlim=(low[0],high[0]), ylim=(low[1],high[1]), xlabel='World x (m)', ylabel='World y (m)',
+           title='Gazebo trajectory (independent evaluation)', aspect='equal')
     ax.grid(alpha=.2)
     if names:ax.legend()
     fig.tight_layout();fig.savefig(directory/'trajectory.png',dpi=150);plt.close(fig)
@@ -200,7 +210,10 @@ class Session:
         for f in self.logs:f.close()
         self.logs=[]
     def run_part(self,part,world,map_file):
-        d=self.root/part;d.mkdir();monitor=TruthMonitor(d,part);package=Path(get_package_share_directory('edgeai_autonomy'))
+        poses = getattr(self.args, 'spawn_poses', None)
+        arena_targets = getattr(self.args, 'evaluation_targets', None)
+        count = len(poses) if poses else (1 if part=='part1' else 2)
+        d=self.root/part;d.mkdir();monitor=TruthMonitor(d,part,count);package=Path(get_package_share_directory('edgeai_autonomy'))
         sim_start=0. if self.started is not None else None
         speed=self.args.speed
         budget=getattr(self.args, "budget", 780.)
@@ -217,13 +230,22 @@ class Session:
         observed_start=None
         observed_end=None
         try:
-            self.launch(d,'simulation',['ros2','launch','edgeai_autonomy','midterm_simulation.launch.py',f'world:={world}',f'robots:={1 if part=="part1" else 2}',f'gui:={str(self.args.gui).lower()}'])
+            simulation = ['ros2','launch','edgeai_autonomy','midterm_simulation.launch.py',
+                          f'world:={world}',f'robots:={count}',f'gui:={str(self.args.gui).lower()}']
+            if poses:
+                simulation += [f'spawn_poses:={json.dumps(poses)}', 'single_mapper:=true']
+            self.launch(d,'simulation',simulation)
             if part=='part1':
                 self.launch(d,'slam',['ros2','launch','slam_toolbox','online_async_launch.py',f'slam_params_file:={package}/config/midterm_slam.yaml','use_sim_time:=true'])
                 cfg=d/'midterm.yaml';cfg.write_text((getattr(self.args, 'config', None) or package/'config/midterm.yaml').read_text())
                 if stage1:
                     params=yaml.safe_load(cfg.read_text())
                     params.update(stage1=True, mission_timeout_sim_seconds=budget)
+                    if arena_targets:
+                        params.update(normal_marker_ids=[k for k,t in arena_targets.items() if t['type']=='single'],
+                                      cooperative_marker_ids=[k for k,t in arena_targets.items() if t['type']=='cooperative'],
+                                      required_marker_ids=list(arena_targets),
+                                      bench_peer_starts=self.args.peer_starts)
                     cfg.write_text(yaml.safe_dump(params))
                 self.launch(d,'navigation',['ros2','launch','edgeai_autonomy','midterm_navigation.launch.py',f'output:={d}',f'simulation_speed:={speed}',f'config:={cfg}'])
                 common=['--ros-args','-p',f'config:={cfg}','-p',f'output:={d}']
@@ -309,7 +331,7 @@ class Session:
                     raise RuntimeError(f'Shared {budget:g}-second task budget exceeded')
             if not stage1 and speed>1. and sim_start is not None and self.sim_elapsed+monitor.stamp-sim_start>budget:
                 raise RuntimeError(f'Shared {budget:g}-simulation-second debug budget exceeded')
-            result=evaluate(d,world,part,monitor.trace)
+            result=evaluate(d,world,part,monitor.trace,poses[0] if poses else SINGLE_SPAWN,arena_targets)
             if not stage1:
                 print(json.dumps(result),flush=True)
             return result

@@ -4,9 +4,11 @@ import numpy as np
 from sensor_msgs.msg import LaserScan
 from visualization_msgs.msg import Marker, MarkerArray
 
+PEER_FRONT, PEER_REAR, PEER_HALF_WIDTH = .295, .305, .25
+
 
 def robot_markers(samples, stamp):
-    """Both robots in the common map, without merging their same-named TF trees."""
+    """All robots in the common map, without merging their same-named TF trees."""
     result=MarkerArray()
     clear=Marker();clear.action=Marker.DELETEALL;result.markers.append(clear)
     for index,state in enumerate(samples):
@@ -16,7 +18,7 @@ def robot_markers(samples, stamp):
             m.action=Marker.ADD;m.lifetime.sec=2
             m.pose.position.x=state['x'];m.pose.position.y=state['y'];m.pose.position.z=.12
             m.pose.orientation.z=math.sin(state['yaw']/2);m.pose.orientation.w=math.cos(state['yaw']/2)
-            m.color.r,m.color.g,m.color.b=((1.,.2,.15) if index==0 else (.1,.5,1.))
+            m.color.r,m.color.g,m.color.b=((1.,.2,.15),(.1,.5,1.),(.2,.8,.25),(1.,.68,.04))[index]
             m.color.a=1. if state['valid'] else .35
             if kind=='body':
                 m.type=Marker.CUBE;m.scale.x=.44;m.scale.y=.34;m.scale.z=.15
@@ -40,7 +42,7 @@ def peer_scan(own, peer, stamp):
     angles=scan.angle_min+np.arange(360)*scan.angle_increment+own['yaw']-heading
     directions=np.c_[np.cos(angles),np.sin(angles)]
     near=np.full(360,-np.inf);far=np.full(360,np.inf)
-    for axis,bounds in enumerate([(-.305,.295),(-.25,.25)]):
+    for axis,bounds in enumerate([(-PEER_REAR,PEER_FRONT),(-PEER_HALF_WIDTH,PEER_HALF_WIDTH)]):
         parallel=abs(directions[:,axis])<1e-9
         denominator=np.where(parallel,1.,directions[:,axis])
         a=(bounds[0]-origin[axis])/denominator;b=(bounds[1]-origin[axis])/denominator
@@ -50,3 +52,12 @@ def peer_scan(own, peer, stamp):
     hit=(far>=np.maximum(near,0))&(near<10)
     scan.ranges=np.where(hit,np.maximum(near,.02),np.inf).astype(float).tolist()
     return scan
+
+
+def fleet_scan(samples, index, stamp):
+    """Nearest peer envelope on each ray, in this robot's local frame."""
+    scans = [peer_scan(samples[index], other, stamp)
+             for i, other in enumerate(samples) if i != index]
+    if len(scans) > 1:
+        scans[0].ranges = np.minimum.reduce([s.ranges for s in scans]).tolist()
+    return scans[0]

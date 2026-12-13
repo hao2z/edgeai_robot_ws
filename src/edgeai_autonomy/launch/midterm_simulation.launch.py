@@ -21,20 +21,29 @@ def build(context):
     spawn_poses=json.loads(supplied) if supplied else None
     if spawn_poses is not None and (len(spawn_poses)!=count or any(len(p)!=3 or not all(math.isfinite(v) for v in p) for p in spawn_poses)):
         raise ValueError('spawn_poses must provide finite x/y/yaw for each robot')
+    if count > 2 and spawn_poses is None:
+        raise ValueError('Fleet simulation requires explicit start poses')
     gui=LaunchConfiguration('gui').perform(context)=='true'
+    single_mapper=LaunchConfiguration('single_mapper').perform(context)=='true'
     description=Path(get_package_share_directory('edgeai_robot_description'))
     config=yaml.safe_load((Path(get_package_share_directory('edgeai_autonomy'))/'config/midterm.yaml').read_text())
     gz=Path(get_package_share_directory('ros_gz_sim'))
     actions=[IncludeLaunchDescription(PythonLaunchDescriptionSource(str(gz/'launch/gz_sim.launch.py')),
-                                     launch_arguments={'gz_args': f'-r {"" if gui else "-s "}{world}'}.items()),
+                                     launch_arguments={'gz_args': f'-r {"-v 3 " if count>2 else ""}{"" if gui else "-s "}{world}'}.items()),
              Node(package='edgeai_autonomy',executable='simulation_clock')]
     for index in range(count):
-        name=f'robot{index+1}';ns=name if count==2 else ''
+        name=f'robot{index+1}';ns=name if count>1 and not (single_mapper and index==0) else ''
+        camera = count <= 2 or (single_mapper and index == 0)
         robot=ET.fromstring(xacro.process_file(str(description/'urdf/edgeai_robot_real.urdf.xacro')).toxml())
         # Modify the physical sensor joint so Gazebo and the published TF agree.
         pitch=math.radians(config['simulation_camera_upward_pitch_deg'])
         robot.find("joint[@name='camera_joint']/origin").set('rpy',f'0 {-pitch} 0')
         robot.find(".//sensor[@name='rgbd_camera']/update_rate").text=str(config['simulation_camera_rate_hz'])
+        if not camera:
+            # Stage 2 consumes the frozen markers. Avoid four unused RGB-D render streams.
+            for parent in robot.iter():
+                for sensor in parent.findall("sensor[@name='rgbd_camera']"):
+                    parent.remove(sensor)
         for tag in ('topic','odom_topic','tf_topic'):
             for element in robot.iter(tag):element.text=f'/{name}/{element.text.lstrip("/")}'
         robot.attrib['name']=name
@@ -51,6 +60,8 @@ def build(context):
                 ('camera/image','sensor_msgs/msg/Image','Image','[','camera/image'),
                 ('camera/depth_image','sensor_msgs/msg/Image','Image','[','camera/depth_image'),
                 ('camera/camera_info','sensor_msgs/msg/CameraInfo','CameraInfo','[','camera/camera_info')]
+        if not camera:
+            topics=[t for t in topics if not t[0].startswith('camera/')]
         actions.append(Node(package='ros_gz_bridge',executable='parameter_bridge',namespace=ns,name='sensor_bridge',
                             arguments=[f'/{name}/{t}@{ros}{direction}gz.msgs.{gztype}' for t,ros,gztype,direction,dest in topics],
                             remappings=[(f'/{name}/{t}',f'/{ns}/{dest}' if ns else f'/{dest}') for t,ros,gztype,direction,dest in topics]))
@@ -60,4 +71,5 @@ def build(context):
 
 def generate_launch_description():
     return LaunchDescription([DeclareLaunchArgument('world'),DeclareLaunchArgument('robots',default_value='1'),
-                              DeclareLaunchArgument('gui',default_value='false'),DeclareLaunchArgument('spawn_poses',default_value=''),OpaqueFunction(function=build)])
+                              DeclareLaunchArgument('gui',default_value='false'),DeclareLaunchArgument('spawn_poses',default_value=''),
+                              DeclareLaunchArgument('single_mapper',default_value='false'),OpaqueFunction(function=build)])

@@ -70,19 +70,19 @@ def evaluate(root, world, trace, config, report):
         'overlap_samples':overlap,'peer_overlap_samples':peer_overlap,'development_parameters_only':True}
 
 
-def rviz_config(directory):
+def rviz_config(directory, fleet=False):
     desc=Path(get_package_share_directory('edgeai_robot_description'))
     view=yaml.safe_load((desc/'rviz/realistic_robot.rviz').read_text());v=view['Visualization Manager']
     v['Global Options']['Fixed Frame']='map'
     for d in v['Displays']:
         if d.get('Class')=='rviz_default_plugins/Map':d['Enabled']=d['Value']=True
         if d.get('Class')=='rviz_default_plugins/RobotModel':d['Enabled']=d['Value']=False
-    v['Displays'].append({'Class':'rviz_default_plugins/MarkerArray','Name':'Both robots','Enabled':True,'Value':True,
+    v['Displays'].append({'Class':'rviz_default_plugins/MarkerArray','Name':'Stage 2 fleet' if fleet else 'Both robots','Enabled':True,'Value':True,
         'Namespaces':{},'Topic':{'Value':'/midterm/robots','Depth':5,'Reliability Policy':'Reliable','Durability Policy':'Volatile','History Policy':'Keep Last'}})
     v['Views']['Current'].update({'Target Frame':'map','Distance':8.5,'Pitch':1.45,'Yaw':0.,'Focal Point':{'X':2.,'Y':-2.,'Z':0.}})
     text=yaml.safe_dump(view)
     for t in ('map','scan','odom','robot_description','camera/image','camera/depth_image'):text=text.replace('/'+t,'/robot1/'+t)
-    path=directory/'task2a.rviz';path.write_text(text);return path
+    path=directory/('stage2.rviz' if fleet else 'task2a.rviz');path.write_text(text);return path
 
 
 def main():
