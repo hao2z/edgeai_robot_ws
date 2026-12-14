@@ -74,7 +74,7 @@ def clearance_at(data, resolution, origin, position):
     return float(ndimage.distance_transform_edt(free)[row,col]*resolution)
 
 
-def frontier_goals(data, resolution, origin, robot, visited, clearance=0.40, blocked_goals=(), segment_length=.9, axle_offset=0.):
+def frontier_goals(data, resolution, origin, robot, visited, clearance=0.40, blocked_goals=(), segment_length=.9, axle_offset=0., min_frontier_cells=3, distance_power=1.0, heading_weight=0.0):
     """Cluster free/unknown boundaries; choose reachable, cleared observation cells.
 
     All inputs are live occupancy-grid data. There are no arena coordinates or
@@ -98,14 +98,14 @@ def frontier_goals(data, resolution, origin, robot, visited, clearance=0.40, blo
     candidates = []
     for label in range(1, count+1):
         fy, fx = np.where(labels == label)
-        if len(fx) < 4:
+        if len(fx) < max(4, min_frontier_cells):
             continue
         # A single frontier may wrap around a room: its centroid can be in
         # already explored space. Split it spatially before choosing viewpoints.
         bins = np.c_[fx//max(1, round(0.6/resolution)), fy//max(1, round(0.6/resolution))]
         for patch in np.unique(bins, axis=0):
             selected = np.all(bins == patch, axis=1)
-            if selected.sum() < 3:
+            if selected.sum() < min_frontier_cells:
                 continue
             cx = origin[0]+(fx[selected].mean()+0.5)*resolution
             cy = origin[1]+(fy[selected].mean()+0.5)*resolution
@@ -115,13 +115,15 @@ def frontier_goals(data, resolution, origin, robot, visited, clearance=0.40, blo
             travel = math.hypot(x-robot[0], y-robot[1])
             if travel < 0.45 or distance[index] > 0.9**2 or any(math.hypot(x-v[0], y-v[1]) < 0.55 for v in visited):
                 continue
-            score = int(selected.sum())*resolution/(0.5+travel)
+            score = int(selected.sum())*resolution/(0.5+travel**distance_power)
             candidates.append({'x': x, 'y': y, 'yaw': math.atan2(cy-y, cx-x),
                                'score': score, 'frontier_cells': int(selected.sum())})
     # A visited transit cell is still a valid route to an unvisited frontier.
     # Candidate destinations above are filtered; filtering the short waypoint
     # again would strand exploration behind a shared corridor.
-    return incremental_goals(safe, seed, resolution, origin, robot, blocked_goals, candidates, segment_length=segment_length, axle_offset=axle_offset)
+    return incremental_goals(safe, seed, resolution, origin, robot, blocked_goals, candidates,
+                             segment_length=segment_length, axle_offset=axle_offset,
+                             distance_power=distance_power, heading_weight=heading_weight)
 
 
 def observation_goals(data, resolution, origin, robot, visited, hints, clearance=0.40, standoff=1.0, blocked_goals=(), segment_length=.9, axle_offset=0.):
@@ -219,7 +221,7 @@ def visible_surface_cells(data, resolution, origin, position, surface_cells, max
     return visible
 
 
-def coverage_goals(data, resolution, origin, robot, visited, clearance=0.40, blocked_goals=(), visited_radius=0.65, segment_length=.9, viewpoint_clearance=None, axle_offset=0., allow_stationary=False, visibility_range=None, visibility_dedup_radius=0.10):
+def coverage_goals(data, resolution, origin, robot, visited, clearance=0.40, blocked_goals=(), visited_radius=0.65, segment_length=.9, viewpoint_clearance=None, axle_offset=0., allow_stationary=False, visibility_range=None, visibility_dedup_radius=0.10, min_surface_gain=1, distance_power=1.0, heading_weight=0.0):
     """Observe mapped surfaces when lidar frontiers no longer cover camera needs.
 
     With visibility_range=None, preserve the legacy radius exclusion. Otherwise
@@ -263,7 +265,7 @@ def coverage_goals(data, resolution, origin, robot, visited, clearance=0.40, blo
         gain = 1
         if visibility_range is not None:
             gain = int(np.count_nonzero(visible_surface_cells(grid, resolution, origin, (x,y), surface_cells, visibility_range) & ~seen))
-            if not gain:
+            if gain < min_surface_gain:
                 continue
         candidate = {'x': x, 'y': y, 'yaw': math.atan2(y-robot[1], x-robot[0]),
                      'score': gain/(0.5+travel), 'source': 'mapped_surface_coverage'}
@@ -271,10 +273,11 @@ def coverage_goals(data, resolution, origin, robot, visited, clearance=0.40, blo
             candidate['surface_gain'] = gain
         candidates.append(candidate)
     return incremental_goals(safe, seed, resolution, origin, robot, blocked_goals, candidates, minimum_travel=0. if allow_stationary else .45,
-                             segment_length=segment_length, axle_offset=axle_offset)
+                             segment_length=segment_length, axle_offset=axle_offset,
+                             distance_power=distance_power, heading_weight=heading_weight)
 
 
-def incremental_goals(safe, seed, resolution, origin, robot, visited, candidates, minimum_travel=0.45, segment_length=.9, axle_offset=0.):
+def incremental_goals(safe, seed, resolution, origin, robot, visited, candidates, minimum_travel=0.45, segment_length=.9, axle_offset=0., distance_power=1.0, heading_weight=0.0):
     # Follow a bounded known-free path segment before observing/replanning.
     # Long goals beside unknown shadows can become invalid as SLAM updates.
     distances, parents, queue = {seed: 0.0}, {}, [(0.0, seed)]
@@ -307,7 +310,11 @@ def incremental_goals(safe, seed, resolution, origin, robot, visited, candidates
             continue
         score = candidate['score']
         if 'frontier_cells' in candidate:
-            score = candidate['frontier_cells']*resolution/(0.5+distances[cell])
+            path_dist = distances[cell]
+            score = candidate['frontier_cells']*resolution/(0.5 + path_dist**distance_power)
+            if heading_weight > 0.0:
+                bearing = math.atan2(candidate['y']-robot[1], candidate['x']-robot[0])
+                score *= 1.0 + heading_weight * math.cos(wrap(bearing - robot[2]))
         scored.append((score, cell, candidate))
     result = []
     for score, cell, candidate in sorted(scored, key=lambda item: item[0], reverse=True):

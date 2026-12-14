@@ -21,7 +21,9 @@ from .geometry import matrix
 class Detector(Node):
     def __init__(self):
         super().__init__('aruco_detector')
-        self.set_parameters([Parameter('use_sim_time', value=True)])
+        self.declare_parameter('simulation', True)
+        self.simulation = bool(self.get_parameter('simulation').value)
+        self.set_parameters([Parameter('use_sim_time', value=self.simulation)])
         self.declare_parameter('config', '')
         self.declare_parameter('output', '')
         self.config = yaml.safe_load(Path(self.get_parameter('config').value).read_text())
@@ -68,11 +70,16 @@ class Detector(Node):
         if self.info is None or stamp-self.last_processed < 0.18:
             return
         self.last_processed = stamp
-        if image.encoding != 'rgb8':
+        if image.encoding == 'rgb8':
+            rgb = np.ndarray((image.height, image.width, 3), np.uint8,
+                             buffer=image.data, strides=(image.step, 3, 1)).copy()
+        elif not getattr(self, 'simulation', True) and image.encoding == 'bgr8':
+            bgr = np.ndarray((image.height, image.width, 3), np.uint8,
+                             buffer=image.data, strides=(image.step, 3, 1))
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        else:
             return
-        rgb = np.ndarray((image.height, image.width, 3), np.uint8,
-                         buffer=image.data, strides=(image.step, 3, 1)).copy()
-        if stamp-self.last_debug > 2:
+        if getattr(self, 'config', {}).get('save_debug_camera', True) and stamp-self.last_debug > 2:
             cv2.imwrite(str(self.output/f'camera_{int(stamp):04d}.png'), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
             self.last_debug = stamp
         corners, ids, _ = self.detector.detectMarkers(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
@@ -89,13 +96,21 @@ class Detector(Node):
         try:
             transform = self.tf.lookup_transform('map', self.config['optical_frame'], Time.from_msg(image.header.stamp))
         except TransformException:
-            return
+            if self.simulation:
+                return
+            try:
+                transform = self.tf.lookup_transform('map', self.config['optical_frame'], Time())
+            except TransformException:
+                return
         map_camera = matrix(transform.transform)
         camera_matrix = np.array(self.info.k).reshape(3, 3)
         distortion = np.array(self.info.d)
+        allowed_ids = self.config['normal_marker_ids'] + self.config.get('cooperative_marker_ids', [])
+        accept_any = bool(self.config.get('accept_any_marker_id', False))
+        min_confirm_px = float(self.config.get('min_confirm_side_px', 22))
         for points, marker in zip(corners, ids.flatten()):
             marker = int(marker)
-            if marker not in self.config['normal_marker_ids'] + self.config.get('cooperative_marker_ids', []):
+            if not accept_any and marker not in allowed_ids:
                 continue
             points = points.reshape(4, 2)
             min_side = min(np.linalg.norm(points[(i+1)%4]-points[i]) for i in range(4))
@@ -139,7 +154,7 @@ class Detector(Node):
                                   'confirmed': False}
             # Small/oblique detections may guide another observation, but never
             # enter the confirmed target history or trigger rescue handover.
-            if min_side < 22:
+            if min_side < min_confirm_px:
                 continue
             history = self.observations.setdefault(marker, deque(maxlen=30))
             if len(history) >= 3 and np.linalg.norm(position-np.median([h['position'] for h in history], axis=0)) > 0.25:

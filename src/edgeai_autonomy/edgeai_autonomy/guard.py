@@ -15,6 +15,76 @@ from rclpy.qos import qos_profile_sensor_data
 from .motion_safety import limited_command, swept_check, escape_command, clearance, SAFETY_MARGIN
 
 
+def filter_thin_scan(ranges, angle_increment, range_min,
+                     angle_min=0.0, max_range=0.32, max_cluster_width_m=0.030, jump_m=0.10,
+                     rear_left_only=True):
+    """Remove isolated thin self-cable hits (e.g. rear-left USB/power cable).
+
+    Only filters contiguous clusters within max_range (default 0.32 m) whose
+    physical arc width is <= max_cluster_width_m (3.0 cm) and whose immediate
+    neighbors on both sides are farther by at least jump_m. When rear_left_only
+    is True, filtering is restricted to the rear-left chassis quadrant so thin
+    cardboard partition edges ahead of the robot are NEVER filtered.
+    """
+    arr = np.asarray(ranges, dtype=float)
+    n = len(arr)
+    if n < 16 or not math.isfinite(angle_increment) or angle_increment == 0.:
+        return arr.copy()
+    out = arr.copy()
+    valid = np.isfinite(arr) & (arr >= range_min)
+    clusters = []
+    i = 0
+    while i < n:
+        if not valid[i]:
+            i += 1
+            continue
+        start = i
+        i += 1
+        while i < n and valid[i] and abs(arr[i] - arr[i - 1]) <= jump_m:
+            i += 1
+        clusters.append((start, i - 1))
+    if (len(clusters) >= 2 and clusters[0][0] == 0 and clusters[-1][1] == n - 1
+            and abs(arr[0] - arr[n - 1]) <= jump_m):
+        first_s, first_e = clusters.pop(0)
+        last_s, last_e = clusters.pop()
+        clusters.append((last_s, first_e + n))
+
+    def neighbor_range(idx, step):
+        for offset in (1, 2):
+            j = (idx + step * offset) % n
+            val = arr[j]
+            if np.isposinf(val):
+                return float('inf')
+            if math.isfinite(val) and val >= range_min:
+                return float(val)
+        return float('inf')
+
+    inc = abs(float(angle_increment))
+    for s, e in clusters:
+        count = e - s + 1
+        idxs = [k % n for k in range(s, e + 1)]
+        vals = arr[idxs]
+        c_min = float(vals.min())
+        c_max = float(vals.max())
+        if c_min > max_range:
+            continue
+        if rear_left_only:
+            mid_idx = idxs[len(idxs) // 2]
+            ang = math.atan2(math.sin(angle_min + mid_idx * angle_increment),
+                             math.cos(angle_min + mid_idx * angle_increment))
+            # Rear-left quadrant: x < 0, y >= -0.05 (roughly 95° .. 180° or -180° .. -150°)
+            if not (ang >= math.radians(95.) or ang <= math.radians(-150.)):
+                continue
+        width_m = count * inc * float(np.median(vals))
+        if width_m > max_cluster_width_m:
+            continue
+        left_r = neighbor_range(s % n, -1)
+        right_r = neighbor_range(e % n, +1)
+        if left_r >= c_max + jump_m and right_r >= c_max + jump_m:
+            out[idxs] = float('inf')
+    return out
+
+
 class Guard(Node):
     STOP_FRONT = 0.29
     STOP_REAR = 0.25
@@ -53,6 +123,8 @@ class Guard(Node):
         self.require_peer_scan = self.get_parameter("require_peer_scan").value
         self.declare_parameter('predictive_guard', False)
         self.predictive_guard = self.get_parameter('predictive_guard').value
+        self.declare_parameter('filter_thin_obstacles', False)
+        self.filter_thin_obstacles = bool(self.get_parameter('filter_thin_obstacles').value)
         self.lidar_points = np.empty((0, 2))
         self.peer_points = np.empty((0, 2))
         self.scan_valid = False
@@ -65,6 +137,9 @@ class Guard(Node):
         self.publisher = self.create_publisher(Twist, 'cmd_vel', 10)
         self.status = self.create_publisher(String, 'autonomy/guard', 10)
         self.detail = self.create_publisher(String, 'autonomy/guard_detail', 10)
+        self.filtered_scan_pub = (
+            self.create_publisher(LaserScan, 'scan_filtered', qos_profile_sensor_data)
+            if self.filter_thin_obstacles else None)
         self.create_subscription(Twist, 'cmd_vel_nav', self.command, 10)
         self.create_subscription(LaserScan, 'scan', self.scan, qos_profile_sensor_data)
         self.create_subscription(Empty, 'autonomy/heartbeat', self.heartbeat, 10)
@@ -102,7 +177,23 @@ class Guard(Node):
     def scan(self, msg):
         self.scan_at = time.monotonic()
         self.scan_sim_stamp = msg.header.stamp.sec+msg.header.stamp.nanosec*1e-9
-        ranges = np.array(msg.ranges)
+        ranges = np.array(msg.ranges, dtype=float)
+        if getattr(self, 'filter_thin_obstacles', False):
+            ranges = filter_thin_scan(ranges, msg.angle_increment, msg.range_min, angle_min=msg.angle_min)
+            pub = getattr(self, 'filtered_scan_pub', None)
+            if pub is not None:
+                filtered = LaserScan()
+                filtered.header = msg.header
+                filtered.angle_min = msg.angle_min
+                filtered.angle_max = msg.angle_max
+                filtered.angle_increment = msg.angle_increment
+                filtered.time_increment = msg.time_increment
+                filtered.scan_time = msg.scan_time
+                filtered.range_min = msg.range_min
+                filtered.range_max = msg.range_max
+                filtered.ranges = [float(r) for r in ranges]
+                filtered.intensities = list(msg.intensities)
+                pub.publish(filtered)
         angles = msg.angle_min + np.arange(len(ranges))*msg.angle_increment
         valid = np.isfinite(ranges) & (ranges >= msg.range_min)
         dx, dy, heading = getattr(self, 'lidar_pose', (.10, .08, 0.))

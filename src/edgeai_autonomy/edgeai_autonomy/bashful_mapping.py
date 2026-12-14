@@ -27,9 +27,10 @@ from .stage1 import StageEnded, stamp
 
 # Axle-centred padded envelope. Check that the entire robot fits before driving.
 RADIUS = .39
-# Bashful's camera faces the end farther from the wheel axle.
-# The simulation's axle sits closer to its front, so swap fore and aft.
-BASHFUL_BODY_M = (REAR+AXLE_X, FRONT-AXLE_X, 2*HALF_WIDTH)
+# Confirmed from physical robot + tf_camera (x=+0.09 m) + tf_lidar (x=0.0 m):
+# drive axle is near the front (+x, ~12.75 cm to front bumper), while the NUC
+# and caster wheels extend ~31.25 cm behind the axle (-x).
+BASHFUL_BODY_M = (0.13, 0.29, 0.34)
 LIDAR_POSE = [0., .09, 0.]
 SERVERS = [
     ('nav2_controller', 'controller_server'),
@@ -45,7 +46,7 @@ def planner_radius(footprint):
     _, _, half, margin = footprint
     # Global paths need straight-through clearance. The local footprint and
     # swept-laser guard account for the longer fore/aft envelope during turns.
-    return half+margin+.02
+    return half+margin
 
 
 def configure_nav(path, turn_speed, footprint=None):
@@ -66,15 +67,19 @@ def configure_nav(path, turn_speed, footprint=None):
             p.update(footprint=json.dumps([[front, half], [front, -half],
                                           [-rear, -half], [-rear, half]]), footprint_padding=margin)
         layer = 'voxel_layer' if name == 'local_costmap' else 'obstacle_layer'
-        p[layer]['scan']['topic'] = '/lidar/scan'
+        p[layer]['scan']['topic'] = '/lidar/scan_filtered'
         p[layer]['scan']['inf_is_valid'] = True
     cfg['controller_server']['ros__parameters']['FollowPath'].update(
-        desired_linear_vel=.09, lookahead_dist=.28, rotate_to_heading_angular_vel=turn_speed,
-        min_approach_linear_velocity=.085, regulated_linear_scaling_min_speed=.085)
+        desired_linear_vel=.25, lookahead_dist=.35, rotate_to_heading_angular_vel=turn_speed,
+        max_angular_accel=5.0,
+        min_approach_linear_velocity=.12, regulated_linear_scaling_min_speed=.12)
+    cfg['controller_server']['ros__parameters']['general_goal_checker'].update(
+        xy_goal_tolerance=.20, yaw_goal_tolerance=3.14)
     cfg['behavior_server']['ros__parameters']['max_rotational_vel'] = turn_speed
     cfg['velocity_guard'] = {'ros__parameters': dict(
-        use_sim_time=False, predictive_guard=True, body_radius=radius, lidar_pose=LIDAR_POSE,
-        max_linear=.09, max_angular=turn_speed)}
+        use_sim_time=False, predictive_guard=True, filter_thin_obstacles=True,
+        body_radius=radius, lidar_pose=LIDAR_POSE,
+        max_linear=.25, max_angular=turn_speed)}
     if footprint:
         cfg['velocity_guard']['ros__parameters']['real_footprint'] = list(footprint)
     cfg['lifecycle_manager'] = {'ros__parameters': dict(
@@ -312,6 +317,13 @@ class BashfulMission(Mission):
                             yaw_delta_rad=math.remainder(yaw(p1.orientation)-yaw(p0.orientation),math.tau))
 
     def scan(self, radians=2*math.pi, required=True):
+        if self.config.get('detect_markers'):
+            ok = super().scan(radians=radians, required=required)
+            pose = self.position()
+            if not ok and pose is not None and self.guard_detail.get('scan_valid'):
+                self.surveyed_axle.append(pose[:2])
+                self.surveyed.append(pose[:2])
+            return ok
         # A full lidar rotation is already received each laser scan.
         pose = self.position()
         if pose is not None and self.guard_detail.get('scan_valid'):
@@ -323,7 +335,10 @@ class BashfulMission(Mission):
     def select_exploration_goal(self, inputs, hints, options, exhaustive, pending_surface):
         goals, purpose, pending = super().select_exploration_goal(
             inputs, hints, options, exhaustive, pending_surface)
-        if not goals:
+        min_targets = int(self.config.get('expected_target_count', 0))
+        skip_surface = bool(self.config.get('skip_surface_observation', False)) and (
+            min_targets <= 0 or len(self.targets) >= min_targets)
+        if not goals and not skip_surface:
             # Small practice arenas can have no candidate at the simulator's
             # 45–60 cm thresholds even though a shorter observation leg is feasible.
             options = {**options, 'segment_length': min(.45, options['segment_length'])}
@@ -357,25 +372,43 @@ def main():
     parser.add_argument('--turn-speed', type=float, default=.28,
                         help='Guard and Nav2 angular speed limit in rad/s')
     parser.add_argument('--start-slam', action='store_true', help='Start a fresh SLAM session')
+    parser.add_argument('--detect-markers', action='store_true', help='Run live ArUco perception node')
+    parser.add_argument('--expected-targets', type=int, default=2,
+                        help='Stop surface sweep once this many ArUco targets are confirmed (0=skip sweep)')
     args = parser.parse_args()
     if args.survey_only and not args.rgb_samples:
         args.rgb_samples = 12
     if not math.isfinite(args.budget) or args.budget < 10:
         parser.error('Budget must be at least 10 seconds')
-    if not .12 <= args.turn_speed <= .50:
-        parser.error('Turn speed must be between 0.12 and 0.50 rad/s')
+    if not .12 <= args.turn_speed <= .90:
+        parser.error('Turn speed must be between 0.12 and 0.90 rad/s')
     if args.body_m and not all(math.isfinite(x) and .08 <= x <= 1. for x in args.body_m):
         parser.error('Invalid measured body dimensions')
-    footprint = None if args.body_m is None else (*args.body_m[:2], args.body_m[2]/2, .09)
+    footprint = None if args.body_m is None else (*args.body_m[:2], args.body_m[2]/2, .05)
     radius = planner_radius(footprint)
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
     mission_config = yaml.safe_load((args.config_dir/'task1.yaml').read_text())
     mission_config.update(stage1=True, survey_only=args.survey_only, drive_check=args.drive_check, calibrate_drive=args.calibrate_drive, base_frame='base_link', axle_offset_m=0.,
+                          detect_markers=args.detect_markers,
+                          normal_marker_ids=[1, 8], cooperative_marker_ids=[2, 10],
+                          optical_frame='realsense_camera_color_optical_frame',
+                          accept_any_marker_id=True, save_debug_camera=False,
+                          min_observations=2, max_reprojection_error_px=3.0, min_confirm_side_px=16.0,
+                          expected_target_count=args.expected_targets if args.detect_markers else 0,
                           require_survey_camera_progress=False, camera_aware_observation=False,
-                          global_planner_radius_m=radius, exploration_clearance_m=radius+.01,
+                          global_planner_radius_m=radius, exploration_clearance_m=radius,
+                          observation_clearance_m=radius+.05, surface_viewpoint_clearance_m=radius+.05,
+                          turn_staging_clearance_m=radius+.05,
+                          surface_visibility_range_m=2.0, surface_dedup_radius_m=.90, min_surface_gain=8,
                           real_footprint=list(footprint) if footprint else None,
-                          navigation_segment_length_m=.9, failed_goal_cooldown_sim_seconds=18.,
+                          navigation_segment_length_m=2.0, navigation_timeout_sim_seconds=25.,
+                          nav_stall_sim_seconds=5., failed_goal_cooldown_sim_seconds=18.,
+                          max_consecutive_navigation_failures=0,
+                          min_frontier_cells=8, frontier_distance_power=2.0, frontier_heading_weight=0.5,
+                          skip_surface_observation=True,
+                          skip_frontier_transit_scan=True,
+                          min_frontier_scan_spacing_m=1.8 if args.detect_markers else 2.5,
                           mission_timeout_sim_seconds=args.budget)
     mission_yaml = args.output/'mission.yaml'
     mission_yaml.write_text(yaml.safe_dump(mission_config))
@@ -412,7 +445,16 @@ def main():
         if node.count_publishers('/cmd_vel'):
             raise RuntimeError('A /cmd_vel publisher is already active')
         launch('guard', [sys.executable, '-c', 'from edgeai_autonomy.guard import main; main()'],
-               ('-r', 'scan:=/lidar/scan'))
+               ('-r', 'scan:=/lidar/scan', '-r', 'scan_filtered:=/lidar/scan_filtered'))
+        if args.detect_markers:
+            with (args.output/'detector.log').open('wb') as log:
+                children.append(subprocess.Popen(
+                    [sys.executable, '-c', 'from edgeai_autonomy.detector import main; main()',
+                     '--ros-args', '-p', 'simulation:=false', '-p', f'config:={mission_yaml}',
+                     '-p', f'output:={args.output}',
+                     '-r', '/camera/image:=/realsense/color/image_raw',
+                     '-r', '/camera/camera_info:=/realsense/color/camera_info'],
+                    stdout=log, stderr=subprocess.STDOUT))
         if args.start_slam:
             if node.count_publishers('/map'):
                 raise RuntimeError('Stop the previous map publisher before starting fresh SLAM')
@@ -420,7 +462,7 @@ def main():
                       /'mapper_params_online_async.yaml')
             slam = yaml.safe_load(config.read_text())
             slam['slam_toolbox']['ros__parameters'].update(
-                use_sim_time=False, scan_topic='/lidar/scan', base_frame='base_link',
+                use_sim_time=False, scan_topic='/lidar/scan_filtered', base_frame='base_link',
                 min_pass_through=1, map_update_interval=1., minimum_travel_distance=.08, minimum_travel_heading=.12)
             slam_yaml = args.output/'slam.yaml'
             slam_yaml.write_text(yaml.safe_dump(slam))

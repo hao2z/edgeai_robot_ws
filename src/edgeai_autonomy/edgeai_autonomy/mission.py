@@ -192,7 +192,9 @@ class Mission(Node):
                      or abs(math.atan2(math.sin(pose[2]-stalled_pose[2]), math.cos(pose[2]-stalled_pose[2]))) > .05)
             if not blocked or moved:
                 stalled_since, stalled_pose = (self.now(), pose) if blocked else (None, None)
-            if pose is None or progress_pose is None or math.dist(pose[:2], progress_pose[:2]) > .10:
+            if (pose is None or progress_pose is None
+                    or math.dist(pose[:2], progress_pose[:2]) > .10
+                    or abs(math.atan2(math.sin(pose[2]-progress_pose[2]), math.cos(pose[2]-progress_pose[2]))) > .25):
                 progress_since, progress_pose = self.now(), pose
             stall_limit = self.config.get('guard_stall_sim_seconds', 0.)
             nav_stall_limit = self.config.get('nav_stall_sim_seconds', 0.) if isinstance(goal, NavigateToPose.Goal) else 0.
@@ -288,18 +290,22 @@ class Mission(Node):
             if cmd:
                 self.last_escape_succeeded = bool(self.escape_guard(cmd))
             if not self.last_escape_succeeded and self.last_action_result.get('reason') in ('nav_stalled', 'timeout'):
-                self.last_escape_succeeded = bool(
-                    self.recover_planning_clearance()
-                    or self.escape_guard([-0.05, 0.0])
-                    or self.escape_guard([0.05, 0.0]))
+                if self.recover_planning_clearance():
+                    self.last_escape_succeeded = True
+                else:
+                    self.last_escape_distance = 0.
+                    if self.escape_guard([-0.05, 0.0]):
+                        self.last_escape_succeeded = True
+                    elif getattr(self, 'last_escape_distance', 0.) < .05:
+                        self.last_escape_succeeded = bool(self.escape_guard([0.05, 0.0]))
         return result
 
     def recover_planning_clearance(self):
         """An ended Nav2 action may leave its start inside the inflated map."""
         pose=self.position()
-        if pose is None or time.monotonic()-self.guard_received>1.5:
-            return False
         grid=self.grid
+        if pose is None or grid is None or time.monotonic()-self.guard_received>1.5:
+            return False
         target=self.config.get('exploration_clearance_m',self.config['global_planner_radius_m']+.01)
         peers = getattr(self, 'config', {}).get('bench_peer_starts')
         grid_data = mask_peers(np.asarray(grid.data).reshape(grid.info.height,grid.info.width),
@@ -354,31 +360,35 @@ class Mission(Node):
             self.transition('escape_unavailable', guard_detail=detail)
             return False
         self.transition('escape_started', requested_v_w=command)
-        start, deadline = self.now(), time.monotonic()+8.
+        start, deadline = self.now(), time.monotonic()+max(12., self.config.get('escape_max_sim_seconds', 4.)*2.5)
         succeeded, reason = False, 'bounded_distance_or_time'
+        min_dist = float(self.config.get('escape_min_distance_m', .05))
+        target_dist = max(min_dist, float(self.config.get('escape_target_distance_m', min_dist)))
+        max_dist = max(target_dist, float(self.config.get('escape_max_distance_m', .20)))
         try:
             while self.now()-start < self.config.get('escape_max_sim_seconds', 4.) and time.monotonic()<deadline:
+                msg = Twist()
+                msg.linear.x = command[0]
+                self.stop.publish(msg)  # Same live swept-footprint guard as every Nav2 command.
                 self.tick()
                 pose, detail = self.position(), self.guard_detail
-                if pose is None or time.monotonic()-self.guard_received > 1.5 or detail.get('reason') == 'stale_input':
+                if pose is None or time.monotonic()-self.guard_received > 1.5 or (self.now()-start > .5 and detail.get('reason') == 'stale_input'):
                     reason = 'stale_pose_or_guard'
                     break
                 distance = math.dist(pose[:2], start_pose[:2])
-                min_dist = float(self.config.get('escape_min_distance_m', .05))
-                max_dist = float(self.config.get('escape_max_distance_m', .20))
                 if distance >= min_dist and (detail.get('clearance_m') or 0.) >= .04:
                     succeeded, reason = True, 'clearance_restored'
-                    break
+                    if distance >= target_dist:
+                        break
                 if distance >= max_dist:
                     break
                 if self.now()-start > 1.5 and detail.get('reason') == 'predicted_collision':
                     reason = 'escape_blocked'
                     break
-                msg = Twist()
-                msg.linear.x = command[0]
-                self.stop.publish(msg)  # Same live swept-footprint guard as every Nav2 command.
         finally:
             self.stop.publish(Twist())
+        final_pose = self.position()
+        self.last_escape_distance = math.dist(final_pose[:2], start_pose[:2]) if final_pose is not None else 0.
         self.transition('escape_result', succeeded=succeeded, reason=reason,
                         elapsed_sim_seconds=self.now()-start, start_pose_map=start_pose)
         return succeeded
@@ -454,13 +464,34 @@ class Mission(Node):
                     standoff=self.config.get('observation_standoff_m',1.0))
         purpose = ('surface_observation' if pending_surface is not None else 'marker_observation') if candidates else 'exploration_frontier'
         if not candidates:
-            candidates = frontier_goals(*inputs, **options)
-        if not candidates and (exhaustive or not self.targets_ready()):
+            frontier_opts = dict(options)
+            if self.config.get('min_frontier_cells'):
+                frontier_opts['min_frontier_cells'] = int(self.config['min_frontier_cells'])
+            if self.config.get('frontier_distance_power'):
+                frontier_opts['distance_power'] = float(self.config['frontier_distance_power'])
+            if self.config.get('frontier_heading_weight'):
+                frontier_opts['heading_weight'] = float(self.config['frontier_heading_weight'])
+            candidates = frontier_goals(*inputs, **frontier_opts)
+        min_targets = int(self.config.get('expected_target_count', 0))
+        skip_surface = bool(self.config.get('skip_surface_observation', False)) and (
+            min_targets <= 0 or len(self.targets) >= min_targets)
+        if not candidates and not skip_surface and (exhaustive or not self.targets_ready()):
             visibility_range = self.config.get('surface_visibility_range_m') if exhaustive else None
             surveys = self.surveyed_axle if visibility_range is not None else self.surveyed
             survey_inputs = (*inputs[:4], surveys) if exhaustive else inputs
-            view_clearance = (self.config['observation_clearance_m'] + .10) if exhaustive else None
-            candidates = coverage_goals(*survey_inputs, **options,
+            view_clearance = self.config.get('surface_viewpoint_clearance_m')
+            if view_clearance is None:
+                view_clearance = (self.config['observation_clearance_m'] + .10) if exhaustive else None
+            cov_opts = dict(options)
+            if self.config.get('surface_dedup_radius_m') is not None:
+                cov_opts['visibility_dedup_radius'] = float(self.config['surface_dedup_radius_m'])
+            if self.config.get('min_surface_gain'):
+                cov_opts['min_surface_gain'] = int(self.config['min_surface_gain'])
+            if self.config.get('frontier_distance_power'):
+                cov_opts['distance_power'] = float(self.config['frontier_distance_power'])
+            if self.config.get('frontier_heading_weight'):
+                cov_opts['heading_weight'] = float(self.config['frontier_heading_weight'])
+            candidates = coverage_goals(*survey_inputs, **cov_opts,
                 visited_radius=self.config.get('surface_observation_spacing_m', .65),
                 viewpoint_clearance=view_clearance, allow_stationary=exhaustive,
                 visibility_range=visibility_range)
@@ -584,6 +615,9 @@ class Mission(Node):
                     if not transit and not recently_surveyed and (exhaustive or not (self.config.get('task_mode')=='mapping_only' and self.targets_ready())):
                         self.scan(required=False)
                     if purpose == 'surface_observation' and not transit:
+                        self.surveyed.append((candidate['x'], candidate['y']))
+                        if hasattr(self, 'surveyed_axle'):
+                            self.surveyed_axle.append((candidate['x'], candidate['y']))
                         pending_surface = None
                 else:
                     pending_surface = None
