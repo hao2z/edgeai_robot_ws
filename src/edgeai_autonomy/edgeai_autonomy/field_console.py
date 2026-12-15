@@ -7,6 +7,7 @@ import time
 from uuid import uuid4
 
 from .edge_service import EdgeCoordinatorRuntime
+from .field_locate import patch_bundle
 from .field_profile import IDS, validate_profile
 from .stage3 import validate_references
 
@@ -38,6 +39,9 @@ class FieldConsole:
         self.elapsed = 0.
         self.sessions = {}
         self.enabled = False
+        self.locating = False
+        self.located, self.locate_sent = {}, set()
+        self.locate_started, self.raw_bundle = 0., None
 
     def log(self, message):
         line = f'{self.elapsed:6.1f}s  {message}'
@@ -96,6 +100,7 @@ class FieldConsole:
         self.stage, self.run = stage, uuid4().hex
         self.started, self.elapsed = time.monotonic(), 0.
         self.running, self.closing, self.error = True, False, ''
+        self.locating, self.located, self.locate_sent, self.raw_bundle = False, {}, set(), None
         self.done, self.seen = set(), set()
         self.states, self.events, self.commands, self.trails = {}, [], {}, {}
         self.tick, self.result = {}, {}
@@ -123,8 +128,12 @@ class FieldConsole:
                         self.elapsed = now-self.started
                         if len(self.connected()) != 4:
                             self.stop('Robot link lost. Check the fleet before remapping.')
-                        elif self.elapsed >= (360 if self.stage == 1 else 480):
+                        elif self.elapsed >= (360 if self.stage == 1 else 480) and not self.locating:
                             self.stop()
+                    if self.locating:
+                        if len(self.located) == 3 or now-self.locate_started > 25:
+                            self.finalize_stage1()
+                        continue
                     if self.closing:
                         if self.done.issuperset(self.members):
                             self.complete()
@@ -159,6 +168,37 @@ class FieldConsole:
             with self.lock:
                 self.stop(str(exc))
                 self.fail(str(exc))
+
+    def finalize_stage1(self):
+        """Parked robots have localised themselves on the new map. Sign the four-robot handover."""
+        self.locating = False
+        poses = {}
+        for rid in IDS[1:]:
+            fix = self.located.get(rid) or {}
+            if fix.get('pose'):
+                poses[rid] = fix['pose']
+            self.log(f"{rid} self-localisation: " + (f"ok, residual {fix['residual']:.3f} m" if fix.get('pose')
+                     else fix.get('error', 'no answer')))
+        try:
+            self.accept_bundle(patch_bundle(self.raw_bundle, poses))
+            self.stop()
+        except Exception as exc:
+            self.stop(f'Invalid handover: {exc}')
+        self.raw_bundle = None
+
+    def accept_bundle(self, bundle):
+        if bundle.get('standby_poses'):
+            raise ValueError('Standby positions must be frozen before signing.')
+        self.package = bundle
+        self.edge.upload_stage1(self.package)
+        m = self.edge.bundle['manifest']
+        if not m.get('stop_confirmed') or not {'robots.csv','targets.csv'} < m['sha256'].keys():
+            raise ValueError('Unverified hardware handover')
+        for t in self.edge.bundle['targets']:
+            key = 'normal' if t['type'] == 'normal' else 'coop'
+            if t['id'] not in self.profile[key]:
+                raise ValueError('Target type differs from the field profile.')
+        self.snapshot = self.frozen_view(self.edge.bundle)
 
     def fail(self, error):
         self.log(error)
@@ -247,6 +287,16 @@ class FieldConsole:
             if rid not in self.members:
                 if d['issues']:
                     self.stop(f"{rid} standby check failed: {d['issues']}")
+                elif self.locating:
+                    fix = d.get('located')
+                    if fix and fix.get('run') == self.run:
+                        self.located[rid] = fix
+                    elif rid not in self.locate_sent:
+                        self.locate_sent.add(rid)
+                        return dict(stop=True, locate=dict(run=self.run, bundle=self.raw_bundle))
+                return dict(stop=True)
+            if self.locating and d.get('run') != self.run:
+                self.done.add(rid)
                 return dict(stop=True)
             if d.get('run') != self.run:
                 if self.closing or d['issues'] or d.get('run'):
@@ -290,20 +340,13 @@ class FieldConsole:
                     try:
                         if d['bundle'].get('standby_poses'):
                             raise ValueError('Standby positions must be frozen before signing.')
-                        self.package = d['bundle']
-                        self.edge.upload_stage1(self.package)
-                        m = self.edge.bundle['manifest']
-                        if not m.get('stop_confirmed') or not {'robots.csv','targets.csv'} <= m['sha256'].keys():
-                            raise ValueError('Unverified hardware handover')
-                        for t in self.edge.bundle['targets']:
-                            key = 'normal' if t['type'] == 'normal' else 'coop'
-                            if t['id'] not in self.profile[key]:
-                                raise ValueError('Target type differs from the field profile.')
-                        self.snapshot = self.frozen_view(self.edge.bundle)
-                        self.stop()
+                        self.raw_bundle = d['bundle']
+                        self.locating, self.located, self.locate_sent = True, {}, set()
+                        self.locate_started = now
+                        self.log('Map saved. Parked robots are localising themselves on it.')
                     except Exception as exc:
                         self.stop(f'Invalid handover: {exc}')
-                if not self.closing:
+                if not self.closing and not self.locating:
                     self.stop(f'{rid} stopped unexpectedly.')
                 self.done.add(rid)
                 return dict(stop=True, ack=True)
@@ -319,7 +362,7 @@ class FieldConsole:
         else:
             tasks = []
         return dict(self.snapshot, hardware=True, stage=self.stage, run=self.run, running=self.running,
-                    closing=self.closing, busy=self.busy, available=self.available(), exports=sorted(self.exports),
+                    closing=self.closing, locating=self.locating, busy=self.busy, available=self.available(), exports=sorted(self.exports),
                     history=self.history.copy(), elapsed=self.elapsed, result=self.result,
                     ready=bool(self.snapshot) if self.stage==1 else len(getattr(self,'states',{}))==4,
                     fresh=self.running and len(peers)==4 and bool(self.snapshot.get('robots')),

@@ -13,13 +13,17 @@ def validate_profile(profile):
             raise ValueError(f'Expected a number between {low} and {high}.')
         return float(x)
 
-    if not isinstance(profile, dict) or set(profile.get('starts', {})) != set(IDS):
-        raise ValueError('Enter all four start poses.')
+    if not isinstance(profile, dict):
+        raise ValueError('Invalid field profile.')
+    # Start poses are optional. Parked robots normally localise themselves on the new map.
     poses = {}
-    for rid, (x, y, angle) in profile['starts'].items():
-        poses[rid] = [number(x, -100, 100), number(y, -100, 100), number(angle, -360, 360)]
-    if any(math.dist(a[:2], b[:2]) < .34 for a,b in combinations(poses.values(), 2)):
-        raise ValueError('Two start positions overlap.')
+    if profile.get('starts'):
+        if set(profile['starts']) != set(IDS):
+            raise ValueError('Enter all four start poses or none.')
+        for rid, (x, y, angle) in profile['starts'].items():
+            poses[rid] = [number(x, -100, 100), number(y, -100, 100), number(angle, -360, 360)]
+        if any(math.dist(a[:2], b[:2]) < .34 for a,b in combinations(poses.values(), 2)):
+            raise ValueError('Two start positions overlap.')
     normal, coop = profile['normal'], profile['coop']
     codes = normal + coop
     dictionary = profile['dictionary']
@@ -30,7 +34,7 @@ def validate_profile(profile):
         raise ValueError('Enter unique marker IDs in the selected dictionary.')
     speeds = {key: [number(v, .05, .30), number(w, .12, .90)]
               for key in ('mapping', 'rescue') for v,w in [profile[key]]}
-    return dict(starts=poses, normal=normal, coop=coop, dictionary=dictionary,
+    return dict(**(dict(starts=poses) if poses else {}), normal=normal, coop=coop, dictionary=dictionary,
                 size=number(profile['size'], .01, 1.), **speeds)
 
 

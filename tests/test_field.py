@@ -96,6 +96,8 @@ def test_real_bundle_and_stage_isolation(tmp_path):
     run = start(c)
     payload = snapshot(tmp_path/'robot')
     c.action('robot',dict(peer(IDS[0]),run=run,done=True,bundle=payload))
+    assert c.field.locating
+    c.field.finalize_stage1()
     c.field.complete()
     assert c.view()['available'] == [1,2]
     assert set(ZipFile(io.BytesIO(c.download(1))).namelist()) == {'map.pgm','map.yaml','robots.csv','targets.csv'}
@@ -120,6 +122,8 @@ def test_tampering_blocks_handover(tmp_path):
     payload = snapshot(tmp_path/'robot')
     payload['files']['robots.csv'] = 'YQ=='
     c.action('robot',dict(peer(IDS[0]),run=run,done=True,bundle=payload))
+    assert c.field.locating
+    c.field.finalize_stage1()
     c.field.complete()
     assert c.view()['result']['status']=='failed' and 2 not in c.view()['available']
 
@@ -274,6 +278,7 @@ def test_end_to_end_real_lab_map_stage1_stage2_stage3(tmp_path):
     s1_run = c.action('robot', dict(id=IDS[0], host=IDS[0], session=IDS[0], domain=0, issues=[]))['run']
     c.action('robot', dict(id=IDS[0], host=IDS[0], session=IDS[0], domain=0, issues=[],
                            run=s1_run, done=True, bundle=bundle_payload))
+    c.field.finalize_stage1()
     c.field.complete()
     assert c.view()['result']['status'] == 'passed'
     assert c.view()['available'] == [1, 2]
@@ -378,3 +383,18 @@ def test_end_to_end_real_lab_map_stage1_stage2_stage3(tmp_path):
     c.field.complete()
     assert c.view()['result']['status'] == 'passed'
     assert set(ZipFile(io.BytesIO(c.download(3))).namelist()) == set(FILES[3])
+
+
+def test_standby_self_localisation_patches_signed_bundle(tmp_path):
+    from edgeai_autonomy.edge_io import unpack_stage1_bundle
+    from edgeai_autonomy.field_locate import patch_bundle
+    payload = snapshot(tmp_path/'robot')
+    poses = {IDS[1]: [.5, .5, 0.], IDS[2]: [1.5, .5, 1.], IDS[3]: [2.5, .5, -1.]}
+    bundle = unpack_stage1_bundle(patch_bundle(payload, poses), tmp_path/'r1')
+    by_id = {r.robot_id: r for r in bundle['robots']}
+    assert by_id[IDS[2]].source == 'scan_localization' and by_id[IDS[2]].x_m == 1.5
+    assert by_id[IDS[0]].source != 'scan_localization'
+    assert bundle['manifest']['standby_localization']['method'] == 'lidar_scan_to_frozen_map'
+    # The first parked robot's chassis area is no longer a wall.
+    r, col = int((.5-bundle['origin'][1])/bundle['resolution']), int((.5-bundle['origin'][0])/bundle['resolution'])
+    assert bundle['map_data'][r, col] == 0

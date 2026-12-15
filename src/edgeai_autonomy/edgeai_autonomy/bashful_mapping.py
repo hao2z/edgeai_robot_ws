@@ -444,7 +444,7 @@ def main():
                           min_frontier_scan_spacing_m=1.8 if args.detect_markers else 2.5,
                           mission_timeout_sim_seconds=args.budget)
     if profile:
-        mission_config.update(field_starts=profile['starts'], center_offset_x=CENTER_X,
+        mission_config.update(**(dict(field_starts=profile['starts']) if profile.get('starts') else {}), center_offset_x=CENTER_X,
                               console_telemetry=True, normal_marker_ids=profile['normal'],
                               cooperative_marker_ids=profile['coop'], accept_any_marker_id=False,
                               marker_dictionary=profile['dictionary'], marker_size_m=profile['size'],

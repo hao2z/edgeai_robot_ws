@@ -19,6 +19,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image, LaserScan
 
 from .edge_io import pack_stage1_bundle, unpack_stage1_bundle
+from .field_locate import localize
 from .field_profile import CENTER_X, IDS, validate_profile
 from .motion_safety import pose_from_base_center
 
@@ -84,6 +85,7 @@ def preflight(node, rid):
         if node.count_publishers('/map'):
             issues.append('existing map')
         return issues
+    check.seen = seen
     return check
 
 
@@ -106,11 +108,25 @@ def main():
     threading.Thread(target=reader, daemon=True).start()
     peer = dict(id=args.id, session=uuid4().hex, host=socket.gethostname(), domain=int(os.getenv('ROS_DOMAIN_ID','0')))
     worker = folder = None
+    fix = dict(value=None)
+    root.mkdir(parents=True, exist_ok=True)
+
+    def scan():
+        item = check.seen.get('/lidar/scan')
+        return item[1] if item and time.monotonic()-item[0] < .5 else None
+
+    def locate(request):
+        try:
+            fix['value'] = localize(request['bundle'], root/('locate_'+request['run']), scan, request['run'])
+        except Exception as exc:
+            fix['value'] = dict(run=request['run'], error=str(exc)[:200])
     last_view = stopping = 0.
     try:
         while rclpy.ok():
             now = time.monotonic()
             packet = dict(peer, issues=check() if worker is None else [])
+            if fix['value']:
+                packet['located'] = fix['value']
             if worker is not None:
                 packet['run'] = folder.name
                 output = folder/'output'
@@ -146,7 +162,10 @@ def main():
             msg = inbound.get()
             if msg is None:
                 break
-            if worker is None:
+            if worker is None and msg.get('locate'):
+                fix['value'] = None
+                threading.Thread(target=locate, args=(msg['locate'],), daemon=True).start()
+            elif worker is None:
                 if msg.get('stage') and not msg.get('stop') and not check():
                     if not re.fullmatch('[0-9a-f]{32}', msg['run']):
                         raise ValueError('Invalid run')

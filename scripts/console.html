@@ -67,10 +67,9 @@ select{background:#162739;color:#eef6ff;border:1px solid #42556a;border-radius:8
   <div class="row"><h2>Physical fleet</h2><small id="linkCount"></small></div>
   <div id="links"></div>
   <small class="mono" id="connectHint" style="display:block;margin:6px 0;word-break:break-all"></small>
-  <details id="setup" open><summary>New arena · start poses and limits</summary>
+  <details id="setup" open><summary>New arena · markers and speed limits</summary>
    <form id="profile"><fieldset class="stack" id="settings">
-    <small>Body centres in one field frame (tip: set R01 = 0, 0, 0° and measure R02–04 relative to R01; Heading CCW from +X). R01 maps first; keep R02–04 parked until rescue.</small>
-    <div id="poses"><b>ID</b><small>X (m)</small><small>Y (m)</small><small>Yaw (°)</small></div>
+    <small>No start poses needed: R01 maps, then R02–04 locate themselves on the finished map with their own LiDAR. Park them stationary inside the arena with walls in view.</small>
     <div class="pairs">
      <label>Normal IDs<input id="normal" placeholder="e.g. 1, 8" value="1, 8"></label>
      <label>Co-op IDs<input id="coop" placeholder="e.g. 2, 10" value="2, 10"></label>
@@ -78,7 +77,7 @@ select{background:#162739;color:#eef6ff;border:1px solid #42556a;border-radius:8
      <label>Marker side (m)<input id="size" type="number" step="any" min=".01" max="1" value=".16" required></label>
     </div>
     <div class="pairs" id="limits"></div>
-    <div class="row"><small>Saved automatically in browser. Confirm IDs, size &amp; poses on site.</small><button type="button" id="resetProfile" style="padding:5px 10px;font-size:12px">Reset defaults</button></div>
+    <div class="row"><small>Saved automatically in browser. Confirm IDs and marker size on site.</small><button type="button" id="resetProfile" style="padding:5px 10px;font-size:12px">Reset defaults</button></div>
    </fieldset></form>
   </details>
  </section>
@@ -112,17 +111,6 @@ const $=id=>document.getElementById(id),colors=['#ff705d','#53adff','#54d993','#
 const statuses={executing:'Moving',idle:'Idle',holding:'Holding',offline:'Offline',unlocalized:'Localizing',fault:'Fault'}
 const names=['Ready','Mapping','Rescue','Dynamic dispatch']
 const buttons=[...document.querySelectorAll('.stage')]
-const defaultStarts=[[0,0,0],[0,-.55,0],[0,-1.1,0],[0,-1.65,0]]
-for(let n=1;n<=4;n++){
- const row=document.createElement('b');row.textContent='R0'+n;row.style.color=colors[n-1];$('poses').append(row)
- for(const [idx,axis] of ['x','y','yaw'].entries()){
-  const input=document.createElement('input')
-  input.type='number'; input.step='any'; input.required=true; input.id=axis+n
-  input.value=defaultStarts[n-1][idx]
-  input.setAttribute('aria-label','R0'+n+' '+axis)
-  $('poses').append(input)
- }
-}
 for(const n of [4,5,6,7])for(const count of [50,100,250,1000]){
  const name=n+'X'+n+'_'+count
  $('dictionary').add(new Option(name,'DICT_'+name))
@@ -133,9 +121,8 @@ for(const [id,title,value,max] of [['mv','Map · m/s',.3,.3],['mw','Map · rad/s
  Object.assign(input,{id,type:'number',step:'any',min:max===.3?.05:.12,max,value,required:true})
  label.append(input);$('limits').append(label)
 }
-const PROFILE_KEY='rescue-field-profile-v2'
+const PROFILE_KEY='rescue-field-profile-v3'
 function applyDefaultProfile(){
- for(let n=1;n<=4;n++)['x','y','yaw'].forEach((k,idx)=>$(k+n).value=defaultStarts[n-1][idx])
  $('normal').value='1, 8';$('coop').value='2, 10';$('dictionary').value='DICT_4X4_50';$('size').value='.16'
  $('mv').value='.3';$('mw').value='.9';$('rv').value='.3';$('rw').value='.9'
 }
@@ -152,9 +139,7 @@ $('profile').addEventListener('input',saveFieldForm)
 $('resetProfile').onclick=()=>{applyDefaultProfile();saveFieldForm()}
 function fieldProfile(){
  const ids=id=>$(id).value.trim()?$(id).value.trim().split(/[,\s]+/).map(Number):[]
- const starts={}
- for(let n=1;n<=4;n++)starts['robot_'+n]=['x','y','yaw'].map(k=>$(k+n).valueAsNumber)
- return {starts,normal:ids('normal'),coop:ids('coop'),dictionary:$('dictionary').value,size:$('size').valueAsNumber,
+ return {normal:ids('normal'),coop:ids('coop'),dictionary:$('dictionary').value,size:$('size').valueAsNumber,
     mapping:[$('mv').valueAsNumber,$('mw').valueAsNumber],rescue:[$('rv').valueAsNumber,$('rw').valueAsNumber]}
 }
 let sending=false,online=false,state={}
@@ -275,7 +260,8 @@ function stageProgress(d){
  })
  let note=''
  if(d.stage===1){
-   if(d.closing||d.finalizing)note='Saving the map and checking the handover…'
+   if(d.locating)note='Map saved. R02–R04 are localising themselves on it…'
+   else if(d.closing||d.finalizing)note='Saving the map and checking the handover…'
    else if(d.running && d.ready && !d.fresh)note='Waiting for the final map or fresh telemetry…'
    else if(!d.running)note=d.available.includes(2)?'Map verified. Start rescue is ready.':'Rescue needs a verified map and at least one target.'
  }
