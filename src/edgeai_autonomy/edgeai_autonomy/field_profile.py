@@ -4,6 +4,18 @@ from itertools import combinations
 
 IDS = tuple(f'robot_{i}' for i in range(1, 5))
 BODY_M = (.13, .29, .34)
+LIDAR_MARGIN_M = .04
+FIELD_LINEAR_MAX_MPS = .25
+
+
+def field_footprint(body=BODY_M):
+    """Axle-relative front, rear, left, right and margin. Keep the map datum fixed."""
+    front, rear, width = body
+    if tuple(body) != BODY_M:
+        return front, rear, width/2, width/2, LIDAR_MARGIN_M
+    return front, round(rear-.04, 4), width/2, round(width/2-.04, 4), LIDAR_MARGIN_M
+
+
 CENTER_X = (BODY_M[0] - BODY_M[1])/2
 
 
@@ -32,9 +44,12 @@ def validate_profile(profile):
     if (not codes or any(type(i) != int or not 0 <= i < int(dictionary.split('_')[-1]) for i in codes)
             or len(set(codes)) != len(codes)):
         raise ValueError('Enter unique marker IDs in the selected dictionary.')
+    count = profile.get('target_count', min(2, len(codes)))
+    if type(count) is not int or not 1 <= count <= len(codes):
+        raise ValueError('Initial target count must be between 1 and the number of listed IDs.')
     speeds = {key: [number(v, .05, .30), number(w, .12, .90)]
               for key in ('mapping', 'rescue') for v,w in [profile[key]]}
-    return dict(**(dict(starts=poses) if poses else {}), normal=normal, coop=coop, dictionary=dictionary,
+    return dict(**(dict(starts=poses) if poses else {}), normal=normal, coop=coop, target_count=count, dictionary=dictionary,
                 size=number(profile['size'], .01, 1.), **speeds)
 
 

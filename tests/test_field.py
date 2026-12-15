@@ -154,6 +154,11 @@ def test_connect_fleet_domains_and_feedback_bridge():
         'dopey@192.168.137.211',
     ])
     assert [d for _, d in resolved] == ['0', '5', '2', '3']
+    assert mod.hosts(['bashful@192.168.137.254']) == [resolved[0]]
+    assert mod.hosts(['', 'grumpy@192.168.137.228', '', 'dopey@192.168.137.211']) == [
+        None, resolved[1], None, resolved[3]]
+    with pytest.raises(ValueError):
+        mod.hosts(['', '', '', ''])
 
     custom = mod.hosts([f'robot@10.0.0.{i}' for i in range(1, 5)])
     assert len({d for _, d in custom}) == 4
@@ -211,7 +216,8 @@ def test_refine_pose_with_scan_on_real_lab_map():
     assert abs(math.remainder(refined[2] - true_pose[2], math.tau)) <= math.radians(3.5)
 
 
-def test_end_to_end_real_lab_map_stage1_stage2_stage3(tmp_path):
+@pytest.mark.parametrize('roster', [IDS[:2], IDS[1:], IDS])
+def test_end_to_end_real_lab_map_stage1_stage2_stage3(tmp_path, roster):
     import shutil
     from edgeai_autonomy.console import FILES
     from edgeai_autonomy.edge_io import load_handover_portable
@@ -221,7 +227,8 @@ def test_end_to_end_real_lab_map_stage1_stage2_stage3(tmp_path):
     if not (lab_dir / 'handover.json').is_file():
         pytest.skip('Real lab Stage 1 artifact not present')
 
-    # Prepare a 4-robot real-lab handover bundle with ID 8 = normal, ID 10 = cooperative
+    mapper = roster[0]
+    # Prepare a real-lab handover bundle with ID 8 = normal, ID 10 = cooperative
     work_s1 = tmp_path / 'lab_s1'
     shutil.copytree(lab_dir, work_s1)
     b0 = load_handover_portable(work_s1)
@@ -253,8 +260,8 @@ def test_end_to_end_real_lab_map_stage1_stage2_stage3(tmp_path):
     targets[0]['type'] = 'normal'       # ID 8
     targets[1]['type'] = 'cooperative'  # ID 10 (90-deg rotated corner marker)
     robots = [
-        RobotState(f'robot_{i + 1}', 'ros_tf_odom' if i == 0 else 'standby_pose',
-                   'idle', 42.0, True, x, y, 0.0, 0.0, 0.0)
+        RobotState(mapper, 'ros_tf_odom', 'idle', 42.0, True, x, y, 0.0, 0.0, 0.0)
+        if IDS[i] == mapper else RobotState(IDS[i], 'no_telemetry')
         for i, (x, y) in enumerate(starts_xy)
     ]
     out_s1 = tmp_path / 'signed_lab_s1'
@@ -265,8 +272,8 @@ def test_end_to_end_real_lab_map_stage1_stage2_stage3(tmp_path):
 
     c = Console(tmp_path / 'console')
     c.action('mode', dict(mode='hardware'))
-    for i, rid in enumerate(IDS):
-        c.action('robot', dict(id=rid, host=rid, session=rid, domain=i, issues=[]))
+    for i, rid in enumerate(roster):
+        c.action('robot', dict(id=rid, host=rid, session=rid, domain=i, issues=[], camera_ready=rid == mapper))
 
     prof = dict(
         starts={rid: [starts_xy[i][0], starts_xy[i][1], 0.0] for i, rid in enumerate(IDS)},
@@ -275,9 +282,14 @@ def test_end_to_end_real_lab_map_stage1_stage2_stage3(tmp_path):
     )
     with patch('threading.Thread.start'):
         c.action('start', dict(stage=1, profile=prof, hardware=True))
-    s1_run = c.action('robot', dict(id=IDS[0], host=IDS[0], session=IDS[0], domain=0, issues=[]))['run']
-    c.action('robot', dict(id=IDS[0], host=IDS[0], session=IDS[0], domain=0, issues=[],
+    s1_run = c.action('robot', dict(id=mapper, host=mapper, session=mapper, domain=0, issues=[], camera_ready=True))['run']
+    c.action('robot', dict(id=mapper, host=mapper, session=mapper, domain=0, issues=[], camera_ready=True,
                            run=s1_run, done=True, bundle=bundle_payload))
+    for rid in roster[1:]:
+        data = peer(rid)
+        assert c.action('robot', data)['locate']['run'] == s1_run
+        x, y = starts_xy[IDS.index(rid)]
+        c.action('robot', dict(data, located=dict(run=s1_run, pose=[x,y,0.], residual=.03)))
     c.field.finalize_stage1()
     c.field.complete()
     assert c.view()['result']['status'] == 'passed'
@@ -295,7 +307,7 @@ def test_end_to_end_real_lab_map_stage1_stage2_stage3(tmp_path):
         sim_t = round(0.5 * (step_idx + 1), 2)
         c.field.elapsed = sim_t
         c.field.started = __import__('time').monotonic() - sim_t
-        for i, rid in enumerate(IDS):
+        for i, rid in enumerate(roster):
             cmd = c.field.commands.get(rid) or {}
             aid = cmd.get('assignment_id')
             ev = None
@@ -317,12 +329,12 @@ def test_end_to_end_real_lab_map_stage1_stage2_stage3(tmp_path):
             now_s=sim_t, robots=list(c.field.states.values()), events=c.field.events))
         c.field.events = []
         c.field.tick = tick
-        c.field.commands = {rid: assignment(tick['active'], rid, c.field.states, sim_t) for rid in IDS}
+        c.field.commands = {rid: assignment(tick['active'], rid, c.field.states, sim_t) for rid in roster}
         if tick['all_completed']:
             c.field.stop()
             break
     assert c.field.tick.get('all_completed') is True
-    for i, rid in enumerate(IDS):
+    for i, rid in enumerate(roster):
         c.action('robot', dict(id=rid, host=rid, session=rid, domain=i, issues=[],
                                run=s2_run, done=True))
     c.field.complete()
@@ -347,7 +359,7 @@ def test_end_to_end_real_lab_map_stage1_stage2_stage3(tmp_path):
         sim_t = round(0.5 * (step_idx + 1), 2)
         c.field.elapsed = sim_t
         c.field.started = __import__('time').monotonic() - sim_t
-        for i, rid in enumerate(IDS):
+        for i, rid in enumerate(roster):
             cmd = c.field.commands.get(rid) or {}
             aid = cmd.get('assignment_id')
             ev = None
@@ -372,12 +384,12 @@ def test_end_to_end_real_lab_map_stage1_stage2_stage3(tmp_path):
             now_s=sim_t, robots=list(c.field.states.values()), events=c.field.events))
         c.field.events = []
         c.field.tick = tick
-        c.field.commands = {rid: assignment(tick['active'], rid, c.field.states, sim_t) for rid in IDS}
+        c.field.commands = {rid: assignment(tick['active'], rid, c.field.states, sim_t) for rid in roster}
         if c.field.can_finish():
             c.action('finish', dict(hardware=True))
             break
     assert c.field.closing is True
-    for i, rid in enumerate(IDS):
+    for i, rid in enumerate(roster):
         c.action('robot', dict(id=rid, host=rid, session=rid, domain=i, issues=[],
                                run=s3_run, done=True))
     c.field.complete()
@@ -398,3 +410,25 @@ def test_standby_self_localisation_patches_signed_bundle(tmp_path):
     # The first parked robot's chassis area is no longer a wall.
     r, col = int((.5-bundle['origin'][1])/bundle['resolution']), int((.5-bundle['origin'][0])/bundle['resolution'])
     assert bundle['map_data'][r, col] == 0
+
+
+def test_field_rescue_keeps_eight_cm_margin_without_heading_constraint():
+    from edgeai_autonomy.field_navigation import in_field_rescue_region
+
+    target = dict(kind='normal', x_m=0., y_m=0.)
+    assert in_field_rescue_region((.41, 0., 2.9), target, [])
+    assert not in_field_rescue_region((.43, 0., 0.), target, [])
+    target['kind'] = 'cooperative'
+    assert in_field_rescue_region((.61, 0., 2.9), target, [])
+    assert not in_field_rescue_region((.63, 0., 0.), target, [])
+    assert not in_field_rescue_region((.61, 0., 2.9), target,
+                                      [dict(pose=(.4, 0., 0.), holding=True)])
+
+
+def test_field_target_count_is_independent_of_catalogue():
+    data = dict(profile(), normal=[1, 8], coop=[2, 10])
+    assert validate_profile(data)['target_count'] == 2
+    assert validate_profile(dict(data, target_count=3))['target_count'] == 3
+    for invalid in [0, 5, True, 1.5]:
+        with pytest.raises(ValueError):
+            validate_profile(dict(data, target_count=invalid))

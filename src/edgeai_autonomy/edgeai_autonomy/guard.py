@@ -103,8 +103,8 @@ class Guard(Node):
         self.real_footprint = tuple(self.declare_parameter('real_footprint', [0., 0., 0., 0.]).value)
         if not any(self.real_footprint):
             self.real_footprint = None
-        elif len(self.real_footprint) != 4 or not all(math.isfinite(x) and x > 0. for x in self.real_footprint):
-            raise ValueError('Expected positive front, rear, half width and margin')
+        elif len(self.real_footprint) not in (4, 5) or not all(math.isfinite(x) and x > 0. for x in self.real_footprint):
+            raise ValueError('Expected positive front, rear, left, optional right and margin')
         self.lidar_pose = self.declare_parameter('lidar_pose', [.10, .08, 0.]).value
         self.max_linear = self.declare_parameter('max_linear', .15).value
         self.max_angular = self.declare_parameter('max_angular', .40).value
@@ -286,7 +286,7 @@ class Guard(Node):
         self.publisher.publish(output)
         self.status.publish(String(data=reason))
         if hasattr(self, 'detail') and (reason != getattr(self, 'last_reason', None)
-                                       or now-getattr(self, 'detail_at', 0.) >= 1.):
+                                       or now-getattr(self, 'detail_at', 0.) >= (.20 if footprint else 1.)):
             gap = float(clearance(points, radius=radius, footprint=footprint).min()) if predictive and len(points) else None
             ages = {name: now-getattr(self, name+'_at') if getattr(self, name+'_at', 0.) else None
                     for name in ('command', 'scan', 'heartbeat', 'peer')}

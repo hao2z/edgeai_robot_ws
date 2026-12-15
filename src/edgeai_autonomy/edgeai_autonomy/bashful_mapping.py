@@ -19,7 +19,7 @@ from std_msgs.msg import Float64
 from sensor_msgs.msg import CompressedImage
 import yaml
 
-from .field_profile import BODY_M, CENTER_X, standby_in_map, validate_profile
+from .field_profile import BODY_M, CENTER_X, FIELD_LINEAR_MAX_MPS, field_footprint, standby_in_map, validate_profile
 from .geometry import coverage_goals, yaw
 from .mission import Mission
 from .motion_safety import AXLE_X, FRONT, HALF_WIDTH, REAR
@@ -44,7 +44,7 @@ SERVERS = [
 def planner_radius(footprint):
     if footprint is None:
         return RADIUS
-    _, _, half, margin = footprint
+    half, margin = max(footprint[2:-1]), footprint[-1]
     # Global paths need straight-through clearance. The local footprint and
     # swept-laser guard account for the longer fore/aft envelope during turns.
     return half+margin
@@ -52,6 +52,7 @@ def planner_radius(footprint):
 
 def configure_nav(path, turn_speed, footprint=None, linear_speed=.25):
     cfg = yaml.safe_load(path.read_text())
+    linear_speed = min(linear_speed, FIELD_LINEAR_MAX_MPS)
     radius = planner_radius(footprint)
     for _, name in SERVERS:
         p = cfg[name]['ros__parameters']
@@ -64,9 +65,10 @@ def configure_nav(path, turn_speed, footprint=None, linear_speed=.25):
         p.update(use_sim_time=False, robot_base_frame='base_link',
                  footprint='', footprint_padding=0., robot_radius=radius)
         if footprint and name == 'local_costmap':
-            front, rear, half, margin = footprint
-            p.update(footprint=json.dumps([[front, half], [front, -half],
-                                          [-rear, -half], [-rear, half]]), footprint_padding=margin)
+            front, rear, left = footprint[:3]
+            right, margin = footprint[-2:]
+            p.update(footprint=json.dumps([[front, left], [front, -right],
+                                          [-rear, -right], [-rear, left]]), footprint_padding=margin)
         layer = 'voxel_layer' if name == 'local_costmap' else 'obstacle_layer'
         p[layer]['scan']['topic'] = '/lidar/scan_filtered'
         p[layer]['scan']['inf_is_valid'] = True
@@ -149,7 +151,8 @@ class BashfulMission(Mission):
     def on_guard(self, msg):
         super().on_guard(msg)
         if self.action_name is not None and self.stage.receiving():
-            fields = ('reason', 'requested_v_w', 'applied_v_w', 'clearance_m', 'input_age_wall_seconds')
+            fields = ('reason', 'requested_v_w', 'applied_v_w', 'clearance_m', 'input_age_wall_seconds',
+                      'lidar_blocking_points_base')
             sample = {key: self.guard_detail.get(key) for key in fields}
             with (self.output/'guard_samples.jsonl').open('a') as log:
                 log.write(json.dumps(dict(stage_s=self.stage.clock.elapsed(), **sample))+'\n')
@@ -347,6 +350,9 @@ class BashfulMission(Mission):
         return False
 
     def select_exploration_goal(self, inputs, hints, options, exhaustive, pending_surface):
+        if (self.config.get('console_telemetry') and self.config.get('expected_target_count')
+                and len({t['id'] for t in self.targets}) >= self.config['expected_target_count']):
+            hints, pending_surface = [], None
         goals, purpose, pending = super().select_exploration_goal(
             inputs, hints, options, exhaustive, pending_surface)
         min_targets = int(self.config.get('expected_target_count', 0))
@@ -398,7 +404,7 @@ def main():
     parser.add_argument('--field-profile', type=Path)
     args = parser.parse_args()
     profile = validate_profile(json.loads(args.field_profile.read_text())) if args.field_profile else None
-    linear_speed = .30
+    linear_speed = FIELD_LINEAR_MAX_MPS
     if profile:
         linear_speed, args.turn_speed = profile['mapping']
     if args.survey_only and not args.rgb_samples:
@@ -409,7 +415,7 @@ def main():
         parser.error('Turn speed must be between 0.12 and 0.90 rad/s')
     if args.body_m and not all(math.isfinite(x) and .08 <= x <= 1. for x in args.body_m):
         parser.error('Invalid measured body dimensions')
-    footprint = None if args.body_m is None else (*args.body_m[:2], args.body_m[2]/2, .05)
+    footprint = None if args.body_m is None else field_footprint(args.body_m)
     radius = planner_radius(footprint)
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
@@ -448,8 +454,7 @@ def main():
                               console_telemetry=True, normal_marker_ids=profile['normal'],
                               cooperative_marker_ids=profile['coop'], accept_any_marker_id=False,
                               marker_dictionary=profile['dictionary'], marker_size_m=profile['size'],
-                              expected_target_count=len(profile['normal'] + profile['coop']),
-                              skip_surface_observation=False)
+                              expected_target_count=profile['target_count'])
     mission_yaml = args.output/'mission.yaml'
     mission_yaml.write_text(yaml.safe_dump(mission_config))
     nav_yaml = args.output/'navigation.yaml'

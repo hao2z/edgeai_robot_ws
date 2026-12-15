@@ -28,7 +28,7 @@ def launch(folder, rid, msg):
     profile = validate_profile(msg['profile'])
     (folder/'profile.json').write_text(json.dumps(profile))
     stage = msg['stage']
-    if stage == 1 and rid == IDS[0]:
+    if stage == 1:
         args = ['bashful_mapping', '--start-slam', '--detect-markers',
                 '--field-profile', str(folder/'profile.json')]
     elif stage in (2,3):
@@ -61,10 +61,8 @@ def preflight(node, rid):
     def sample(topic, message):
         seen[topic] = (time.monotonic(),message)
     topics = {'/odom':Odometry, '/lidar/scan':LaserScan}
-    if rid == IDS[0]:
-        topics.update({'/realsense/color/camera_info':CameraInfo,
-                       '/realsense/color/image_raw':Image})
-    for topic, cls in topics.items():
+    camera = {'/realsense/color/camera_info': CameraInfo, '/realsense/color/image_raw': Image}
+    for topic, cls in {**topics, **camera}.items():
         node.create_subscription(cls, topic, lambda m,t=topic:sample(t,m), qos_profile_sensor_data)
 
     def check():
@@ -86,6 +84,7 @@ def preflight(node, rid):
             issues.append('existing map')
         return issues
     check.seen = seen
+    check.camera_ready = lambda: all(t in seen and time.monotonic()-seen[t][0] <= .75 for t in camera)
     return check
 
 
@@ -124,7 +123,7 @@ def main():
     try:
         while rclpy.ok():
             now = time.monotonic()
-            packet = dict(peer, issues=check() if worker is None else [])
+            packet = dict(peer, issues=check() if worker is None else [], camera_ready=check.camera_ready())
             if fix['value']:
                 packet['located'] = fix['value']
             if worker is not None:
@@ -166,7 +165,8 @@ def main():
                 fix['value'] = None
                 threading.Thread(target=locate, args=(msg['locate'],), daemon=True).start()
             elif worker is None:
-                if msg.get('stage') and not msg.get('stop') and not check():
+                if (msg.get('stage') and not msg.get('stop') and not check()
+                        and (msg['stage'] != 1 or check.camera_ready())):
                     if not re.fullmatch('[0-9a-f]{32}', msg['run']):
                         raise ValueError('Invalid run')
                     stage = msg['stage']

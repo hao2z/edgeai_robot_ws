@@ -28,6 +28,7 @@ from .bashful_mapping import (
     verify_lidar_mount,
     planner_radius,
 )
+from .field_profile import FIELD_LINEAR_MAX_MPS, field_footprint
 from .edge_io import http_json
 from .mission import Mission
 from .motion_safety import base_center_offset_x, base_center_xy, pose_from_base_center
@@ -300,9 +301,9 @@ def rescue_standoff_pose(grid, resolution, origin, start_xy, target, clearance=0
 
 
 def configure_stage2_nav(nav_yaml_path: Path, map_yaml_path: Path, turn_speed: float,
-                         footprint, initial_pose, linear_speed=.30):
+                         footprint, initial_pose, linear_speed=FIELD_LINEAR_MAX_MPS):
     cfg = configure_nav(nav_yaml_path, turn_speed, footprint, linear_speed)
-    # velocity_guard already enforces the full 0.05 m live LiDAR margin at 20 Hz;
+    # velocity_guard already enforces the configured live LiDAR margin at 20 Hz;
     # keep local_costmap padding tight (0.01 m) so RPP does not freeze when
     # rotating out of normal 0.35 m corners.
     cfg['local_costmap']['local_costmap']['ros__parameters']['footprint_padding'] = 0.01
@@ -639,7 +640,7 @@ def main():
     parser.add_argument('--field-link', type=Path)
     parser.add_argument('--refine-initial-pose', action='store_true',
                         help='Locally refine --initial-pose against live /lidar/scan before AMCL startup')
-    parser.add_argument('--linear-speed', type=float, default=.25)
+    parser.add_argument('--linear-speed', type=float, default=FIELD_LINEAR_MAX_MPS)
     args = parser.parse_args()
     if not (.05 <= args.linear_speed <= .30 and .12 <= args.turn_speed <= .90):
         parser.error('Invalid hardware speed limits')
@@ -673,7 +674,7 @@ def main():
         initial_pose = [0.0, 0.0, 0.0]
 
     map_bundle = load_stage1_map(map_yaml)
-    footprint = (*BASHFUL_BODY_M[:2], BASHFUL_BODY_M[2] / 2, .05)
+    footprint = field_footprint()
     radius = planner_radius(footprint)
 
     args.output = args.output.resolve()

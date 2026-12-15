@@ -10,7 +10,7 @@ from scipy.sparse.csgraph import dijkstra
 
 from .midterm_policy import footprint_clear
 from .motion_safety import (
-    FRONT, REAR, HALF_WIDTH,
+    AXLE_X, FRONT, REAR, HALF_WIDTH,
     PEER_FRONT,
     PEER_REAR,
     PEER_HALF_WIDTH,
@@ -338,6 +338,58 @@ def departure_peer_clear(pose, peers):
         ):
             return False
     return True
+
+
+def departure_pose(pose, travel, curvature):
+    """Integrate a forward or reverse arc at the axle, return chassis pose."""
+    x, y, yaw = pose
+    axle_x, axle_y = axle_goal(*pose)
+    heading = yaw + travel*curvature
+    if curvature:
+        axle_x += (math.sin(heading)-math.sin(yaw))/curvature
+        axle_y += (math.cos(yaw)-math.cos(heading))/curvature
+    else:
+        axle_x += travel*math.cos(yaw)
+        axle_y += travel*math.sin(yaw)
+    return base_center_xy(axle_x, axle_y, heading, -AXLE_X) + (heading,)
+
+
+def parking_exit(grid, resolution, origin, pose, goal, peers):
+    """Find a meaningful short departure with no initial turn in place."""
+    def clear(candidate):
+        return (footprint_clear(grid, resolution, origin, candidate, margin=.03)
+                and departure_peer_clear(candidate, peers))
+
+    def score(candidate):
+        x, y, heading = candidate
+        separation = min(math.hypot(x-px,y-py) for px,py,_ in peers)
+        # Compare room for the eventual first turn, across the shorter arc.
+        bearing = math.atan2(goal[1]-y, goal[0]-x)
+        delta = math.remainder(bearing-heading, math.tau)
+        axle_x, axle_y = axle_goal(*candidate)
+        angles = np.linspace(heading, heading+delta, 1+max(1,math.ceil(abs(delta)/.12)))
+        turn_clear = all(clear((*base_center_xy(axle_x, axle_y, angle, -AXLE_X), angle))
+                         for angle in angles)
+        return turn_clear, min(separation, .85)
+
+    baseline = score(pose)
+    if baseline[0]:
+        return 0., 0.
+    options = []
+    for sign in (-1., 1.):
+        for curvature in (0., -2., 2., -4., 4.):
+            for step in range(1, 25):
+                travel = sign * step * .025
+                candidate = departure_pose(pose, travel, curvature)
+                if not clear(candidate):
+                    break
+                if step < 5:
+                    continue
+                turn_clear, separation = score(candidate)
+                if turn_clear or separation >= baseline[1]+.09:
+                    options.append((not turn_clear, -separation, sign > 0,
+                                    abs(travel), abs(curvature), travel, curvature))
+    return min(options)[-2:] if options else None
 
 
 def turn_exit(grid, resolution, origin, pose, goal, peers=(), *, prefer_reverse=False):

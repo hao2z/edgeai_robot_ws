@@ -43,9 +43,11 @@ def pose_from_base_center(cx, cy, heading, center_offset_x=0.0):
 
 def _clearance_xy(x, y, footprint=None):
     """Signed distance to a padded rectangle, including its rounded corners."""
-    front, rear, half_width, margin = footprint or (FRONT, REAR, HALF_WIDTH, SAFETY_MARGIN)
+    bounds = footprint or (FRONT, REAR, HALF_WIDTH, SAFETY_MARGIN)
+    front, rear, left = bounds[:3]
+    right, margin = bounds[-2:]
     dx = np.abs(x - (front-rear)/2) - (front+rear)/2
-    dy = np.abs(y) - half_width
+    dy = np.maximum(y-left, -y-right)
     return (np.hypot(np.maximum(dx, 0.), np.maximum(dy, 0.))
             + np.minimum(np.maximum(dx, dy), 0.) - margin)
 

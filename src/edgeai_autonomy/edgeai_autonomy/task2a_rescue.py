@@ -215,8 +215,11 @@ class Task2ARescue(Rescue):
                 sample=robot.sample()
                 if not sample or not sample['valid']:
                     reason='localization_invalid';break
-                if rescue_arrival(sample,region,pose):
-                    ok=True;reason='precise_parking_reached';break
+                accept = region.get('accept_position')
+                if accept(sample) if accept else rescue_arrival(sample,region,pose):
+                    ok = True
+                    reason = 'rescue_region_reached' if accept else 'precise_parking_reached'
+                    break
                 v,w=docking_command(sample,pose)
                 # Commands retain the laser/peer swept-footprint guard. A small
                 # map preview is an additional check, never a replacement.

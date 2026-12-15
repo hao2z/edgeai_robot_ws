@@ -43,7 +43,7 @@ select{background:#162739;color:#eef6ff;border:1px solid #42556a;border-radius:8
 #field summary{cursor:pointer;color:var(--mint);margin:8px 0}
 #field fieldset{margin:0;padding:0;border:0;min-width:0}
 #field label{font-size:12px;color:var(--muted)}
-#field input,#field select{background:#0d1621;color:inherit;width:100%;min-width:0;border:1px solid #35485c;border-radius:6px;padding:7px}
+#field input:not([type=checkbox]),#field select{background:#0d1621;color:inherit;width:100%;min-width:0;border:1px solid #35485c;border-radius:6px;padding:7px}
 #field input:invalid{border-color:#8b6345}
 #poses,.pairs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;align-items:center}
 #poses{grid-template-columns:40px repeat(3,minmax(0,1fr))}
@@ -68,11 +68,18 @@ select{background:#162739;color:#eef6ff;border:1px solid #42556a;border-radius:8
  <section id="field" hidden>
   <div class="row"><h2>Physical fleet</h2><small id="linkCount"></small></div>
   <div id="links"></div>
-  <small class="mono" id="connectHint" style="display:block;margin:6px 0;word-break:break-all"></small>
+  <div class="stack" id="fleetSetup">
+   <div class="pairs" id="fleetAddresses"></div>
+   <label><input id="startDrivers" type="checkbox" checked> Start team drivers</label>
+   <div class="row"><button id="connectFleet">Connect</button><button id="disconnectFleet">Disconnect</button></div>
+   <small id="fleetMessage" role="status"></small>
+  </div>
   <details id="setup" open><summary>New arena · markers and speed limits</summary>
    <form id="profile"><fieldset class="stack" id="settings">
-    <small>No start poses needed: R01 maps, then R02–04 locate themselves on the finished map with their own LiDAR. Park them stationary inside the arena with walls in view.</small>
+    <small>A camera-equipped robot maps. The other participants localize on the finished map with their LiDAR. Park them stationary inside the arena with walls in view.</small>
     <div class="pairs">
+     <label>Initial target count<input id="targetCount" type="number" min="1" step="1" value="2" required></label>
+     <small>Enter the total on the field. The ID lists below define possible marker types.</small>
      <label>Normal IDs<input id="normal" placeholder="e.g. 1, 8" value="1, 8"></label>
      <label>Co-op IDs<input id="coop" placeholder="e.g. 2, 10" value="2, 10"></label>
      <label>ArUco dictionary<select id="dictionary"></select></label>
@@ -114,6 +121,54 @@ select{background:#162739;color:#eef6ff;border:1px solid #42556a;border-radius:8
 </main>
 <script>
 const $=id=>document.getElementById(id),colors=['#ff705d','#53adff','#54d993','#ffbd43']
+const fleetUrl='http://127.0.0.1:19097'
+let localFleet=null, fleetBusy=false, fleetInputs=false
+for(let n=1;n<=4;n++){
+ const label=document.createElement('label')
+ label.textContent='R0'+n+' SSH address'
+ const input=document.createElement('input')
+ input.id='fleetAddress'+n; input.placeholder='user@host'; input.autocomplete='off'
+ label.append(input);$('fleetAddresses').append(label)
+}
+function fleetControls(){
+ const active=localFleet?.connecting||[]
+ $('connectFleet').disabled=fleetBusy||!localFleet||!!state.running
+ $('disconnectFleet').disabled=fleetBusy||!active.length||!!state.running
+ for(let n=1;n<=4;n++)$('fleetAddress'+n).readOnly=active.includes(n)||!!state.running
+}
+async function refreshLocalFleet(){
+ try{
+   const r=await fetch(fleetUrl+'/status',{signal:AbortSignal.timeout(1500)})
+   if(!r.ok)throw Error()
+   localFleet=await r.json()
+   if(!fleetInputs){
+     for(let n=1;n<=4;n++)$('fleetAddress'+n).value=localFleet.addresses[n-1]||''
+     fleetInputs=true
+   }
+   if(!fleetBusy && localFleet.logs.length)$('fleetMessage').textContent=localFleet.logs.at(-1)
+ }catch{
+   localFleet=null
+   $('fleetMessage').textContent='Local connection service unavailable. Reopen KTH Rescue Console.'
+ }
+ fleetControls()
+}
+async function changeFleet(action){
+ fleetBusy=true;fleetControls()
+ try{
+   const addresses=Array.from({length:4},(_,i)=>$('fleetAddress'+(i+1)).value.trim())
+   const body=action==='connect'?{addresses,drivers:$('startDrivers').checked}:{}
+   const r=await fetch(fleetUrl+'/'+action,{method:'POST',
+       headers:{'Content-Type':'application/json','X-Fleet':'1'},body:JSON.stringify(body)})
+   const result=await r.json()
+   if(!r.ok)throw Error(result.error||'Fleet request failed.')
+   localFleet=result
+   $('fleetMessage').textContent=action==='connect'?'Opening SSH connections…':'Disconnecting…'
+ }catch(e){$('fleetMessage').textContent=e.message}
+ finally{fleetBusy=false;fleetControls()}
+}
+$('connectFleet').onclick=()=>changeFleet('connect')
+$('disconnectFleet').onclick=()=>changeFleet('disconnect')
+setInterval(()=>{if(state.hardware)refreshLocalFleet()},2000)
 const statuses={executing:'Moving',idle:'Idle',holding:'Holding',offline:'Offline',unlocalized:'Localizing',fault:'Fault'}
 const names=['Ready','Mapping','Rescue','Dynamic dispatch']
 const buttons=[...document.querySelectorAll('.stage')]
@@ -121,16 +176,16 @@ for(const n of [4,5,6,7])for(const count of [50,100,250,1000]){
  const name=n+'X'+n+'_'+count
  $('dictionary').add(new Option(name,'DICT_'+name))
 }
-for(const [id,title,value,max] of [['mv','Map · m/s',.3,.3],['mw','Map · rad/s',.9,.9],['rv','Rescue · m/s',.3,.3],['rw','Rescue · rad/s',.9,.9]]){
+for(const [id,title,value,max] of [['mv','Map · m/s',.25,.25],['mw','Map · rad/s',.9,.9],['rv','Rescue · m/s',.25,.25],['rw','Rescue · rad/s',.9,.9]]){
  const label=document.createElement('label'),input=document.createElement('input')
  label.textContent=title
- Object.assign(input,{id,type:'number',step:'any',min:max===.3?.05:.12,max,value,required:true})
+ Object.assign(input,{id,type:'number',step:'any',min:max===.25?.05:.12,max,value,required:true})
  label.append(input);$('limits').append(label)
 }
 const PROFILE_KEY='rescue-field-profile-v3'
 function applyDefaultProfile(){
- $('normal').value='1, 8';$('coop').value='2, 10';$('dictionary').value='DICT_4X4_50';$('size').value='.16'
- $('mv').value='.3';$('mw').value='.9';$('rv').value='.3';$('rw').value='.9'
+ $('targetCount').value='2';$('normal').value='1, 8';$('coop').value='2, 10';$('dictionary').value='DICT_4X4_50';$('size').value='.16'
+ $('mv').value='.25';$('mw').value='.9';$('rv').value='.25';$('rw').value='.9'
 }
 function saveFieldForm(){
  const raw={}
@@ -139,13 +194,15 @@ function saveFieldForm(){
 }
 try{
  const saved=JSON.parse(localStorage.getItem(PROFILE_KEY)||'null')
- if(saved)for(const [k,v] of Object.entries(saved))if($(k)&&v!==''&&v!=null)$(k).value=v
+ if(saved)for(const [k,v] of Object.entries(saved))if($(k)&&v!==''&&v!=null){
+   $(k).value=(k==='mv'||k==='rv')?Math.min(Number(v),.25):v
+ }
 }catch{}
 $('profile').addEventListener('input',saveFieldForm)
 $('resetProfile').onclick=()=>{applyDefaultProfile();saveFieldForm()}
 function fieldProfile(){
  const ids=id=>$(id).value.trim()?$(id).value.trim().split(/[,\s]+/).map(Number):[]
- return {normal:ids('normal'),coop:ids('coop'),dictionary:$('dictionary').value,size:$('size').valueAsNumber,
+ return {target_count:$('targetCount').valueAsNumber,normal:ids('normal'),coop:ids('coop'),dictionary:$('dictionary').value,size:$('size').valueAsNumber,
     mapping:[$('mv').valueAsNumber,$('mw').valueAsNumber],rescue:[$('rv').valueAsNumber,$('rw').valueAsNumber]}
 }
 let sending=false,online=false,state={}
@@ -170,7 +227,7 @@ function draw(d){
  const m=d.map,rs=d.robots||[],ts=d.targets||[]
  if(d.hardware&&!m){
    g.textAlign='center'
-   g.fillText(d.running?'Waiting for the first SLAM map…':'Connect four robots and enter the field setup',w/2,h/2)
+   g.fillText(d.running?'Waiting for the first SLAM map…':'Connect at least two robots and enter the field setup',w/2,h/2)
    return
  }
  if(!m){g.textAlign='center';g.fillText(d.running?'Waiting for the map and robot positions…':'Start mapping to see the fleet and its paths',w/2,h/2);return}
@@ -209,18 +266,22 @@ function draw(d){
    g.save()
    g.rotate(-r.yaw_rad)
    g.scale(ppm,ppm)
-   if(d.hardware)g.scale(.42/.375,.34/.32)
+   const sx=d.hardware ? .42/.375 : 1, sy=d.hardware ? .34/.32 : 1
+   g.scale(sx,sy)
+   // Canvas +Y points to the robot's right. Keep the pose and front/left edges fixed.
+   const rear=d.hardware ? .04/sx : 0, right=d.hardware ? .04/sy : 0
    // Dimensions in metres, relative to base_link in the simulation URDF.
    g.lineWidth=1.3/ppm
    g.strokeStyle='#07111c'
    g.fillStyle='#07111c'
    for(const side of [-1,1]){
-     g.fillRect(-.2175,side*.1125-.01,.05,.02)
-     g.fillRect(.0385,side*.15-.01,.098,.02)
+     const shift=side>0?right:0
+     g.fillRect(-.2175+rear,side*.1125-.01-shift,.05,.02)
+     g.fillRect(.0385,side*.15-.01-shift,.098,.02)
    }
    g.fillStyle=colors[n-1]
-   g.fillRect(-.1875,-.1325,.375,.265)
-   g.strokeRect(-.1875,-.1325,.375,.265)
+   g.fillRect(-.1875+rear,-.1325,.375-rear,.265-right)
+   g.strokeRect(-.1875+rear,-.1325,.375-rear,.265-right)
    g.fillStyle='#0a1525'
    g.fillRect(.16,-.045,.03,.09)
    g.beginPath()
@@ -300,6 +361,7 @@ function render(d){
  $('simHint').hidden=!!d.hardware
  $('field').hidden=!d.hardware
  if(d.hardware){
+  fleetControls()
   $('settings').disabled=!!d.running
   const connectedCount=Object.keys(d.links||{}).length
   $('linkCount').textContent=connectedCount+' / 4 connected'
@@ -308,7 +370,6 @@ function render(d){
    const dom=p&&p.domain!=null?' (D'+p.domain+')':''
    return 'R0'+(i+1)+' · '+(p?p.host+dom+' · '+(p.issues.join(', ')||(d.running?'Connected':'Ready')):'Offline')
   }).join('\n')
-  $('connectHint').textContent=connectedCount<4?'Connect: ./scripts/connect_fleet.py --drivers --restart-drivers bashful@IP1 grumpy@IP2 happy-wheels@IP3 dopey@IP4':''
   if(d.running)$('setup').open=false
  }
  const rs=colors.map((_,i)=>d.robots?.find(r=>r.robot_id==='robot_'+(i+1))),ts=d.targets||[],done=d.completed||[],sec=Math.floor(d.elapsed||0)
@@ -323,10 +384,10 @@ function render(d){
    $('live').className='warn'
  }
  if(d.hardware){
-   if(!d.running && !d.available.length)$('transition').textContent='Run connect_fleet.py and check each robot before starting.'
-   if(d.running && d.stage>1 && !d.ready)$('transition').textContent='Waiting for all four live AMCL poses.'
+   if(!d.running && !d.available.length)$('transition').textContent='Connect at least two ready robots, including a camera-equipped mapper.'
+   if(d.running && d.stage>1 && !d.ready)$('transition').textContent='Waiting for live AMCL poses from the participating robots.'
  }
- $('count').textContent=(d.previewStage?'Snapshot positions ':'Localized ')+rs.filter(r=>r?.localized).length+' / 4'
+ $('count').textContent=(d.previewStage?'Snapshot positions ':'Localized ')+rs.filter(r=>r?.localized).length+' / '+(d.hardware?(d.participants?.length||Object.keys(d.links||{}).length):4)
  $('targets').textContent='Targets '+ts.length+''
  $('rescues').textContent='Completed '+done.length+''
  $('fleet').replaceChildren(...colors.map((color,i)=>{const el=document.createElement('div'),r=rs[i];el.className='card'
@@ -338,7 +399,7 @@ function render(d){
  else if(r?.source==='standby_odom')status.textContent='Start + odometry'
  pos.textContent=r?.localized?r.x_m.toFixed(2)+' , '+r.y_m.toFixed(2):'— , —'
  el.append(id,status,pos);return el}))
- $('tasks').textContent=[...(d.tasks||[]).map(t=>t.id+' '+t.status),...done.map(r=>'✓ '+r.target_id+' '+r.robots)].join('\n')
+ $('tasks').textContent=[...(d.mapping_log||[]).slice(-3),...(d.tasks||[]).map(t=>t.id+' '+t.status),...done.map(r=>'✓ '+r.target_id+' '+r.robots)].join('\n')
  $('result').textContent=d.result?.status?[d.result.status,d.result.error||d.result.end_reason,Object.entries(d.result.checks||{}).filter(x=>!x[1]).map(x=>x[0]).join(' ')].filter(Boolean).join(' · '):''
  $('source').textContent=d.map_run?'Map  /  '+d.map_run:''
  $('run').textContent=d.run?'R1  /  '+d.run:''
@@ -372,6 +433,10 @@ buttons.forEach((b,i)=>b.onclick=()=>{
    $('setup').open=true
    if(!$('profile').reportValidity())return
    data.profile=fieldProfile()
+   if(data.profile.target_count>data.profile.normal.length+data.profile.coop.length){
+     $('feedback').textContent='Initial target count exceeds the number of listed IDs.'
+     return
+   }
  }
  post('start',data)
 })
@@ -401,7 +466,7 @@ async function monitor(){
      return card
    }))
    const log=$('logs')
-   const text=data.logs.join('\n')||'Waiting for R1 mission events…'
+   const text=[...data.logs,...(state.mapping_log||[])].join('\n')||'Waiting for R1 mission events…'
    if(log.textContent!==text)log.textContent=text
    if($('follow').checked)log.scrollTop=log.scrollHeight
  }catch{

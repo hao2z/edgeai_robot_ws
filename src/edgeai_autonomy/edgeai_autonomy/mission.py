@@ -1,4 +1,5 @@
 """SLAM-driven frontier exploration -> frozen target list -> normal rescue."""
+from collections import deque
 import json
 import math
 from pathlib import Path
@@ -24,6 +25,7 @@ import yaml
 from .drive_odometry import AXLE_OFFSET_X
 from .motion_safety import HALF_WIDTH, SAFETY_MARGIN
 from .geometry import planning_position
+from .breadcrumb_recovery import reverse_route, recovery_twist
 from .diagnostics import feedback_logger
 from .geometry import planning_escape, prefer_turn_space, committed_goal, frontier_goals, observation_goals, coverage_goals, clearance_at, rescue_goal, yaw, matrix, mask_peers
 from .task1_artifacts import export_handover
@@ -92,6 +94,8 @@ class Mission(Node):
         self.last_action_result = {}
         self.start_time = None
         self.last_sample = -1.0
+        self.recent_motion = deque(maxlen=600)
+        self.retracing = False
         self.nav_successes = 0
         self.observation_successes = 0
         self.guard_detail, self.guard_received = {}, 0.
@@ -143,12 +147,24 @@ class Mission(Node):
         except TransformException:
             return None
 
+    def recovery_odom(self):
+        odom = self.odom
+        if odom is None or not -.05 <= self.now()-stamp(odom) <= .30:
+            return None
+        p = odom.pose.pose
+        sample = stamp(odom), p.position.x, p.position.y, yaw(p.orientation)
+        return sample if all(math.isfinite(v) for v in sample) else None
+
     def tick(self):
         rclpy.spin_once(self, timeout_sec=0.025)
         if self.stage:
             self.stage.check()
         self.heartbeat.publish(Empty())
         now = self.now()
+        if self.config.get('real_footprint') and not self.retracing:
+            sample = self.recovery_odom()
+            if sample and (not self.recent_motion or sample[0]-self.recent_motion[-1][0] >= .08):
+                self.recent_motion.append(sample)
         position = self.position()
         if self.stage:
             self.stage.sample(position)
@@ -214,20 +230,22 @@ class Mission(Node):
             guard_stalled = bool(stall_limit and stalled_since is not None and self.now()-stalled_since >= stall_limit)
             nav_stalled = bool(nav_stall_limit and self.now()-progress_since >= nav_stall_limit)
             reassigned = getattr(self, 'assignment_cancelled', False)
-            if reassigned or guard_stalled or nav_stalled or self.now()-start > timeout_sim or time.monotonic() > deadline:
+            arrival = getattr(self, 'navigation_arrival', None)
+            inside_zone = bool(not reassigned and arrival and arrival())
+            if inside_zone or reassigned or guard_stalled or nav_stalled or self.now()-start > timeout_sim or time.monotonic() > deadline:
                 self.cancel_request = cancel = self.goal_handle.cancel_goal_async()
                 self.wait(cancel.done, 10, 'goal cancellation')
                 self.wait(result.done, 15, 'cancelled goal result')
                 self.goal_handle = None
                 self.stop.publish(Twist())
-                reason = 'reassigned' if reassigned else 'guard_stalled' if guard_stalled else 'nav_stalled' if nav_stalled else 'timeout'
+                reason = 'rescue_region_reached' if inside_zone else 'reassigned' if reassigned else 'guard_stalled' if guard_stalled else 'nav_stalled' if nav_stalled else 'timeout'
                 self.last_action_result = {'reason': reason, 'accepted': True,
                                            'elapsed_sim_seconds': self.now()-start,
                                            'cancelled_status': result.result().status,
                                            'escape_v_w': detail.get('escape_v_w') if (guard_stalled or nav_stalled) else None}
                 if guard_stalled:
                     self.transition('guard_stalled', guard_detail=detail)
-                return False
+                return inside_zone and not getattr(self, 'assignment_cancelled', False)
         value = result.result()
         self.goal_handle = None
         self.stop.publish(Twist())
@@ -291,6 +309,14 @@ class Mission(Node):
         result = self.action(self.nav, goal, timeout_sim=self.config.get('navigation_timeout_sim_seconds', 100))
         self.transition('navigation_result', purpose=purpose, succeeded=result,
                         goal_map=[x, y, heading], action_result=self.last_action_result)
+        self.last_escape_succeeded = False
+        if self.config.get('real_footprint'):
+            reason = self.last_action_result
+            if (not result and (reason.get('error_code') in (205, 208)
+                    or (reason.get('reason') in ('guard_stalled','nav_stalled','timeout')
+                        and reason.get('cancelled_status') == 5))):
+                self.last_escape_succeeded = self.retrace_motion()
+            return result
         if (not result and self.last_action_result.get('error_code') in (205,208)
                 and self.config.get('global_planner_radius_m') and self.recover_planning_clearance()):
             self.transition('navigation_retry', purpose=purpose, reason='planner_start_clearance_restored')
@@ -313,6 +339,68 @@ class Mission(Node):
                     elif getattr(self, 'last_escape_distance', 0.) < .05:
                         self.last_escape_succeeded = bool(self.escape_guard([0.05, 0.0]))
         return result
+
+    def retrace_motion(self):
+        """After Nav2 stops, backtrack on measured odometry via the live guard."""
+        current = self.recovery_odom()
+        history = list(self.recent_motion)
+        if current and (not history or current[0] > history[-1][0]):
+            history.append(current)
+        route = reverse_route(history)
+        if current is None or not route or self.goal_handle is not None:
+            self.transition('retrace_unavailable', reason='no_recent_trajectory')
+            return False
+        self.transition('retrace_started', waypoints=len(route), requested_distance_m=.30)
+        self.retracing = True
+        deadline = time.monotonic()+14.
+        crossed = 0
+        stopped_reason = 'completed'
+        progress_at = time.monotonic()
+        progress_pose = current[1:]
+        leg_start = current[1:]
+        try:
+            for target in route:
+                while True:
+                    self.tick()
+                    current = self.recovery_odom()
+                    now = time.monotonic()
+                    if getattr(self, 'assignment_cancelled', False):
+                        stopped_reason = 'assignment_changed'
+                        break
+                    if current is None or now-self.guard_received > .5:
+                        self.stop.publish(Twist())
+                        if now < deadline and now-progress_at < 1.:
+                            continue
+                        stopped_reason = 'stale_odometry' if current is None else 'stale_guard'
+                        break
+                    pose = current[1:]
+                    if (math.dist(pose[:2], progress_pose[:2]) >= .012
+                            or abs(math.remainder(pose[2]-progress_pose[2], math.tau)) >= .07):
+                        progress_pose, progress_at = pose, now
+                    if now >= deadline or now-progress_at > 2.:
+                        stopped_reason = 'guard_or_progress_timeout'
+                        break
+                    v, w, arrived = recovery_twist(leg_start, target, pose)
+                    if arrived:
+                        crossed += 1
+                        leg_start = target
+                        break
+                    if v == w == 0.:
+                        stopped_reason = 'trajectory_tracking_deviation'
+                        break
+                    command = Twist()
+                    command.linear.x, command.angular.z = v, w
+                    self.stop.publish(command)
+                if stopped_reason != 'completed':
+                    break
+        finally:
+            self.stop.publish(Twist())
+            self.retracing = False
+            if crossed or stopped_reason not in ('stale_guard', 'stale_odometry'):
+                self.recent_motion.clear()
+        self.transition('retrace_result', reason=stopped_reason, reached_waypoints=crossed,
+                        planned_waypoints=len(route), guard_reason=self.guard_detail.get('reason'))
+        return crossed == len(route)
 
     def recover_planning_clearance(self):
         """An ended Nav2 action may leave its start inside the inflated map."""

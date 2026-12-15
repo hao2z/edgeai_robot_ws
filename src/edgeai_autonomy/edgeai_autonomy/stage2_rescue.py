@@ -22,7 +22,7 @@ from .midterm_policy import footprint_clear
 from .stage2_benchmark import load_assignments, validate_assignments
 from .stage3 import FixtureInterpreter, Mission, RescueRequest
 from .stage_contract import RobotState, StageClock, Target
-from .stage2_policy import ParkingPlanner, Plan, RADIUS, SharedHold, Slot, DWELL, turn_exit, dock_entry_clear, departure_peer_clear
+from .stage2_policy import ParkingPlanner, Plan, RADIUS, SharedHold, Slot, DWELL, turn_exit, dock_entry_clear, departure_peer_clear, parking_exit, departure_pose
 from .task2a_rescue import Task2ARescue, TaskBudgetExpired
 
 
@@ -201,12 +201,12 @@ class Stage2Rescue(Task2ARescue):
             robot.stop.publish(Twist())
             self.event('turn_exit_stop',robot=index+1,sample=robot.sample())
 
-    def reach_slot(self, plan, rank, release, docked):
+    def reach_slot(self, plan, rank, release, docked, *, prepared=False):
         """Overlap the long Nav2 legs, keeping final entries in reservation order."""
         i, slot, target = plan.robots[rank], plan.slots[rank], plan.target
         while len(docked) < rank and self.now() < release:
             yield
-        if not (yield from self.clear_turn_space(i, slot.approach)):
+        if not prepared and not (yield from self.clear_turn_space(i, slot.approach)):
             return False
         staging = dict(name=target.target_id+'/entry', type='normal', precise_parking=True,
                        center=slot.approach[:2], radius=.18)
@@ -568,7 +568,7 @@ class _EdgeMotionMixin:
         return box['res']
 
     def reach_waypoints_and_slot(self, plan: Plan, rank: int, release: float, docked: list,
-                                 waypoints: list, assignment_id: str, pending_events: list):
+                                 waypoints: list, assignment_id: str, pending_events: list, *, prepared=False):
         i = plan.robots[rank]
         robot_id = f'robot_{i+1}'
         if waypoints:
@@ -579,7 +579,7 @@ class _EdgeMotionMixin:
                 heading = (math.atan2(wp[1] - sample['y'], wp[0] - sample['x'])
                            if sample and sample['valid'] else plan.slots[rank].approach[2])
                 wp_pose = (float(wp[0]), float(wp[1]), float(heading))
-                if not (yield from self.clear_turn_space(i, wp_pose)):
+                if not (prepared and wi == 0) and not (yield from self.clear_turn_space(i, wp_pose)):
                     return False
                 wp_region = dict(name=f'{assignment_id}/wp{wi}', type='normal',
                                  precise_parking=False, center=[wp[0], wp[1]], radius=.24)
@@ -589,7 +589,7 @@ class _EdgeMotionMixin:
                     assignment_id=assignment_id, robot_id=robot_id,
                     event='waypoint_reached', waypoint_index=wi,
                 ))
-        ok = yield from self.reach_slot(plan, rank, release, docked)
+        ok = yield from self.reach_slot(plan, rank, release, docked, prepared=prepared and not waypoints)
         if ok:
             self.parked.add(i)
             pending_events.append(dict(
@@ -619,12 +619,12 @@ class EdgeStage2Rescue(_EdgeMotionMixin, Stage2Rescue):
                 planning[leader] = dict(x=x, y=y, yaw=yaw)
             publisher.publish(fleet_scan(planning, i, stamp, rays=1080))
 
-    def reach_slot(self, plan, rank, release, docked):
+    def reach_slot(self, plan, rank, release, docked, *, prepared=False):
         index = plan.robots[rank]
         if rank:
             self.leader_slots[index] = (plan.robots[0], plan.slots[0].pose)
         try:
-            return (yield from super().reach_slot(plan, rank, release, docked))
+            return (yield from super().reach_slot(plan, rank, release, docked, prepared=prepared))
         finally:
             self.leader_slots.pop(index, None)
 
@@ -764,9 +764,75 @@ class EdgeStage3Rescue(_EdgeMotionMixin, Stage2Rescue):
             sample = self.robots[i].sample()
             if not sample or not sample['valid'] or not sample['stationary']:
                 return False
-            margin = max(.05, 2*sample.get('position_sigma_m', 0.))
+            margin = max(.08, 2*sample.get('position_sigma_m', 0.))
             if math.hypot(sample['x']-target.x_m, sample['y']-target.y_m) > RADIUS[target.kind]-margin:
                 return False
+        return True
+
+    def reach_slot(self, plan, rank, release, docked, *, prepared=False):
+        index, slot, target = plan.robots[rank], plan.slots[rank], plan.target
+        while len(docked) < rank and self.now() < release:
+            yield
+
+        def in_rescue_region(sample):
+            if not sample or not sample['valid']:
+                return False
+            pose = sample['x'], sample['y'], sample['yaw']
+            margin = max(.08, 2*sample.get('position_sigma_m', 0.))
+            if math.dist(pose[:2], (target.x_m, target.y_m)) > RADIUS[target.kind]-margin:
+                return False
+            if not footprint_clear(self.map_data, self.bundle['resolution'], self.map_origin, pose):
+                return False
+            if len(plan.robots) == 1:
+                return True
+            peer_rank = 1-rank
+            peer = self.robots[plan.robots[peer_rank]].sample()
+            if not peer or not peer['valid']:
+                return False
+            other = peer['x'], peer['y'], peer['yaw']
+            if math.dist(pose[:2], other[:2]) < .59 or not departure_peer_clear(pose, [other]):
+                return False
+            if plan.robots[peer_rank] in docked:
+                return True
+            peer_slot = plan.slots[peer_rank]
+            # Leave the partner's final entry segment open until it parks.
+            for step in range(9):
+                f = step/8
+                reserved = tuple(a+(b-a)*f for a,b in zip(peer_slot.approach,peer_slot.pose))
+                if not departure_peer_clear(pose, [reserved]):
+                    return False
+            return math.dist(pose[:2], peer_slot.pose[:2]) >= .59
+
+        robot = self.robots[index]
+        region = dict(name=target.target_id, type='normal', center=[target.x_m,target.y_m],
+                      radius=RADIUS[target.kind], accept_position=in_rescue_region)
+        if not in_rescue_region(robot.sample()):
+            if not prepared and not (yield from self.clear_turn_space(index, slot.approach)):
+                return False
+            approach = dict(name=target.target_id+'/entry', type='normal', precise_parking=True,
+                            center=slot.approach[:2], radius=.18)
+            # If we already enter a valid hold on the way, cancel Nav2 before it turns.
+            from .midterm_policy import rescue_arrival
+
+            def accept_approach(sample):
+                return in_rescue_region(sample) or rescue_arrival(sample, approach, slot.approach)
+
+            approach['accept_position'] = accept_approach
+            yield from self.navigate_task(index, slot.approach, approach)
+            self.parked.add(index)
+        if not in_rescue_region(robot.sample()):
+            while len(docked) < rank:
+                yield
+            if not (in_rescue_region(robot.sample()) or
+                    dock_entry_clear(self.map_data, self.bundle['resolution'], self.map_origin,
+                                     robot.sample(), slot)):
+                self.event('entry_blocked', robot=index+1)
+                return False
+            if not (yield from self.dock_task(index, slot.pose, region)):
+                return False
+        robot.stop.publish(Twist())
+        docked.append(index)
+        self.event('rescue_region_stop', robot=index+1, target=target.target_id, sample=robot.sample())
         return True
 
     def __init__(self, handover, config):
@@ -777,26 +843,95 @@ class EdgeStage3Rescue(_EdgeMotionMixin, Stage2Rescue):
         self.interactive_only = not bool(self.prompt_queue)
         self.attempts = {}
 
+    def undock_arc(self, index, pose, travel, curvature):
+        robot = self.robots[index]
+        velocity = math.copysign(.065, travel)
+        angular = velocity*curvature
+        goal = departure_pose(pose, travel, curvature)
+        start = self.now()
+        blocked_since = None
+        sample = None
+        self.parked.discard(index)
+        self.event('parking_exit', robot=index+1, travel_m=travel,
+                   curvature=curvature, goal=list(goal))
+        try:
+            while self.now()-start < abs(travel)/abs(velocity)+3.:
+                sample = robot.sample()
+                peers = [other.sample() for j,other in enumerate(self.robots) if j != index]
+                if not sample or not sample['valid'] or not all(p and p['valid'] for p in peers):
+                    return False
+                current = sample['x'], sample['y'], sample['yaw']
+                if (math.dist(current[:2], goal[:2]) <= .03
+                        and abs(math.remainder(current[2]-goal[2], math.tau)) <= .12):
+                    return True
+                preview = departure_pose(current, math.copysign(.05, travel), curvature)
+                if not (footprint_clear(self.map_data, self.bundle['resolution'], self.map_origin, preview, margin=.03)
+                        and departure_peer_clear(preview, [(p['x'],p['y'],p['yaw']) for p in peers])):
+                    return False
+                guard = robot.guard_detail
+                if guard.get('reason') in ('peer_wait', 'predicted_collision'):
+                    if blocked_since is None:
+                        blocked_since = self.now()
+                    elif self.now()-blocked_since > .9:
+                        return False
+                else:
+                    blocked_since = None
+                command = Twist()
+                command.linear.x, command.angular.z = velocity, angular
+                robot.stop.publish(command)
+                yield
+            return False
+        finally:
+            robot.stop.publish(Twist())
+            self.event('parking_exit_stop', robot=index+1, sample=sample, guard=robot.guard_detail)
+            self.parked.add(index)
+
+    def separate_parked_pair(self, plan, waypoints, departure):
+        for _ in range(2):
+            samples = [robot.sample() for robot in self.robots]
+            if not all(s and s['valid'] and s['stationary'] for s in samples):
+                return False
+            poses = [(s['x'],s['y'],s['yaw']) for s in samples]
+            i, j = plan.robots
+            if math.dist(poses[i][:2], poses[j][:2]) >= .9:
+                return True
+            options = []
+            for index, slot in zip(plan.robots, plan.slots):
+                goal = waypoints[0] if waypoints else slot.approach
+                peers = [p for k,p in enumerate(poses) if k != index]
+                route = parking_exit(self.map_data, self.bundle['resolution'], self.map_origin,
+                                     poses[index], goal, peers)
+                if route and route[0]:
+                    options.append((route[0] > 0, abs(route[0]), index, route))
+            if not options:
+                self.event('parking_exit_unavailable', robots=[i+1,j+1])
+                break
+            for _, _, index, route in sorted(options):
+                moved = yield from self.undock_arc(index, poses[index], *route)
+                deadline = self.now()+2.
+                while self.now() < deadline:
+                    current = self.robots[index].sample()
+                    if current and current['valid'] and current['stationary']:
+                        break
+                    yield
+                else:
+                    return False
+                if moved or math.dist((current['x'],current['y']),poses[index][:2]) > .04:
+                    departure['moved'] = True
+                    break
+            else:
+                return False
+        return True
+
     def leave_cooperative_parking(self, plan, rank, release, docked, waypoints,
                                   assignment_id, events, departure):
         # Keep the second robot parked until both straight exits have been assessed.
         if rank == 0:
             remaining_headway = max(0., release - self.now())
             try:
-                for index, slot in zip(plan.robots, plan.slots):
-                    goal = waypoints[0] if waypoints else slot.approach
-                    if not (yield from self.clear_turn_space(index, goal, prefer_reverse=True)):
-                        departure['ready'] = False
-                        return False
-                    deadline = self.now() + 2.
-                    while self.now() < deadline:
-                        sample = self.robots[index].sample()
-                        if sample and sample['valid'] and sample['stationary']:
-                            break
-                        yield
-                    else:
-                        departure['ready'] = False
-                        return False
+                departure['moved'] = False
+                if not (yield from self.separate_parked_pair(plan, waypoints, departure)):
+                    return False
                 departure.update(ready=True, release=self.now() + remaining_headway)
             finally:
                 departure.setdefault('ready', False)
@@ -806,7 +941,8 @@ class EdgeStage3Rescue(_EdgeMotionMixin, Stage2Rescue):
             if not departure['ready']:
                 return False
         return (yield from self.reach_waypoints_and_slot(
-            plan, rank, departure['release'], docked, waypoints, assignment_id, events))
+            plan, rank, departure['release'], docked, waypoints, assignment_id, events,
+            prepared=departure['moved']))
 
     def dispatch(self):
         edge_url = self.config['edge_url'].rstrip('/')
@@ -903,8 +1039,15 @@ class EdgeStage3Rescue(_EdgeMotionMixin, Stage2Rescue):
                         if aid in local_jobs or aid not in active_ids:
                             continue
                         plan = _plan_from_edge_job(job_data, stage=3)
-                        headway = float(job_data.get('release_headway_s', self.headway))
-                        release = self.now() + headway if headway < 1e8 else math.inf
+                        headway = 0.
+                        if len(plan.robots) == 2:
+                            samples = [self.robots[i].sample() for i in plan.robots]
+                            close = (not all(s and s['valid'] for s in samples)
+                                     or math.hypot(samples[0]['x']-samples[1]['x'],
+                                                   samples[0]['y']-samples[1]['y']) < 1.25)
+                            configured = float(job_data.get('release_headway_s', self.headway))
+                            headway = (self.headway if configured < 1e8 else self.headway+4.) if close else 0.
+                        release = self.now() + headway
                         docked = []
                         wps = job_data.get('waypoints') or []
                         if self.already_in_region(plan, wps):
@@ -928,7 +1071,8 @@ class EdgeStage3Rescue(_EdgeMotionMixin, Stage2Rescue):
                         local_jobs[aid] = dict(plan=plan, gens=gens)
                         self.attempts[job_data['task']] = self.attempts.get(job_data['task'], 0) + 1
                         self.event('edge_stage3_assigned', assignment=aid,
-                                   task=job_data['task'], robots=job_data['robots'], waypoints=wps)
+                                   task=job_data['task'], robots=job_data['robots'], waypoints=wps,
+                                   headway_s=headway)
 
                 for aid, job in list(local_jobs.items()):
                     plan = job['plan']

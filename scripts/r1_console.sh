@@ -7,7 +7,9 @@ workspace=zyq_console_1214
 sock_dir=$(mktemp -d)
 sock="$sock_dir/ssh"
 viewer=
+fleet_helper=
 cleanup() {
+    if [[ -n "$fleet_helper" ]]; then kill "$fleet_helper" 2>/dev/null || true; fi
     if [[ -n "$viewer" ]]; then kill "$viewer" 2>/dev/null || true; fi
     ssh -S "$sock" -O exit "$host" 2>/dev/null || true
     rmdir "$sock_dir" 2>/dev/null || true
@@ -34,6 +36,9 @@ if [[ ${1:-} == --deploy ]]; then
     "${remote[@]}" "cd $workspace && ./pixi install --locked && ./pixi run --locked colcon build --symlink-install"
 fi
 if [[ $# != 0 ]]; then echo "Usage: $0 [--deploy]" >&2; exit 2; fi
+# The laptop owns robot SSH connections; the R1 browser only sends requests.
+python3 scripts/fleet_local.py &
+fleet_helper=$!
 # Do not open a stale page on a failed SSH forward.
 (
     for attempt in {1..150}; do

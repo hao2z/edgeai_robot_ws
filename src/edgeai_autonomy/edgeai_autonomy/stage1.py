@@ -70,6 +70,13 @@ class StageOne:
         elapsed = self.clock.elapsed()
         payload = dict(elapsed=elapsed, robots=[asdict(r) for r in self.fleet.snapshot(elapsed)],
                        targets=self.node.targets)
+        if self.node.config.get('real_footprint'):
+            lines = []
+            for event in self.node.history[-32:]:
+                reason = event.get('reason') or (event.get('action_result') or {}).get('reason')
+                detail = reason or event.get('purpose') or ''
+                lines.append(f"{event.get('stage_s', 0):6.1f}s  {event['state']} {detail}".rstrip())
+            payload['mapping_log'] = lines
         grid = self.node.grid
         if grid is not None:
             p = grid.info.origin.position

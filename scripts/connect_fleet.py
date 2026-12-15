@@ -3,6 +3,7 @@
 import argparse
 import concurrent.futures
 import io
+import signal
 import json
 from pathlib import Path
 import re
@@ -23,6 +24,9 @@ SSH = [
     '-o', 'ServerAliveInterval=3',
     '-o', 'ServerAliveCountMax=3',
 ]
+ROBOT_KEY = Path.home() / '.ssh/kth_rescue_robots'
+if ROBOT_KEY.is_file():
+    SSH.extend(['-i', str(ROBOT_KEY)])
 KNOWN_DOMAINS = {
     'bashful': '0',
     'grumpy': '5',
@@ -68,10 +72,10 @@ RMW_IMPLEMENTATION = "rmw_cyclonedds_cpp"
 
 
 def hosts(values):
-    if len(values) != 4:
-        raise ValueError('Specify four SSH destinations in R01 to R04 order.')
+    if not 1 <= len(values) <= 4 or not any(values):
+        raise ValueError('Specify one to four SSH destinations in R01 to R04 order.')
     parsed = []
-    for value in values:
+    for value in filter(None, values):
         match = re.fullmatch(
             r'([a-z][a-z0-9_-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*)(?::([0-9]{1,3}))?',
             value,
@@ -79,7 +83,7 @@ def hosts(values):
         if not match or int(match[2] or 0) > 232:
             raise ValueError('Use user@host or user@host:ROS_DOMAIN_ID (0..232).')
         parsed.append(match.groups())
-    if len({h.split('@')[1].lower() for h, _ in parsed}) != 4:
+    if len({h.split('@')[1].lower() for h, _ in parsed}) != len(parsed):
         raise ValueError('Each robot needs a distinct host.')
 
     prelim = []
@@ -108,7 +112,8 @@ def hosts(values):
             domain = next(fallback_pool)
             used_domains.add(domain)
         result.append((endpoint, domain))
-    return result
+    entries = iter(result)
+    return [next(entries) if value else None for value in values]
 
 
 def archive():
@@ -175,12 +180,13 @@ echo "R0{index} software ready: $work (ws=$ws, ROS_DOMAIN_ID={domain})" >&2
 
 if [ {start_drivers} = 1 ]; then
     if [ {restart_drivers} = 1 ]; then
-        pkill -TERM -u "$USER" -f 'robot_start.sh|velocity_adapter.py|odometry_node|phidgets_motors|sllidar_node|realsense2_camera_node' 2>/dev/null || true
+        pkill --ignore-ancestors -TERM -u "$USER" -f 'robot_start[.]sh|velocity_adapter[.]py|odometry_node|phidgets_motors|sllidar_node|realsense2_camera_node' 2>/dev/null || true
         sleep 2
-    elif pgrep -u "$USER" -f 'velocity_adapter.py|odometry_node' >/dev/null 2>&1; then
-        echo "R0{index}: existing drivers already running. Re-run with --drivers --restart-drivers to switch cleanly to closed-loop feedback_bridge on ROS_DOMAIN_ID={domain}." >&2
-        exit 1
-    fi
+        fi
+fi
+if [ {start_drivers} = 1 ] && pgrep --ignore-ancestors -u "$USER" -f 'velocity_adapter[.]py|odometry_node' >/dev/null 2>&1; then
+    echo "R0{index}: keeping existing drivers. Checking ROS topics in domain {domain}." >&2
+elif [ {start_drivers} = 1 ]; then
     test -d "$HOME/robot_bridge_ws/src" || {{ echo "R0{index}: missing $HOME/robot_bridge_ws/src" >&2; exit 1; }}
     bridge="$work/feedback_bridge"
     mkdir -p "$bridge/scripts" "$work/drivers"
@@ -246,7 +252,7 @@ def relay(process, index):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('robots', nargs='*', help='Four user@host[:domain] destinations in R01..R04 order')
+    parser.add_argument('robots', nargs='*', help='Up to four user@host[:domain] destinations. Use an empty argument for a vacant slot.')
     parser.add_argument('--save', action='store_true', help='Save addresses for next time')
     parser.add_argument('--drivers', action='store_true', help='Auto-build closed-loop feedback_bridge and start hardware drivers')
     parser.add_argument('--restart-drivers', action='store_true', help='Stop any existing robot drivers first, then start closed-loop drivers')
@@ -258,10 +264,11 @@ def main():
     if args.save:
         CONFIG.parent.mkdir(parents=True, exist_ok=True)
         CONFIG.write_text(json.dumps(values, indent=2) + '\n')
+    selected = [(index, *entry) for index, entry in enumerate(fleet, 1) if entry]
     if args.check:
-        for idx, (host, domain) in enumerate(fleet, 1):
+        for idx, host, domain in selected:
             print(f'R0{idx}  {host}  ROS_DOMAIN_ID={domain}')
-        print('Four distinct SSH endpoints and ROS domains verified. No connections opened.')
+        print(f'{len(selected)} distinct SSH endpoint(s) and ROS domains verified. No connections opened.')
         return
     with urllib.request.urlopen(API + 'view', timeout=3) as response:
         if 'links' not in json.load(response):
@@ -271,32 +278,56 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
         sessions, agents, futures = [], [], []
         try:
-            for index, (host, domain) in enumerate(fleet, 1):
+            for index, host, domain in selected:
                 print(f'R0{index}  {host}  (ROS_DOMAIN_ID={domain})', flush=True)
                 ssh = [*SSH, '-S', f'{tmp}/r{index}']
-                subprocess.run([*ssh, '-M', '-fNT', host], check=True)
+                if subprocess.run([*ssh, '-M', '-fNT', host]).returncode:
+                    print(f'R0{index}: SSH connection failed.', file=sys.stderr, flush=True)
+                    continue
                 sessions.append((ssh, host))
+                # Keep the driver script out of the parent shell's arguments.
+                # The organizer launcher checks for existing driver process names.
+                script = remote(index, domain, run, args, len(bundle)).encode()
+                bootstrap = (
+                    'set -eu; umask 077; script=$(mktemp); '
+                    "trap 'unlink \"$script\"' EXIT; "
+                    f'head -c {len(script)} > "$script"; bash "$script"'
+                )
                 proc = subprocess.Popen(
-                    [*ssh, '-T', host, remote(index, domain, run, args, len(bundle))],
+                    [*ssh, '-T', host, bootstrap],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                 )
                 agents.append(proc)
+                proc.stdin.write(script)
                 proc.stdin.write(bundle)
                 proc.stdin.flush()
                 futures.append(pool.submit(relay, proc, index))
             print('Check the fleet in Real robots. No stage starts automatically.', flush=True)
             for future in concurrent.futures.as_completed(futures):
-                future.result()
+                try:
+                    future.result()
+                except (OSError, RuntimeError) as error:
+                    print(error, file=sys.stderr, flush=True)
         finally:
             for proc in agents:
                 if proc.poll() is None:
-                    proc.terminate()
+                    proc.stdin.close()
+            for proc in agents:
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        proc.terminate()
             for ssh, host in sessions:
                 subprocess.run([*ssh, '-O', 'exit', host], timeout=6)
 
 
 if __name__ == '__main__':
+    def disconnect(*_):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, disconnect)
     try:
         main()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

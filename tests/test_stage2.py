@@ -238,3 +238,16 @@ def test_cooperative_departure_backs_away_from_parked_peer():
                          prefer_reverse=True)
     assert -.65 <= distance < 0.
     assert departure_peer_clear((start[0]+distance, 2., 0.), [peer])
+
+
+def test_reverse_arc_keeps_the_drive_axle_on_the_requested_curve():
+    from edgeai_autonomy.stage2_policy import departure_pose
+    from edgeai_autonomy.motion_safety import axle_goal
+
+    pose = (1., 2., 0.)
+    straight = departure_pose(pose, -.22, 0.)
+    assert math.dist(straight[:2], (.78, 2.)) < 1e-8
+    arc = departure_pose(pose, -.22, 4.)
+    assert math.isclose(arc[2], -.88)
+    x, y = axle_goal(*arc)
+    assert math.isclose(math.hypot(x-1.0875, y-2.25), .25)

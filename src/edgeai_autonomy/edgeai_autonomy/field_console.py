@@ -20,11 +20,23 @@ def assignment(jobs, rid, states, now):
         rank = team.index(rid)
         lead = states[team[0]]
         docked = lead.get('task_id') == job['assignment_id'] and lead['status'] == 'holding'
-        if rank and not docked and now-job['assigned_s'] < job['release_headway_s']:
+        # Retry with a longer, finite stagger. A follower can start travelling
+        # while the leader is still en route.
+        headway = job['release_headway_s']
+        if rank and not docked and now-job['assigned_s'] < (12. if headway >= 1e8 else headway):
             return {}
         slot = job['slots'][rank]
+        peers = []
+        for i, peer_id in enumerate(team):
+            if i == rank:
+                continue
+            peer = states[peer_id]
+            pose = [peer['x_m'], peer['y_m'], peer['yaw_rad']] if peer.get('localized') else None
+            holding = peer.get('task_id') == job['assignment_id'] and peer['status'] == 'holding'
+            peers.append(dict(pose=pose, holding=holding, slot=job['slots'][i]))
         return dict(assignment_id=job['assignment_id'], goal_pose=slot['pose'],
-                    approach_pose=slot['approach'], waypoints=job['waypoints'])
+                    approach_pose=slot['approach'], waypoints=job['waypoints'],
+                    target=job.get('target'), peers=peers)
     return {}
 
 
@@ -53,17 +65,26 @@ class FieldConsole:
         now = time.monotonic()
         return {rid: peer for rid, peer in self.peers.items() if now-peer['at'] < 2.5}
 
+    def ready_peers(self):
+        return {rid: peer for rid, peer in sorted(self.connected().items()) if not peer['issues']}
+
+    def mapping_robot(self, peers):
+        # Older R01 agents included the camera in their mandatory preflight.
+        return next((rid for rid, peer in peers.items() if peer['camera_ready']), None)
+
     def available(self):
-        peers = self.connected()
-        if self.running or len(peers) != 4 or any(p['issues'] for p in peers.values()):
+        peers = self.ready_peers()
+        if self.running or len(peers) < 2:
             return []
         domains = [p['domain'] for p in peers.values() if p['domain'] is not None]
-        if len(set(domains)) != len(domains) or len({p['host'] for p in peers.values()}) != 4:
+        if len(set(domains)) != len(domains) or len({p['host'] for p in peers.values()}) != len(peers):
             return []
-        result = [1]
-        if self.sessions == {r:p['session'] for r,p in peers.items()}:
+        result = [1] if self.mapping_robot(peers) else []
+        if self.sessions and all(peers.get(r, {}).get('session') == session
+                                 for r, session in self.sessions.items()):
+            located = {s['robot_id'] for s in self.snapshot.get('robots', []) if s['localized']}
             if (self.stage == 1 and 1 in self.exports and self.snapshot.get('targets')
-                    and all(s['localized'] for s in self.snapshot['robots'])):
+                    and set(self.sessions) <= located):
                 result.append(2)
             if self.stage == 2 and 2 in self.exports and self.result.get('status') in ('passed','partial'):
                 result.append(3)
@@ -71,26 +92,29 @@ class FieldConsole:
 
     def start(self, stage, data):
         if not self.enabled or type(stage) != int or stage not in self.available() or self.busy:
-            raise ValueError('Check the four robot links and the previous handover.')
+            raise ValueError('Check robot readiness, camera availability and the previous handover.')
         if stage == 1:
             profile = validate_profile(data['profile'])
             folder = self.base/uuid4().hex
             self.edge = EdgeCoordinatorRuntime(folder)
             self.profile = profile
             (folder/'profile.json').write_text(json.dumps(profile, indent=2))
-            self.sessions = {r:p['session'] for r,p in self.peers.items()}
+            peers = self.ready_peers()
+            self.sessions = {rid: peer['session'] for rid, peer in peers.items()}
+            self.mapper = self.mapping_robot(peers)
             self.snapshot, self.exports, self.history = {}, {}, {}
             self.logs.clear()
         else:
             prev_robots = [s for s in self.snapshot.get('robots', []) if s.get('localized')]
             self.initial = {s['robot_id']:[s['x_m'],s['y_m'],s['yaw_rad']]
                             for s in prev_robots}
-            if set(self.initial) != set(IDS):
+            if set(self.initial) != set(self.sessions):
                 raise ValueError('Missing a frozen pose. Remap before dispatch.')
             self.snapshot = dict(self.snapshot, robots=[])
             hw_cfg = dict(
                 global_planner_radius_m=0.22,
                 initial_robots=prev_robots,
+                comparison_robots=list(self.sessions),
                 hold_tolerances=dict(max_age=0.80, max_gap=0.80, linear=0.025, angular=0.04),
             )
             if stage == 2:
@@ -104,8 +128,8 @@ class FieldConsole:
         self.done, self.seen = set(), set()
         self.states, self.events, self.commands, self.trails = {}, [], {}, {}
         self.tick, self.result = {}, {}
-        self.members = IDS[:1] if stage == 1 else IDS
-        self.log(f'Stage {stage} started. Waiting for live telemetry.')
+        self.members = (self.mapper,) if stage == 1 else tuple(self.sessions)
+        self.log(f'Stage {stage} started with {len(self.sessions)} robots. Mapper: {self.mapper}.')
         threading.Thread(target=self.worker, args=(self.run,), daemon=True).start()
         return dict(run=self.run)
 
@@ -126,12 +150,12 @@ class FieldConsole:
                     now = time.monotonic()
                     if not self.closing:
                         self.elapsed = now-self.started
-                        if len(self.connected()) != 4:
+                        if not self.sessions.keys() <= self.connected().keys():
                             self.stop('Robot link lost. Check the fleet before remapping.')
                         elif self.elapsed >= (360 if self.stage == 1 else 480) and not self.locating:
                             self.stop()
                     if self.locating:
-                        if len(self.located) == 3 or now-self.locate_started > 25:
+                        if len(self.located) == len(self.sessions)-1 or now-self.locate_started > 25:
                             self.finalize_stage1()
                         continue
                     if self.closing:
@@ -147,9 +171,9 @@ class FieldConsole:
                     if any(self.elapsed-s['sample_s'] > 2.5 for s in self.states.values()):
                         self.stop('Stale odometry. Check the fleet.')
                         continue
-                    if len(self.states) < 4:
+                    if len(self.states) < len(self.members):
                         if self.elapsed > 75:
-                            self.stop('AMCL timeout: '+', '.join(r for r in IDS if r not in self.states))
+                            self.stop('AMCL timeout: '+', '.join(r for r in self.members if r not in self.states))
                         continue
                     payload = dict(now_s=self.elapsed, robots=list(self.states.values()), events=self.events)
                     self.events = []
@@ -159,7 +183,7 @@ class FieldConsole:
                     if self.closing:
                         continue
                     self.tick = tick
-                    self.commands = {rid:assignment(tick['active'], rid, self.states, self.elapsed) for rid in IDS}
+                    self.commands = {rid:assignment(tick['active'], rid, self.states, self.elapsed) for rid in self.members}
                     for entry in tick['dispatched']:
                         self.log(f'Dispatched {str(entry)[:240]}')
                     if tick.get('all_completed') or tick.get('unsolvable'):
@@ -173,7 +197,7 @@ class FieldConsole:
         """Parked robots have localised themselves on the new map. Sign the four-robot handover."""
         self.locating = False
         poses = {}
-        for rid in IDS[1:]:
+        for rid in self.sessions.keys()-{self.mapper}:
             fix = self.located.get(rid) or {}
             if fix.get('pose'):
                 poses[rid] = fix['pose']
@@ -215,11 +239,13 @@ class FieldConsole:
             self.elapsed = manifest['stage_elapsed_s']
             expected = set(self.profile['normal']+self.profile['coop'])
             found = {t['id'] for t in self.snapshot['targets']}
-            status = 'passed' if manifest['status'] == 'completed' and found == expected else 'partial'
-            self.log(f'Verified map. Missing marker IDs: {sorted(expected-found)}')
+            count = self.profile['target_count']
+            matched = len(found & expected)
+            status = 'passed' if manifest['status'] == 'completed' and matched >= count else 'partial'
+            self.log(f'Verified map. Targets confirmed: {matched}/{count}. IDs: {sorted(found)}')
             self.exports[1] = self.edge.runtime_dir/'stage1_snapshot'
         else:
-            if len(self.states) != 4:
+            if len(self.states) != len(self.members):
                 self.fail('Fleet localization did not complete.')
                 return
             final = [dict(s,status='idle', task_id=None) for s in self.states.values()]
@@ -278,8 +304,10 @@ class FieldConsole:
             if old and old['session'] != d['session']:
                 raise ValueError('Robot ID already connected')
             self.peers[rid] = dict(at=now, host=d['host'], session=d['session'], issues=d['issues'],
-                                   domain=d.get('domain'))
+                                   domain=d.get('domain'), camera_ready=d.get('camera_ready', rid == IDS[0]))
             if not self.running:
+                return dict(stop=True)
+            if rid not in self.sessions:
                 return dict(stop=True)
             if self.sessions[rid] != d['session']:
                 self.stop('Robot session changed. Remap required.')
@@ -367,7 +395,7 @@ class FieldConsole:
         return dict(self.snapshot, hardware=True, stage=self.stage, run=self.run, running=self.running,
                     closing=self.closing, locating=self.locating, busy=self.busy, available=self.available(), exports=sorted(self.exports),
                     history=self.history.copy(), elapsed=self.elapsed, result=self.result,
-                    ready=bool(self.snapshot) if self.stage==1 else len(getattr(self,'states',{}))==4,
-                    fresh=self.running and len(peers)==4 and bool(self.snapshot.get('robots')),
-                    links=peers, completed=self.tick.get('completed', []), trails=self.trails,
+                    ready=bool(self.snapshot) if self.stage==1 else len(getattr(self,'states',{}))==len(self.sessions),
+                    fresh=self.running and self.sessions.keys() <= peers.keys() and bool(self.snapshot.get('robots')),
+                    links=peers, participants=list(self.sessions), mapper=self.mapper if self.sessions else None, completed=self.tick.get('completed', []), trails=self.trails,
                     tasks=tasks, instructions=instructions, can_finish=self.can_finish())

@@ -200,7 +200,8 @@ class Rescue(Node):
                     self.event('peer_wait_ended',robot=index+1,wait_sim_seconds=now-peer_wait_start)
                     peer_wait_start=None
                 last_tick=now
-                if (rescue_arrival(sample,target,pose,peer,reserved_pose)
+                reached = target.get('accept_position')
+                if ((reached(sample) if reached else rescue_arrival(sample,target,pose,peer,reserved_pose))
                         and footprint_clear(self.map_data,self.grid.info.resolution,self.map_origin,
                                             (sample['x'],sample['y'],sample['yaw']))):
                     ok=True;reason='inside_rescue_region';break

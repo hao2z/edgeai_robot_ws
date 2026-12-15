@@ -38,7 +38,11 @@ cd /home/yishu/Projects/RobChallenge/edgeai_robot_ws
 1. 双击桌面 **KTH Rescue Console**（或执行 `./scripts/r1_console.sh`），浏览器打开 `http://127.0.0.1:19096/`。
 2. 将页面左上角模式下拉框从 `Simulation` 切换为 **`Real robots`**。
 
-### 第二步：一键连接四台真车并启动闭环驱动
+### 第二步：连接现场已有小车
+在 **Physical fleet** 填写已到场的 SSH 地址，空车位留空，点击 **Connect**。已有连接会保留，可以继续填写并接入其余车辆。**Start team drivers** 会启动本队的闭环和传感器驱动。SSH 如需密码会在笔记本弹窗，密码不经过 R1。**Disconnect** 会关闭本页建立的连接，任务执行中先用 **Stop & freeze**。任意两台或以上就绪且至少一台有相机，即可排练全部三个阶段。每轮 Stage 1 开始时锁定参赛车位，之后加入的车从下一轮建图开始参与。正式四车验收请接齐四台车。
+
+也可以从终端接入。要跳过中间车位，用 `''` 占位。
+
 确认笔记本与四台小车及校园网/热点连通后，在本机新开一个终端执行（按 **R01 → R04** 顺序填写，R01 负责 Stage 1 建图，需带 RealSense 相机）：
 
 ```bash
