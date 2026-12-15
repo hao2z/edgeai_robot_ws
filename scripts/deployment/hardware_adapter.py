@@ -248,7 +248,11 @@ def run(profile, enable_motion, hardware_domain, application_domain):
 
         hardware_node.create_subscription(TFMessage, hardware["tf"], relay_dynamic,
                                           qos_profile_sensor_data)
-        hardware_node.create_subscription(TFMessage, hardware["tf_static"], relay_static, static_qos)
+        # Each static publisher latches its own message; a depth-1 reader joining late keeps
+        # only the last one (e.g. imu) and silently loses lidar/camera.
+        hardware_node.create_subscription(
+            TFMessage, hardware["tf_static"], relay_static,
+            QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
         if enable_motion:
             watchdog = CommandWatchdog(timeout)

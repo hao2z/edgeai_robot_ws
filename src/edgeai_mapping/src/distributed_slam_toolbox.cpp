@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <deque>
 #include <map>
+#include <zlib.h>
 #include <boost/archive/iterators/base64_from_binary.hpp>
 #include <boost/archive/iterators/transform_width.hpp>
 
@@ -146,11 +147,18 @@ public:
         auto result=std::make_shared<slam_toolbox::srv::SerializePoseGraph::Response>();
         serializePoseGraphCallback(nullptr,request,result);
         if(result->result!=slam_toolbox::srv::SerializePoseGraph::Response::RESULT_SUCCESS) {response->message="Graph serialization failed";return;}
-        nlohmann::json files={{"encoding","base64"}};
+        nlohmann::json files={{"encoding","zlib+base64"}};
         for(const auto & ext:{".posegraph",".data"}) {
           std::ifstream file(path+ext,std::ios::binary);
           if(!file) {response->message="Graph file missing";return;}
-          const std::string bytes(std::istreambuf_iterator<char>(file),{});
+          const std::string raw(std::istreambuf_iterator<char>(file),{});
+          uLongf compressed_size=compressBound(raw.size());
+          std::string bytes(compressed_size,'\0');
+          if(compress2(reinterpret_cast<Bytef*>(bytes.data()),&compressed_size,
+              reinterpret_cast<const Bytef*>(raw.data()),raw.size(),Z_BEST_SPEED)!=Z_OK) {
+            response->message="Graph compression failed";return;
+          }
+          bytes.resize(compressed_size);
           using Encoder=boost::archive::iterators::base64_from_binary<
             boost::archive::iterators::transform_width<std::string::const_iterator,6,8>>;
           std::string encoded(Encoder(bytes.begin()),Encoder(bytes.end()));

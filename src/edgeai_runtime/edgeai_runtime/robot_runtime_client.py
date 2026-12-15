@@ -40,20 +40,40 @@ class RobotRuntimeClient:
         return result
 
     def set_enabled(self, robot, enabled):
+        state = self.snapshot().get(robot, {})
+        if (state.get('available') and state.get('activation_confirmed') and
+                state.get('enabled') == enabled and not state.get('error')):
+            return
         client = self.node.create_client(SetBool, '/'+robot+'/runtime/set_enabled', callback_group=self.group)
         deadline = time.monotonic()+float(self.config.get('stage_management', {}).get('robot_activation_timeout_s', 90.))
+        future = None
         try:
             if not client.wait_for_service(timeout_sec=min(15., deadline-time.monotonic())):
                 raise RuntimeError('Robot runtime unavailable: '+robot)
+            sent = time.monotonic()
             future = client.call_async(SetBool.Request(data=enabled))
             while not future.done() and time.monotonic()<deadline:
+                # An acknowledged state published after this request also
+                # completes it if its service reply was lost. Do not resend
+                # lifecycle commands while the robot is still applying them.
+                received, row = self.rows.get(robot, (0., {}))
+                if (received >= sent and row.get('activation_confirmed') and
+                        row.get('enabled') == enabled and not row.get('error')):
+                    return
                 time.sleep(.02)
             if not future.done():
                 raise TimeoutError('Robot activation response timed out: '+robot)
             response = future.result()
             if not response.success:
                 raise RuntimeError(response.message)
+            row = json.loads(response.message)
+            if row.get('enabled') != enabled or not row.get('activation_confirmed'):
+                raise RuntimeError('Robot activation not confirmed: '+robot)
+            self.rows[robot] = (time.monotonic(), row)
         finally:
+            if future is not None and not future.done():
+                client.remove_pending_request(future)
+                future.cancel()
             self.node.destroy_client(client)
 
     def close(self):

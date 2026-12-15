@@ -4,6 +4,8 @@ robot_count: 4
 mapping_robots: [robot1, robot2]
 search_robots: [robot1, robot2, robot3]
 rescue_robots: [robot1, robot2, robot3]
+# 建图完成门槛：原始 /map 已知栅格面积（m²），按本场地大小设定。
+min_known_area_m2: 20.0
 robots:
   - name: robot1
     pose: [-1.60, -1.95, 0.01, 0, 0, 1.5707963267948966]

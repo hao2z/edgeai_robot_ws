@@ -29,7 +29,13 @@ def make_config(role, domain, endpoint, token_file, routes=None):
         'connect': {'endpoints': [endpoint] if role == 'local' else []},
         'listen': {'endpoints': [] if role == 'local' else [endpoint]},
         'scouting': {'multicast': {'enabled': False}, 'gossip': {'enabled': False}},
-        'transport': {'auth': {'usrpwd': auth}},
+        'transport': {
+            'auth': {'usrpwd': auth},
+            # Serialized SLAM graph replies can exceed 10 MB. Compress those
+            # transfers and reserve enough batches without changing ROS QoS.
+            'unicast': {'compression': {'enabled': True}},
+            'link': {'tx': {'queue': {'size': {'data': 16}}}},
+        },
         'plugins': {'ros2dds': {
             'domain': domain,
             # The host bridge and host-network container must use the same

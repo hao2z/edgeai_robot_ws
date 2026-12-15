@@ -1,8 +1,7 @@
 # Physical placement; simulation exercises the same per-robot owners.
 mode: distributed
 application_domain: 86
-robot_domains: {}  # Auto: session_host uses application_domain; other robots use +2, +4, +6. Explicit IDs may override.
-session_host: robot1  # Session/bootstrap owner; per-robot SLAM exchanges scans via R1.
+robot_domains: {}  # Auto: configured fleet order uses application_domain, +2, +4, +6.
 bridge_mode: per_robot  # Also used in distributed simulation.
 coordinator_domain: 196
 status_timeout_s: 5.0

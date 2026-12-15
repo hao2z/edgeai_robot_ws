@@ -28,7 +28,14 @@ def load(path, root):
         if len(p) != 6 or any(type(v) not in (int, float) or not math.isfinite(v) for v in p):
             raise ValueError('Physical robot poses require six finite numbers')
         poses[row['name']] = p
+    # Poses are in the arena frame shared with Task 2B: origin at the first
+    # mapping robot's start, +Y its heading (north), +X its right (east), yaw
+    # counter-clockwise from +X. That robot therefore defines the frame itself.
     first = poses[groups['mapping_robots'][0]]
+    if (abs(first[0]) > 1e-6 or abs(first[1]) > 1e-6
+            or abs(math.remainder(first[5]-math.pi/2, 2*math.pi)) > 1e-3):
+        raise ValueError(f"{groups['mapping_robots'][0]} defines the arena frame; its pose must be "
+                         '[0, 0, 0, 0, 0, 1.5707963] (origin, facing +Y north)')
     c, s = math.cos(first[5]), math.sin(first[5])
     priors = {}
     for name, p in poses.items():
@@ -43,15 +50,12 @@ def load(path, root):
     cooperative = any(targets[i]['type'] == 'cooperative' for i in selected)
     if cooperative and len(groups['rescue_robots']) < 2:
         raise ValueError('Cooperative targets require at least two rescue robots')
+    # Same layout as simulation: mapping robots' navigation is reused at localization handover.
     fleet = fleet_layout(cooperative, priors, groups['mapping_robots'], groups['rescue_robots'], groups['search_robots'])
-    # Management starts in standby; the coordinator owns subsequent activation.
-    fleet['running_navigation_robots'] = []
     deployment = yaml.safe_load((root/'config/deployment.yaml').read_text())
     hardware = yaml.safe_load((root/'src/edgeai_hardware/config/hardware_interfaces.yaml').read_text())
     profiles = {p['namespace']: p for p in hardware['robots'].values()}
     deployment['robot_domains'] = {name: profiles[name].get('application_domain', hardware['application_domain']) for name in names}
-    if deployment.get('session_host') not in names:
-        deployment['session_host'] = groups['mapping_robots'][0]
     rules = catalog.get('rescue_rules', {})
     for kind, patch in scene.get('rescue_rules', {}).items():
         if kind not in ('single', 'cooperative'):
@@ -87,13 +91,15 @@ def prepare(path, root, session=None):
     if os.name == 'nt':
         distro = os.environ.get('EDGEAI_WSL_DISTRO', 'Ubuntu-24.04')
         def linux(value):
-            return subprocess.check_output(['wsl', '-d', distro, '--exec', 'wslpath', '-a', '-u', str(value)], text=True).strip()
+            return subprocess.check_output(['wsl', '-d', distro, '--exec', 'wslpath', '-a', '-u', str(value)], text=True,
+                                           stdin=subprocess.DEVNULL).strip()
         command = ['wsl', '-d', distro, '--cd', str(root), '--exec', 'bash', 'scripts/ros/ros-command.sh',
                    *arguments, '--scene', linux(path), '--directory', linux(output)]
     else:
         command = ['bash', str(root/'scripts/ros/ros-command.sh'), *arguments,
                    '--scene', str(path), '--directory', str(output)]
-    subprocess.run(command, cwd=root, check=True)
+    # Never inherit stdin: callers such as robot_services.py receive credentials on it.
+    subprocess.run(command, cwd=root, check=True, stdin=subprocess.DEVNULL)
     return json.loads((output/'mission-runtime.json').read_text())
 
 

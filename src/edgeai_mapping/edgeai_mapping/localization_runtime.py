@@ -65,6 +65,7 @@ class LocalizationRuntime(Node):
         self.localization_namespaces=tuple(config.get('localization_namespaces') or
                                           mission['fleet']['localization_robots'])
         self.remote_execution=bool(config.get('remote_execution',mission.get('remote_execution',False)))
+        self.manages_localization=bool(config.get('manages_localization',False))
         self.remote_quality={};self.remote_quality_received={}
         self.telemetry_session_id=self.directory.name
         self.quality_max_age=float(config.get('telemetry_quality_max_age_s',
@@ -101,7 +102,7 @@ class LocalizationRuntime(Node):
             self.initialization_subscriptions.append(self.create_subscription(String,topic('navigation_authority/state'),
                 lambda m,n=ns:self.receive_state(n,m),
                 QoSProfile(depth=1)))
-            if not self.remote_execution:
+            if not self.remote_execution or self.manages_localization:
                 self.initial_pubs[ns]=self.create_publisher(PoseWithCovarianceStamped,topic('initialpose'),1)
             if not self.remote_execution and len(self.localization_namespaces)>1 and self.c.get('peer_costmap',{}).get('enabled',True):
                 self.peer_pubs[ns]=self.create_publisher(PoseStamped,'/cooperative_rescue/peer_pose/'+(ns or 'robot1'),1)
@@ -114,8 +115,8 @@ class LocalizationRuntime(Node):
             self.advance[ns]=ActionClient(self,DriveOnHeading,topic('navigation_backend/drive_on_heading'))
             self.manual[ns]=self.create_client(SetBool,topic('navigation_authority/set_manual'))
             self.stop[ns]=self.create_client(Trigger,topic('navigation_authority/stop'))
-            if not self.remote_execution and self.backend=='amcl':self.nomotion[ns]=self.create_client(Empty,topic('request_nomotion_update'))
-        if not self.remote_execution:
+            if (not self.remote_execution or self.manages_localization) and self.backend=='amcl':self.nomotion[ns]=self.create_client(Empty,topic('request_nomotion_update'))
+        if not self.remote_execution or self.manages_localization:
             self.initialization_subscriptions.append(self.create_subscription(OccupancyGrid,'/map',lambda m:setattr(self,'map',m),
                 QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)))
         interval=float(config.get('nomotion_update_interval_s',.25))
@@ -213,9 +214,9 @@ class LocalizationRuntime(Node):
     def check_owner(self):
         for ns,seq in self.sequences.items():
             state=self.states.get(ns,{})
-            age=time.monotonic()-self.state_received.get(ns,0)
-            if age>self.c.get('authority_state_max_age_s',2.):
-                raise RuntimeError(f'{ns or "robot1"}: authority state stale ({age:.2f}s)')
+            # Acquiring ownership requires a fresh acknowledgement. Afterwards
+            # silence is not a revocation: only an explicit sequence/mode change
+            # releases ownership. Localization still has its bounded budget.
             if state.get('command_sequence')!=seq or state.get('mode')!='MANUAL':
                 raise RuntimeError(f'{ns or "robot1"}: navigation ownership changed '
                     f'(expected sequence={seq}, observed={state.get("command_sequence")}, mode={state.get("mode")})')
@@ -289,7 +290,7 @@ class LocalizationRuntime(Node):
 
 
     def stop_slam(self,name=None):
-        if getattr(self,'remote_execution',False):
+        if getattr(self,'remote_execution',False) and not getattr(self,'manages_localization',False):
             raise RuntimeError('Remote tasks cannot stop local localization')
         if name is None and getattr(self,'distributed_mapping',False):
             mission=json.loads((self.directory/'mission-runtime.json').read_text())
@@ -440,7 +441,7 @@ class LocalizationRuntime(Node):
 
 
     def start_localization(self,initial_poses):
-        if getattr(self,'remote_execution',False):
+        if getattr(self,'remote_execution',False) and not getattr(self,'manages_localization',False):
             raise RuntimeError('Remote tasks consume local telemetry; localization is owned locally')
         nav=yaml.safe_load((self.directory/'nav2-runtime.yaml').read_text())
         robots=self.localization_namespaces
@@ -450,7 +451,11 @@ class LocalizationRuntime(Node):
         reused=self.c.get('reused_navigation', list(robots) if self.joint_mapping else list(robots[:1]))
         if not set(reused).issubset(robots):
             raise ValueError('Reused navigation contains robots outside the localization fleet')
-        for robot in robots[1:]:
+        # The launch reads every robot except robot1 from <session>/<robot>/. The
+        # first robot's file normally comes from mapping; a resumed session has
+        # no mapping stage, so write it here unless that navigation is reused.
+        for robot in robots:
+            if robot=='robot1':continue
             folder=self.directory/robot;folder.mkdir(exist_ok=True)
             path=folder/'nav2-runtime.yaml'
             if robot in reused:
@@ -463,7 +468,9 @@ class LocalizationRuntime(Node):
         self.log=(self.directory/'cooperative-nav.log').open('w')
         os.environ.setdefault('CYCLONEDDS_URI','<CycloneDDS><Domain><Discovery><ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>120</MaxAutoParticipantIndex></Discovery></Domain></CycloneDDS>')
         launch_args=['directory:='+str(self.directory),'localization_backend:='+self.backend,
-                     'robots:='+','.join(robots),'reused_navigation:='+','.join(reused)]
+                     'robots:='+','.join(robots)]
+        # ros2 launch rejects an empty 'name:=' argument; resumed sessions reuse nothing.
+        if reused:launch_args.append('reused_navigation:='+','.join(reused))
         if 'navigation_robots' in self.c:
             launch_args.append('navigation_robots:='+','.join(self.c['navigation_robots']))
         seeds=dict(zip(robots,poses))
@@ -484,7 +491,7 @@ class LocalizationRuntime(Node):
 
 
     def initialize_localization(self):
-        if getattr(self,'remote_execution',False):
+        if getattr(self,'remote_execution',False) and not getattr(self,'manages_localization',False):
             raise RuntimeError('Remote tasks cannot initialize local localization')
         if self.initialized:return
         for ns,pose in zip(self.localization_namespaces,self.localization_initial_poses):
@@ -512,7 +519,7 @@ class LocalizationRuntime(Node):
 
 
     def localization_transition(self,command):
-        if getattr(self,'remote_execution',False):
+        if getattr(self,'remote_execution',False) and not getattr(self,'manages_localization',False):
             raise RuntimeError('Remote tasks cannot change local localization lifecycle')
         managers=['/shared_localization_manager/manage_nodes']
         managers+=['/'+ns+'/localization_manager/manage_nodes'

@@ -87,7 +87,7 @@ class FleetLogCollector:
         self.fragments = {}
         self.last_event = {}
         def event(level, message):
-            with (self.directory/'events.log').open('a', encoding='utf-8') as stream:
+            with (self.directory/'robot-runtime.log').open('a', encoding='utf-8') as stream:
                 stream.write(datetime.now(timezone.utc).isoformat()+' ['+level+'] '+message+'\n')
         self.subscriptions, self.publishers = [], {}
         for robot in config['fleet']['robots']:

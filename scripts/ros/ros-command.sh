@@ -12,5 +12,9 @@ if [[ ! -f "$EDGEAI_BUILD_ROOT/install/local_setup.bash" ]]; then
     echo 'Build this repository first: bash scripts/setup/build-workspace.sh' >&2
     exit 1
 fi
+# Separately built frontier runtime (robots and R1 do not source it elsewhere); workspace overlays it.
+if [[ -f "${EDGEAI_RUNTIME_CACHE:-}/frontier-install/local_setup.bash" ]]; then
+    source "$EDGEAI_RUNTIME_CACHE/frontier-install/local_setup.bash"
+fi
 source "$EDGEAI_BUILD_ROOT/install/local_setup.bash"
 exec "$@"

@@ -52,7 +52,7 @@ length,width=xmax-xmin+2*pad,ymax-ymin+2*pad
 assert width < .40 < (length+width)/math.sqrt(2)
 assert 'ObstacleFootprint' in config['controller_server']['ros__parameters']['FollowPath']['critics']
 follow = config['controller_server']['ros__parameters']['FollowPath']
-assert follow['plugin'] == 'nav2_rotation_shim_controller::RotationShimController'
+assert follow['plugin'] == 'edgeai_navigation::LatestTfRotationShim'
 assert follow['primary_controller'] == 'dwb_core::DWBLocalPlanner'
 assert not follow['use_path_orientations'] and follow['closed_loop']
 assert follow['rotate_to_heading_angular_vel'] <= follow['max_vel_theta']

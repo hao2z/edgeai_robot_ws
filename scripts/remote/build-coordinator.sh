@@ -15,12 +15,12 @@ stage.mkdir(parents=True, exist_ok=True)
 if package.exists():
     shutil.rmtree(package)
 shutil.copytree(root/'src/edgeai_mission', package, ignore=shutil.ignore_patterns('__pycache__'))
-for name in ('edgeai_interfaces', 'edgeai_runtime'):
+for name in ('edgeai_interfaces', 'edgeai_runtime', 'edgeai_mapping_msgs'):
     target = stage/name
     if target.exists(): shutil.rmtree(target)
     shutil.copytree(root/'src'/name, target, ignore=shutil.ignore_patterns('__pycache__'))
 # This is a generated build input, not a second editable source tree. Local
-# executors satisfy these runtime dependencies across the stage proxy/bridge.
+# executors satisfy these runtime dependencies through each robot's bridge.
 manifest = package/'package.xml'
 tree = ET.parse(manifest)
 for dependency in list(tree.getroot().findall('exec_depend')):
@@ -28,7 +28,7 @@ for dependency in list(tree.getroot().findall('exec_depend')):
         tree.getroot().remove(dependency)
 tree.write(manifest, encoding='utf-8', xml_declaration=True)
 PY
-bash "$root/scripts/setup/build-workspace.sh" --base-paths "$stage" --packages-select edgeai_interfaces edgeai_runtime edgeai_mission \
+bash "$root/scripts/setup/build-workspace.sh" --base-paths "$stage" --packages-select edgeai_interfaces edgeai_runtime edgeai_mapping_msgs edgeai_mission \
     --cmake-args -DBUILD_TESTING=OFF
 source /opt/ros/jazzy/setup.bash
 source "$EDGEAI_BUILD_ROOT/install/local_setup.bash"
@@ -42,7 +42,8 @@ for relative in ('src/edgeai_mission/scripts', 'src/edgeai_mission',
     sys.path.insert(0, str(root/relative))
 # Import every task module, including branches loaded lazily by task_units.
 # These imports define classes/functions only; no ROS nodes or tasks are started.
-modules = ['task_units', 'rescue_success_log', 'PIL.Image', 'numpy', 'yaml']
+modules = ['stage_manager', 'task_units', 'rescue_success_log', 'PIL.Image', 'numpy', 'yaml',
+           'cv2', 'cv_bridge', 'edgeai_mapping_msgs.msg', 'slam_toolbox.srv']
 for relative, package in (('src/edgeai_mission/edgeai_tasks', 'edgeai_tasks'),
                           ('src/edgeai_navigation/edgeai_nav', 'edgeai_nav'),
                           ('src/edgeai_exploration/edgeai_search', 'edgeai_search')):

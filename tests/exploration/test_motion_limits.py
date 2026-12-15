@@ -29,19 +29,21 @@ class MotionLimits(unittest.TestCase):
         control=config['controller_server']['ros__parameters']
         for name in set(CONTROLLERS.values()):
             follow=control[name]
-            self.assertEqual(follow['primary_controller'],'edgeai_navigation::MatchedRPP')
+            # 位置/前沿任务可不套 shim（align_start_with_shim: false），此时 RPP 是 plugin 本身。
+            self.assertEqual(follow.get('primary_controller',follow['plugin']),
+                             'edgeai_navigation::MatchedRPP')
             self.assertEqual(follow['motion_angular_limit'],.9)
             self.assertEqual(follow['motion_reverse_limit'],.25)
         self.assertTrue(config['velocity_smoother']['ros__parameters']['scale_velocities'])
 
     def test_changing_actuator_envelope_derives_every_rpp_instance_and_warns(self):
         config=prepared();smooth=config['velocity_smoother']['ros__parameters']
-        smooth.update(max_velocity=[.2,0.,.4],min_velocity=[-.1,0.,-.5],
+        smooth.update(max_velocity=[.1,0.,.4],min_velocity=[-.05,0.,-.5],
                       max_accel=[.3,0.,.3],max_decel=[-.3,0.,-.4])
         report=configure_motion_limits(config)
         for item in report['controllers'].values():
-            self.assertEqual(item['cruise_mps'],.2)
-            self.assertEqual(item['reverse_mps'],.1)
+            self.assertEqual(item['cruise_mps'],.1)
+            self.assertEqual(item['reverse_mps'],.05)
             self.assertEqual(item['angular_rps'],.4)
         follow=config['controller_server']['ros__parameters']['FollowPathRescue']
         self.assertEqual(follow['max_angular_accel'],.3)

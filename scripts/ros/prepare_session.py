@@ -49,11 +49,13 @@ def main():
     config['runtime_type'] = args.type
     config['scene_config'] = str(args.scene.resolve())
     config['fleet'] = seed['fleet']
-    config['fleet']['running_navigation_robots'] = []
     if not simulated:
         config['mapping']['initial_pose_perturbation'] = dict(enabled=False)
     path = directory/'mission-runtime.json'
     path.write_text(json.dumps(config, indent=2))
+    sys.path.insert(0, str(ROOT/'scripts/remote'))
+    from session_bootstrap import stage
+    stage(config, directory)
     print('Prepared '+args.type+' session: '+str(path), flush=True)
 
 

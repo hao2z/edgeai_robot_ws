@@ -12,7 +12,7 @@ FollowPath:
   vx_std: 0.05
   vy_std: 0.0
   wz_std: 0.1
-  vx_max: 0.2
+  vx_max: 0.25
   vx_min: -0.08
   vy_max: 0.0
   wz_max: 0.65

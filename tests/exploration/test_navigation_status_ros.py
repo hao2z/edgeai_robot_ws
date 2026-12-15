@@ -45,7 +45,7 @@ class StatusROS(unittest.TestCase):
                 transition = node.create_publisher(TransitionEvent,'/map_server/transition_event',10)
                 mission = node.create_publisher(String,'/mission/state',qos)
                 root_path = node.create_publisher(NavPath,'/local_plan',10)
-                peer_path = node.create_publisher(NavPath,'/robot2/lookahead_arc',10)
+                peer_path = node.create_publisher(NavPath,'/robot2/lookahead_collision_arc',10)
                 peer_state = node.create_publisher(String,'/robot2/navigation_authority/state',qos)
                 def spin_until(predicate, send):
                     deadline = time.monotonic()+5

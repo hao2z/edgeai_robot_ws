@@ -18,6 +18,19 @@ ROBOT_FILES = ('nav2-runtime.yaml', 'frontier-runtime.yaml', 'mapping-frontier-r
 MAX_BYTES = 256 * 1024 * 1024
 
 
+def local_package_paths(value):
+    """Resolve immutable planner resources in this robot's ROS installation."""
+    if isinstance(value, dict):
+        return {key:local_package_paths(item) for key,item in value.items()}
+    if isinstance(value, list):
+        return [local_package_paths(item) for item in value]
+    marker = '/share/nav2_smac_planner/'
+    if isinstance(value, str) and marker in value:
+        from ament_index_python.packages import get_package_share_directory
+        return str(Path(get_package_share_directory('nav2_smac_planner'))/value.split(marker,1)[1])
+    return value
+
+
 def distributed(config):
     return config.get('deployment', {}).get('mode', 'centralized') == 'distributed'
 
@@ -26,15 +39,11 @@ def configure_robot_domains(config):
     """Assign one DDS graph per robot, on hardware and in simulation alike."""
     placement = config['deployment']
     robots = list(config['fleet']['robots'])
-    host = placement.get('session_host', robots[0])
-    if host not in robots:
-        raise ValueError('session_host must be a registered robot')
     base = int(placement.get('application_domain', 86))
     supplied = placement.get('robot_domains', {})
     if not isinstance(supplied, dict) or set(supplied)-set(robots):
         raise ValueError('robot_domains must map registered robot IDs to DDS domains')
-    ordered = [host, *(robot for robot in robots if robot != host)]
-    domains = {robot: supplied.get(robot, base+2*index) for index, robot in enumerate(ordered)}
+    domains = {robot: supplied.get(robot, base+2*index) for index, robot in enumerate(robots)}
     reserved = {int(placement.get('coordinator_domain',196)), 194}
     values = list(domains.values())
     if (any(type(value) is not int or not 0 <= value <= 232 for value in values)
@@ -100,6 +109,7 @@ def install_robot_bundle(payload, config):
         if name.endswith(('.yaml', '.json')):
             value = json.loads(data) if name.endswith('.json') else yaml.safe_load(data)
             value = rebase(value, payload['source_directory'], payload['source_root'], directory, root)
+            value = local_package_paths(value)
             if name == 'cooperative-map.yaml':
                 value['image'] = 'cooperative-map.pgm'
             if name == 'mission-runtime.json':

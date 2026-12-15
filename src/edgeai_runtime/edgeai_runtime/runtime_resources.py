@@ -14,6 +14,7 @@ TEXT_RESOURCES = (
     'fleet-localization-config.yaml', 'mission-reference.json',
     'handover-targets.json', 'cooperative-targets.json', 'localization-state.json',
     'task1-output.json', 'cooperative-map.yaml',
+    'robot1-frontier-runtime.yaml',
 )
 TREES = ('integrated.xml', 'explore.xml', 'find_targets.xml', 'fleet_rescue.xml')
 RESOURCE_NAMES = {*TEXT_RESOURCES, *(f'mission-trees/{name}' for name in TREES),
@@ -88,11 +89,12 @@ def install(payload, directory, root):
                 value.update(map_yaml=str(directory/'cooperative-map.yaml'),
                              image=str(directory/'cooperative-map.pgm'))
             data = json.dumps(value, ensure_ascii=False, indent=2).encode()
-        elif name == 'cooperative-map.yaml':
-            # map_saver may emit an absolute image path belonging to the robot.
+        elif name.endswith('.yaml'):
             import yaml
-            value = yaml.safe_load(data)
-            value['image'] = 'cooperative-map.pgm'
+            value = rebase(yaml.safe_load(data), payload['source_directory'],
+                           payload['source_root'], directory, root)
+            if name == 'cooperative-map.yaml':
+                value['image'] = 'cooperative-map.pgm'
             data = yaml.safe_dump(value, sort_keys=False).encode()
         target = directory/name
         if not target.resolve().is_relative_to(directory.resolve()):

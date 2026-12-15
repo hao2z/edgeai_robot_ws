@@ -13,7 +13,8 @@ from std_srvs.srv import Trigger
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=('status', 'quiesce', 'save_map',
-        'supplement_mapping', 'resume_exploration', 'start_mapping', 'stop_mapping', 'start_localization', 'stop_localization'))
+        'supplement_mapping', 'resume_exploration', 'start_mapping', 'stop_mapping', 'start_localization', 'stop_localization',
+        'activate_search', 'activate_rescue', 'export_targets'))
     parser.add_argument('--timeout', type=float, default=0., help='Operation wall timeout; 0 uses runtime config')
     parser.add_argument('--server-timeout', type=float, default=15.)
     parser.add_argument('--result-timeout', type=float, default=600., help='Maximum wall wait including server cleanup')

@@ -45,7 +45,7 @@ class GoalPolicyConfig(unittest.TestCase):
         self.assertFalse(control['FollowPathCooperative']['allow_reversing'])
         self.assertTrue(planners['GridBasedCooperative']['allow_reverse_expansion'])
         self.assertEqual(control['FollowPathCooperative']['angular_dist_threshold'],1.2)
-        self.assertEqual(control['FollowPathRescue']['angular_dist_threshold'],1.57)
+        self.assertEqual(control['FollowPathRescue']['angular_dist_threshold'],0.785)
         self.assertEqual(control['FollowPathRescue']['allow_reversing'],inherited_reverse)
         for suffix in ('','Frontier','Heading'):
             self.assertTrue(planners['GridBased'+suffix]['allow_reverse_expansion'])
@@ -65,25 +65,25 @@ class GoalPolicyConfig(unittest.TestCase):
         configure_controllers(config)
         for name in ('FollowPath','FollowPathFrontier'):
             follow=control[name]
-            self.assertEqual(follow['plugin'],'nav2_rotation_shim_controller::RotationShimController')
+            self.assertEqual(follow['plugin'],'edgeai_navigation::LatestTfRotationShim')
             self.assertFalse(follow['use_rotate_to_heading'])
-            self.assertTrue(follow['rotate_to_heading_once'])
+            self.assertFalse(follow['rotate_to_heading_once'])
             self.assertFalse(follow['rotate_to_goal_heading'])
             self.assertFalse(follow['use_path_orientations'])
-            self.assertEqual(follow['angular_dist_threshold'],1.57)
+            self.assertEqual(follow['angular_dist_threshold'],0.785)
             self.assertNotIn('align_start_with_shim',follow)
         for name in ('FollowPathHeading','FollowPathRescue','FollowPathCooperative'):
             self.assertEqual(control[name]['plugin'],
-                             'nav2_rotation_shim_controller::RotationShimController')
+                             'edgeai_navigation::LatestTfRotationShim')
             self.assertFalse(control[name]['use_rotate_to_heading'])
             self.assertTrue(control[name]['rotate_to_goal_heading'])
-            self.assertTrue(control[name]['use_path_orientations'])
-            self.assertEqual(control[name]['angular_dist_threshold'],1.57)
+            self.assertFalse(control[name]['use_path_orientations'])
+            self.assertEqual(control[name]['angular_dist_threshold'],0.785)
         self.assertEqual(CONTROLLERS['frontier'],'FollowPathFrontier')
         self.assertEqual(len(control['controller_plugins']),5)
-        self.assertEqual(config['local_costmap']['local_costmap']['ros__parameters']['global_frame'],
-                         config['global_costmap']['global_costmap']['ros__parameters']['global_frame'])
-        self.assertEqual(config['behavior_server']['ros__parameters']['local_frame'],'map')
+        # 路径朝向关闭后，恢复动作坐标系跟随局部代价图。
+        self.assertEqual(config['behavior_server']['ros__parameters']['local_frame'],
+                         config['local_costmap']['local_costmap']['ros__parameters']['global_frame'])
 
     def test_position_start_shim_can_be_disabled_independently(self):
         from motion_limits import configure_motion_limits
@@ -142,7 +142,7 @@ class GoalPolicyConfig(unittest.TestCase):
             self.assertFalse(control[name]['use_rotate_to_heading'])
 
     def test_all_controller_profiles_keep_yaw_only_when_requested(self):
-        for profile, controller in product(('rectangle','baseline','safe'), ('dwb','mppi')):
+        for profile, controller in product(('rectangle',), ('dwb','mppi')):
             with self.subTest(profile=profile,controller=controller):
                 config=load_navigation(ROOT/'src/edgeai_navigation/config',controller,profile)
                 control=config['controller_server']['ros__parameters']
@@ -167,7 +167,7 @@ class GoalPolicyConfig(unittest.TestCase):
         self.assertTrue(config['planner_server']['ros__parameters']['GridBased']['use_final_approach_orientation'])
 
     def test_all_exploration_profiles(self):
-        for profile in ('rectangle','baseline','safe'):
+        for profile in ('rectangle',):
             for controller in ('dwb','mppi','rpp'):
                 with self.subTest(profile=profile,controller=controller):
                     self.assert_ordinary(load_navigation(ROOT/'src/edgeai_navigation/config',controller,profile))

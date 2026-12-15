@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'scripts/remote'))
 from simulation_routes import routes
-from simulation_monitor import prepare_monitor_rviz, open_gui
+from fleet_monitor import prepare_monitor_rviz, open_gui
 from simulation_process import alive
 from simulation_ctl import run_pipeline, requires_build, wait_for_gui
 from types import SimpleNamespace
@@ -19,6 +19,31 @@ from remote_console import wait_ready
 
 
 class RemoteSimulationTest(unittest.TestCase):
+    def test_shared_monitor_prepares_sim_and_physical_with_explicit_clock(self):
+        import yaml
+        from scripts.deployment import prepare_monitor
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);(root/'runtime').mkdir()
+            (root/'runtime/r1-bridge.key').write_text('test-only')
+            for simulated in (True,False):
+                directory=root/str(simulated);directory.mkdir()
+                (directory/'mission-runtime.json').write_text(json.dumps(dict(
+                    use_sim_time=simulated,task2b_interactive=True,fleet=dict(robots=['alpha','beta']))))
+                def generate(command,**kwargs):
+                    Path(command[3]).write_text(yaml.safe_dump({'Visualization Manager':{'Displays':[
+                        {'Topic':{'Value':'/alpha/truth/markers'}},{'Topic':{'Value':'/map'}}]}}))
+                with patch.object(prepare_monitor,'ROOT',root),patch.object(prepare_monitor.subprocess,'run',side_effect=generate):
+                    prepare_monitor.prepare(directory,physical=not simulated)
+                info=json.loads((directory/'monitor-address.json').read_text())['session']
+                self.assertEqual(info['robots'],['alpha','beta'])
+                self.assertEqual(info['use_sim_time'],simulated)
+                self.assertTrue(info['task2b_interactive'])
+                displays=yaml.safe_load((directory/'remote-monitor.rviz').read_text())['Visualization Manager']['Displays']
+                self.assertEqual(len(displays),2 if simulated else 1)
+                if simulated:
+                    with self.assertRaisesRegex(ValueError,'use_sim_time=false'):
+                        prepare_monitor.prepare(directory,physical=True)
+
     def test_gui_wait_reports_failed_simulator_before_http_timeout(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory=Path(temporary)

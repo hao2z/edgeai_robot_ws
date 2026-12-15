@@ -32,8 +32,6 @@ class RobotAgent(Node):
         if config.get('runtime_type') == 'physical':
             roots['services'] = Path.home()/'team_code/TeamPlaceHolder/runtime/services'
             roots['hardware'] = Path.home()/'.local/state/TeamPlaceHolder/hardware'
-            if config['deployment']['session_host'] == robot:
-                roots['shared'] = Path.home()/'team_code/TeamPlaceHolder/runtime/shared'/self.directory.name
         self.log_server = RobotLogServer(self, robot, self.directory.name, roots)
         self.config['deployment']['owned_robots'] = [robot]
         self.group = ReentrantCallbackGroup()
@@ -159,6 +157,13 @@ class RobotAgent(Node):
     def launch_profile(self, profile):
         return self.runtime.launch(['ros2','launch','edgeai_runtime','robot_profile.launch.py',
             'directory:='+str(self.directory),'robot:='+self.robot,'profile:='+profile],profile+'.log')
+
+    def required_sensor_robots(self):
+        # Localization must measure its quality before R1 can declare the stage
+        # ready. Do not gate these subscriptions on that same ready signal.
+        with self.profile_lock:
+            initializing = bool(set(self.profiles) & {'navigation', 'mapping', 'localization'})
+        return {self.robot} if initializing or self.local_navigation else set()
 
     def execute(self, goal):
         profile = goal.request.operation.split(':')[1]

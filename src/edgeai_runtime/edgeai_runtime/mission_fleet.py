@@ -97,7 +97,7 @@ def validate_fleet(fleet):
         if len(pose)!=3 or not all(math.isfinite(v) for v in pose):raise ValueError('Invalid relative pose')
 
 
-def localization_priors(fleet,map_poses,odom_poses,reference=None):
+def localization_priors(fleet,map_poses,odom_poses,reference=None,allow_unobserved=()):
     """Mapped robots use final SLAM; others propagate the fixed startup prior."""
     validate_fleet(fleet)
     poses={}
@@ -107,6 +107,10 @@ def localization_priors(fleet,map_poses,odom_poses,reference=None):
         else:
             if reference is None:raise ValueError('Initial fleet reference missing for '+robot)
             initial_odom=reference.get('initial_odoms',{}).get(robot)
+            if robot in allow_unobserved and (initial_odom is None or robot not in odom_poses):
+                # This is a seed for an inactive robot, not a localization claim.
+                poses[robot]=compose(reference['mapping_start_pose'],fleet['robots'][robot]['initial_relative_pose'])
+                continue
             if initial_odom is None:raise ValueError('Initial odometry reference missing for '+robot)
             poses[robot]=compose(compose(reference['mapping_start_pose'],
                 fleet['robots'][robot]['initial_relative_pose']),relative(initial_odom,odom_poses[robot]))

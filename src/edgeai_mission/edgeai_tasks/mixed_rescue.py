@@ -56,6 +56,13 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
         self.map_binding = (json.loads(handover.read_text()).get('map_binding', {})
                             if not config.get('mapping', {}).get('continuous') and handover.is_file() else {})
         self.cooperative_targets = {}
+        # Parking arrival uses the same tolerance as the Nav2 cooperative goal checker.
+        navigation = yaml.safe_load((self.directory/'nav2-runtime.yaml').read_text())
+        checker = navigation['controller_server']['ros__parameters'].get('cooperative_goal_checker', {})
+        self.parking_tolerance = (float(checker.get('xy_goal_tolerance', .1)),
+                                  float(checker.get('yaw_goal_tolerance', .2)))
+        # Last start fault per (robot, target, parking x, parking y): the robot pose then.
+        self.start_fault_poses = {}
         for marker in self.cooperative_ids:
             self.add_cooperative_context(marker)
 
@@ -215,7 +222,49 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
         with self.target_context(entry['goal']['target_id']):
             return self.cooperative_failure(robot, entry, reason)
 
+    def parked_in_place(self, robot, goal):
+        """Parking pose the robot already satisfies, or None.
+
+        Matches the Nav2 goal checker. When heading is not a rescue condition, a
+        robot inside the position tolerance also counts if its actual footprint
+        stays compatible with the other reserved parking slots; the slot is then
+        moved to the actual pose so later pairing checks use real geometry.
+        """
+        pose = self.pose(robot) if goal is not None else None
+        if pose is None or pose.get('yaw') is None:
+            return None
+        xy, yaw = getattr(self, 'parking_tolerance', (.1, .2))
+        if distance(pose, goal) > xy:
+            return None
+        if abs(math.remainder(pose['yaw']-goal['yaw'], 2*math.pi)) <= yaw:
+            return goal
+        if self.joint.node.c.get('heading_required', True):
+            return None
+        actual = dict(goal, x=pose['x'], y=pose['y'], yaw=pose['yaw'])
+        others = [g for peer, g in self.reserved_cooperative().items() if peer != robot]
+        others += [e['goal'] for peer, e in self.held_assignments.items() if peer != robot]
+        return actual if all(self.compatible(actual, other) for other in others) else None
+
+    def mark_parked(self, robot, goal, reason):
+        self.cooperative_goals[robot] = goal
+        self.cooperative_navigation_failures[robot] = 0
+        self.cooperative_arrivals.add(robot)
+        if len(self.cooperative_arrivals) == self.cooperative_count():
+            self.joint.navigation_after = self.now_ns()/1e9
+            self.joint.joint_check_started = None
+            self.joint.reset_dwell()
+        self.settle_until[robot] = self.now_ns()+int(self.settings['settle_s']*1e9)
+        self.event('COOPERATIVE_PARKED_IN_PLACE', robot=robot, goal=goal, reason=reason)
+
     def cooperative_failure(self, robot, entry, reason):
+        code = entry['record'].get('error_code')
+        start_fault = code in (101,102,201,202,203,205)
+        if start_fault and (parked := self.parked_in_place(robot, self.cooperative_goals.get(robot))):
+            # Typical case: Start occupied right at the parking pose. The robot
+            # already satisfies the slot; navigating again cannot improve it.
+            entry['record'].update(state='SUCCEEDED', reason='already inside parking tolerance')
+            self.mark_parked(robot, parked, f'start fault {code} inside parking tolerance')
+            return
         goal = self.cooperative_goals.pop(robot, None)
         self.cooperative_arrivals.discard(robot)
         # A terminal navigation failure frees this slot, including start faults.
@@ -223,15 +272,27 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
         self.joint_started = False
         self.joint.reset_dwell()
         now = self.now()
-        code = entry['record'].get('error_code')
-        self.cooperative_retry_at[robot] = now+self.settings['settle_s']
+        # A start fault needs time for the local costmap/peer to change; an
+        # immediate identical resend fails again within a second.
+        delay = self.settings.get('start_fault_retry_s', 3.) if start_fault else self.settings['settle_s']
+        self.cooperative_retry_at[robot] = now+max(delay, self.settings['settle_s'])
         self.cooperative_navigation_failures[robot] = self.cooperative_navigation_failures.get(robot,0)+1
         if goal is not None:
             key = (robot, goal['x'], goal['y'])
             # Planner/controller setup, TF and start failures do not prove
-            # that the reserved destination is bad.
-            start_fault = code in (101,102,201,202,203,205)
-            if not self.cooperative_available(robot) or code in (204,206) or (not start_fault and key in self.retried_parking):
+            # that the reserved destination is bad -- unless the same start
+            # fault repeats without the robot moving (BT recovery found no safe
+            # motion). Then choose another slot instead of resending this one.
+            stuck = False
+            if start_fault and (pose := self.pose(robot)) is not None:
+                poses = self.__dict__.setdefault('start_fault_poses', {})
+                fault_key = (robot, self.cooperative_id, goal['x'], goal['y'])
+                previous = poses.get(fault_key)
+                stuck = (previous is not None and
+                         distance(pose, previous) < self.settings.get('start_fault_same_pose_m', .05))
+                poses[fault_key] = pose
+            if (not self.cooperative_available(robot) or code in (204,206) or stuck
+                    or (not start_fault and key in self.retried_parking)):
                 self.reject_parking(robot, goal)
         entry['record'].update(state='FAILED', reason=reason)
         self.event('COOPERATIVE_PARKING_FAILED', robot=robot, goal=goal, error_code=code, reason=reason)
@@ -410,6 +471,10 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
         _, goals, robots = min(ranked, key=lambda item: item[0])
         for robot in robots:
             goal = goals[robot]
+            if (parked := self.parked_in_place(robot, goal)):
+                # Already satisfies this slot: Nav2 would only risk Start occupied.
+                self.mark_parked(robot, parked, 'dispatched slot already satisfied')
+                continue
             if self.cooperative_navigation_failures.get(robot, 0):
                 self.retried_parking.add((robot, goal['x'], goal['y']))
             self._send(robot, goal, poses[robot], 'cooperative_parking')

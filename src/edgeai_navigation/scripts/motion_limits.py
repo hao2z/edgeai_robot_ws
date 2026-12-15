@@ -54,6 +54,6 @@ def configure_motion_limits(config):
         behavior['max_rotational_vel']=min(behavior['max_rotational_vel'],angular)
         behavior['min_rotational_vel']=min(behavior['min_rotational_vel'],behavior['max_rotational_vel'])
         behavior['rotational_acc_lim']=min(behavior['rotational_acc_lim'],angular_accel)
-        if min(hi[0],-lo[0])<.06:
-            report['warnings'].append('BT recovery requests 0.06 m/s; check backup/forward speed and time_allowance')
+        if min(hi[0],-lo[0])<.08:
+            report['warnings'].append('BT recovery requests 0.08 m/s; check backup/forward speed and time_allowance')
     return report

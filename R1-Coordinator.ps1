@@ -1,15 +1,22 @@
 ﻿param(
-    [Parameter(Position=0)][ValidateSet('Provision','Deploy','SyncPrompt','Build','Start','Stop','Status','Logs','Stage','Runtime','SubmissionBegin','SubmissionEnd','SubmissionDownload')][string]$Action = 'Status',
+    [Parameter(Position=0)][ValidateSet('Provision','Deploy','SyncPrompt','Build','Start','Stop','Status','Logs','Stage','Runtime','UpdateResources','SubmissionBegin','SubmissionEnd','SubmissionDownload')][string]$Action = 'Status',
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$')][string]$Session = 'default',
     [ValidateRange(0,232)][int]$Domain = 199,
-    [string]$SnapshotDirectory,
+    [string]$SessionDirectory,
     [string]$OutputDirectory,
-    [ValidateSet('status','mapping','target_search','rescue','task2b')][string]$Stage = 'status',
+    # restart: relaunch only the mission coordinator in operator mode from its checkpoint
+    # (robots, localization and progress kept); then select a stage.
+    [ValidateSet('status','restart','mapping','target_search','rescue','task2b')][string]$Stage = 'status',
     [ValidateSet('status','start_mapping','stop_mapping','start_localization','stop_localization','activate_search','activate_rescue','export_targets','quiesce','resume_exploration','save_map','supplement_mapping','enable','disable','restart_navigation')][string]$RuntimeOperation = 'status',
     [string[]]$Robots = @(),
     [string]$ServiceUrl = 'http://130.237.11.123:18989',
     [ValidateRange(1,3)][int]$CompetitionStage = 1,
-    [string]$Reason = 'Operator ended stage'
+    [string]$Reason = 'Operator ended stage',
+    # UpdateResources: payload written by scripts/deployment/session_update_payload.py.
+    [string]$PayloadFile,
+    # Start: seed the new session with this earlier R1 session's map, localization
+    # prior and targets (prepared with Start-Physical-Mission.ps1 -ResumeFrom).
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$')][string]$ResumeFrom
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/scripts/remote/r1-credential.ps1"
@@ -36,7 +43,10 @@ if ($Action -in @('Provision','Deploy')) {
     $archive = Join-Path $PSScriptRoot 'runtime/coordinator-project.tar.gz'
     New-Item -ItemType Directory -Force (Split-Path $archive) | Out-Null
     # Include dirty canonical sources; never package a WSL source tree or runtime credentials.
-    & tar --exclude=__pycache__ --exclude='*.pyc' -czf $archive -C $PSScriptRoot src scripts config pixi.toml edgeai.sh
+    # Windows bsdtar: a GNU tar earlier on PATH (Git Bash) reads 'D:' as a remote host.
+    $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
+    if (-not (Test-Path $tarExe)) { $tarExe = 'tar' }
+    & $tarExe --exclude=__pycache__ --exclude='*.pyc' -czf $archive -C $PSScriptRoot src scripts config pixi.toml edgeai.sh
     if ($LASTEXITCODE -ne 0) { throw 'Project archive failed.' }
     Copy-Remote @($archive) "$remote/project.tar.gz"
     $mode = $Action.ToLowerInvariant()
@@ -48,7 +58,7 @@ if ($Action -in @('Provision','Deploy')) {
     New-Item -ItemType Directory -Force $OutputDirectory | Out-Null
     & scp -r @options "r1:$remote/run/logs/$Session/." $OutputDirectory
     if ($LASTEXITCODE -ne 0) { throw 'Log download failed.' }
-} elseif ($Action -in @('Stage','Runtime','SubmissionBegin','SubmissionEnd','SubmissionDownload')) {
+} elseif ($Action -in @('Stage','Runtime','UpdateResources','SubmissionBegin','SubmissionEnd','SubmissionDownload')) {
     if ($Session -eq 'default') {
         $latest = (Get-Content (Join-Path $PSScriptRoot 'runtime/latest-session.txt') -Raw).Trim()
         $Session = ($latest -replace '\\','/').TrimEnd('/').Split('/')[-1]
@@ -80,7 +90,14 @@ if ($Action -in @('Provision','Deploy')) {
             }
             if ($Action -eq 'SubmissionBegin') { $payload.operation='submission_begin'; $payload.stage=$CompetitionStage }
             if ($Action -eq 'SubmissionEnd') { $payload.operation='submission_end'; $payload.stage=$CompetitionStage; $payload.reason=$Reason }
-            $body = [Net.Http.StringContent]::new(($payload | ConvertTo-Json -Compress), [Text.Encoding]::UTF8, 'application/json')
+            $json = $payload | ConvertTo-Json -Compress
+            if ($Action -eq 'UpdateResources') {
+                if (-not $PayloadFile) { throw 'UpdateResources requires -PayloadFile.' }
+                $update = Get-Content -LiteralPath $PayloadFile -Raw | ConvertFrom-Json
+                if ($update.session -ne $Session) { throw "Payload session $($update.session) differs from $Session." }
+                $json = Get-Content -LiteralPath $PayloadFile -Raw
+            }
+            $body = [Net.Http.StringContent]::new($json, [Text.Encoding]::UTF8, 'application/json')
             $response = $client.PostAsync($ServiceUrl.TrimEnd('/')+'/commands', $body).GetAwaiter().GetResult()
             $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
             if (-not $response.IsSuccessStatusCode) { throw "R1 command failed ($([int]$response.StatusCode)): $text" }
@@ -102,14 +119,25 @@ if ($Action -in @('Provision','Deploy')) {
         }
     } finally { $client.Dispose() }
 } else {
-    if ($Action -eq 'Start' -and $SnapshotDirectory) {
-        $source = (Resolve-Path -LiteralPath $SnapshotDirectory).Path
-        $archive = Join-Path $PSScriptRoot "runtime/coordinator-$Session.tar.gz"
-        New-Item -ItemType Directory -Force (Split-Path $archive) | Out-Null
-        & tar -czf $archive -C $source .
-        if ($LASTEXITCODE -ne 0) { throw 'Session archive failed.' }
-        Copy-Remote @($archive) "$remote/run/snapshot-$Session.tar.gz"
-        Remote "python3 $remote/scripts/coordinator_ctl.py stage --session $Session --domain $Domain --snapshot $remote/run/snapshot-$Session.tar.gz"
+    if ($Action -eq 'Start') {
+        if (-not $SessionDirectory) { throw 'Start requires -SessionDirectory with prepared mission resources.' }
+        $source = (Resolve-Path -LiteralPath $SessionDirectory).Path
+        if ((Split-Path $source -Leaf) -ne $Session) { throw 'SessionDirectory name must match -Session.' }
+        $config = Get-Content (Join-Path $source 'mission-runtime.json') -Raw | ConvertFrom-Json
+        $preparedDomain = [int]$config.deployment.coordinator_domain
+        if ($PSBoundParameters.ContainsKey('Domain') -and $Domain -ne $preparedDomain) {
+            throw 'Domain differs from the prepared coordinator domain.'
+        }
+        $Domain = $preparedDomain
+        $bootstrap = Join-Path $source 'session-bootstrap.json'
+        if (-not (Test-Path -LiteralPath $bootstrap)) { throw 'Prepare the session bootstrap before Start.' }
+        Copy-Remote @($bootstrap) "$remote/run/bootstrap-$Session.json"
+        $resume = ''
+        if ($ResumeFrom) {
+            if ($config.resumed_from -ne $ResumeFrom) { throw "Prepared session does not declare resumed_from=$ResumeFrom." }
+            $resume = " --resume-from $ResumeFrom"
+        }
+        Remote "python3 $remote/scripts/coordinator_ctl.py stage --session $Session --domain $Domain --bootstrap-file $remote/run/bootstrap-$Session.json$resume"
     }
     $operation = $Action.ToLowerInvariant()
     Remote "python3 $remote/scripts/coordinator_ctl.py $operation --session $Session --domain $Domain"

@@ -68,6 +68,30 @@ class RobotDeploymentTest(unittest.TestCase):
                 self.assertEqual(archive.getnames(), ['src/example/node.py'])
                 self.assertEqual(archive.extractfile('src/example/node.py').read(), source.read_bytes())
 
+    def test_hardware_digest_ignores_mission_config_but_tracks_driver_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = {'src/edgeai_hardware/config/wheel_velocity.yaml': 'max_linear_m_s: 0.15\n',
+                     'config/arenas/real_test.yaml': 'min_known_area_m2: 5.0\n',
+                     'pixi.lock': 'lock\n'}
+
+            def digests(changes):
+                for name, text in {**files, **changes}.items():
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_text(text)
+                listing = b'\0'.join(name.encode() for name in files) + b'\0'
+                with patch.object(deploy_robots, 'ROOT', root), \
+                        patch.object(deploy_robots.subprocess, 'check_output', return_value=listing):
+                    full = deploy_robots.archive_sources(root / 'source.tar.gz')
+                return full, deploy_robots.hardware_digest(root / 'source.tar.gz')
+
+            full, hardware = digests({})
+            arena_full, arena_hardware = digests({'config/arenas/real_test.yaml': 'min_known_area_m2: 20.0\n'})
+            self.assertNotEqual(full, arena_full)
+            self.assertEqual(hardware, arena_hardware)
+            _, driver_hardware = digests({'src/edgeai_hardware/config/wheel_velocity.yaml': 'max_linear_m_s: 0.2\n'})
+            self.assertNotEqual(hardware, driver_hardware)
+
     def test_numbering_matches_hardware_interfaces(self):
         import yaml
         root = deploy_robots.ROOT

@@ -98,11 +98,15 @@ controller_server:
     use_realtime_priority: false
     progress_checker:
       # ── 按需调整：停滞多久进入恢复；放宽只能延迟失败，不能改善跟踪 ──
-      plugin: nav2_controller::SimpleProgressChecker
-      # 进展判定所需平移距离，米；原地旋转不计为平移进展。
+      # PoseProgressChecker：平移或旋转任一达标即算进展。旋转垫片原地对齐时
+      # 不平移，用 SimpleProgressChecker 会在较大转角（>约2 rad）中途判失败。
+      plugin: nav2_controller::PoseProgressChecker
+      # 进展判定所需平移距离，米。
       required_movement_radius: 0.1
+      # 进展判定所需旋转角度，弧度（约17°）。
+      required_movement_angle: 0.3
       # 无足够平移进展的等待时间，仿真秒；超时触发失败并进入恢复。
-      movement_time_allowance: 5.0
+      movement_time_allowance: 8.0
     general_goal_checker:
       # ── 优先调整：普通点只检查位置；朝向/救援检查器由启动脚本单独派生 ──
       stateful: true
@@ -283,8 +287,8 @@ behavior_server:
     cycle_frequency: 10.0
     # 普通/unchecked逃脱及恢复选动作共用；仅放宽TF，不放宽地图或碰撞条件。
     recovery_no_progress_timeout_s: 1.5 # ROS秒：逃脱未测得位移的预算，受动作time_allowance总预算约束。
-    recovery_linear_speed_mps: 0.03     # 受检/unchecked平移速度上限。
-    recovery_angular_speed_radps: 0.20  # 受检/unchecked旋转速度。
+    recovery_linear_speed_mps: 0.08     # 受检/unchecked平移速度上限；实车电机死区约0.05 m/s，低于此车不动。
+    recovery_angular_speed_radps: 0.50  # 受检/unchecked旋转速度；0.2 rad/s折合轮速约0.03 m/s，落在死区内。
     recovery_progress_angle_rad: 0.01  # 旋转刷新无进展计时的实测角度。
     recovery_max_translation_m: 0.20   # 逃脱单次平移幅度上限。
     recovery_max_rotation_rad: 0.60    # 逃脱单次旋转幅度上限。
@@ -333,8 +337,8 @@ behavior_server:
     simulate_ahead_time: 2.0
     # Spin 恢复角速度上限，rad/s；仍受速度平滑器限制。
     max_rotational_vel: 0.9
-    # Spin 恢复最小角速度幅值，rad/s。
-    min_rotational_vel: 0.2
+    # Spin 恢复最小角速度幅值，rad/s；需高于实车电机死区。
+    min_rotational_vel: 0.4
     # Spin 恢复角加速度上限，rad/s²。
     rotational_acc_lim: 0.8
     enable_stamped_cmd_vel: false
@@ -383,27 +387,30 @@ velocity_smoother:
     # RPP运行时强制true以协调各轴加减速；其他控制器使用本值。
     scale_velocities: true
     # OPEN_LOOP使用上次输出速度作为状态，CLOSED_LOOP使用里程计反馈。
-    feedback: CLOSED_LOOP
+    # 实车有电机死区：CLOSED_LOOP下静止时每周期仅允许 实测0+加速度/频率(约0.03)，
+    # 指令被困在死区内，起步卡住后靠驱动积分突然冲出，表现为一顿一顿。
+    feedback: OPEN_LOOP
     # 最终速度上界，顺序 [vx(m/s), vy(m/s), wz(rad/s)]；导航和恢复均受限。
     max_velocity:
-    - 0.3
+    - 0.25
     - 0.0
-    - 0.5
+    - 0.7
     # 最终速度下界，顺序 [vx, vy, wz]；负号表示倒车/反向旋转，幅值可与正向不同。
     min_velocity:
-    - -0.3
+    - -0.25
     - 0.0
-    - -0.5
+    - -0.7
     # 最终加速度上界，顺序 [ax, ay, az]，单位 m/s²、m/s²、rad/s²。
+    # 实车：1.5 时每次停车/重新起步都明显顿挫，改为较柔和的值。
     max_accel:
-    - 1.5
+    - 0.6
     - 0.0
-    - 1.5
+    - 0.6
     # 最终加速度下界，顺序 [ax, ay, az]；通常为负数。
     max_decel:
-    - -1.5
+    - -0.8
     - 0.0
-    - -1.5
+    - -0.8
     odom_topic: odom
     odom_duration: 0.1
     # 各轴输出死区，顺序[vx,vy,wz]；低于阈值置零，过大可能吞掉精细接近指令。
@@ -445,21 +452,23 @@ collision_monitor:
       # 首个匹配生效；最后rotation覆盖零速及所有其余命令，避免沿用旧区域。
       velocity_polygons: [forward, reverse, rotation]
       forward:
-        # 轴心前半车身；后半车身接触不阻止前进退出。
+        # 仅近似直行：轴心前半车身；后半车身接触不阻止直行退出。
+        # 角速度超过 ±0.15 rad/s 落入下方 rotation（完整车身）：车尾在轴后 0.31 m，
+        # 前进转弯时车尾横扫 |ω|·0.31 m/s（0.9 rad/s 时约 0.28 m/s），只查前半车身会漏检（实测撞墙）。
         points: "[[0.0, 0.165], [0.1125, 0.165], [0.1125, -0.165], [0.0, -0.165]]"
         linear_min: 0.001
         linear_max: 1000.0
-        theta_min: -1000.0
-        theta_max: 1000.0
+        theta_min: -0.15
+        theta_max: 0.15
       reverse:
-        # 轴心后半车身；前半车身接触不阻止倒车退出。
+        # 仅近似直退：轴心后半车身；前半车身接触不阻止直退退出。转弯倒车同样落入 rotation。
         points: "[[-0.3125, 0.165], [0.0, 0.165], [0.0, -0.165], [-0.3125, -0.165]]"
         linear_min: -1000.0
         linear_max: -0.001
-        theta_min: -1000.0
-        theta_max: 1000.0
+        theta_min: -0.15
+        theta_max: 0.15
       rotation:
-        # 当前完整车身；approach按角速度预测其旋转扫掠，不使用扩大包围框。
+        # 完整车身：原地旋转、零速及所有带转弯的平移；approach按线速度+角速度预测整车扫掠，不扩大包围框。
         points: "[[0.1125, 0.165], [-0.3125, 0.165], [-0.3125, -0.165], [0.1125, -0.165]]"
         linear_min: -1000.0
         linear_max: 1000.0

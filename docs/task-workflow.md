@@ -82,7 +82,7 @@ ros2 service call /mission/stop std_srvs/srv/Trigger '{}'
 
 2026-11-10验证：协调器27项、换位适配4项及真实探索器暂停/检测/恢复测试通过，未运行新Gazebo仿真。探索器上游抢占套件仍有3项旧断言失败（涉及低收益取消及settle），在移除此轮监测改动的独立基线中同样复现；不能将完整上游回归记为全通过。
 
-最多补充3轮，换位超时由`mapping.yaml`的`reposition_timeout_s`控制（当前60秒），不重置探索总预算；换位沿用普通位置到达策略和Nav2恢复。换位超时会先取消并确认结束，再恢复前沿计算；外部取消、控制权被夺取、缺少可用观察位置、前沿监测失联、恢复任务控制失败或次数耗尽均报告失败，不进入救援。`MAPPING_AREA_READY/INSUFFICIENT`记录面积和轮次；`MAPPING_FRONTIER_AVAILABLE`记录树切换触发。换位动作记录在`mission-stage.log`、`rescue-events.jsonl`，位置保存在`mapping-supplement-positions.json`。无前沿时仅记录一次`FRONTIER_EMPTY_DIAGNOSTICS`，分层对比原图、决策图和代价筛选后的簇大小，并在`frontier-diagnostics/`保存当时的地图/代价地图/位姿，供离线重放。18 m²是当前场景的最低面积门槛，不等于完整覆盖证明。
+最多补充3轮，换位超时由`mapping.yaml`的`reposition_timeout_s`控制（当前60秒），不重置探索总预算；换位沿用普通位置到达策略和Nav2恢复。换位超时会先取消并确认结束，再恢复前沿计算；外部取消、控制权被夺取、缺少可用观察位置、前沿监测失联、恢复任务控制失败或次数耗尽均报告失败，不进入救援。`MAPPING_AREA_READY/INSUFFICIENT`记录面积和轮次；`MAPPING_FRONTIER_AVAILABLE`记录树切换触发。换位动作记录在`mission-stage.log`、`rescue-events.jsonl`，位置保存在`mapping-supplement-positions.json`。无前沿时仅记录一次`FRONTIER_EMPTY_DIAGNOSTICS`，分层对比原图、决策图和代价筛选后的簇大小，并在`frontier-diagnostics/`保存当时的地图/代价地图/位姿，供离线重放。面积门槛`min_known_area_m2`随场地设定，写在各场地配置（仿真`config/arenas/robots_*.yaml`当前20 m²，真机`real_test.yaml`当前5 m²），不等于完整覆盖证明。
 
 2026-11-11停留判定修复：协作救援的短暂TF/时钟回调错序只等待数据，不立即否定已有停留证据；等待期间不推进计时。距最后有效采样超过`max_data_age_s`、时钟回退或实际距离/朝向/停车/定位条件不合格仍清零。`WAITING_DATA`新增原因、样本年龄和`dwell_retained`，避免静默重置。单机救援真值核验使用任务结束采样时间前的10秒窗口，边界用相邻真值插值；最多等待3墙钟秒补齐末端审计记录，不把停留前转向纳入核验，不改变导航或任务判据。
 

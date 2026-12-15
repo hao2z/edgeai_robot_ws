@@ -5,6 +5,7 @@ from pathlib import Path
 import time
 
 import yaml
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from std_msgs.msg import String
 from lifecycle_msgs.msg import State, Transition
 from lifecycle_msgs.srv import GetState, ChangeState
@@ -27,6 +28,10 @@ class RobotRuntime:
         self.localized = False
         self.errors = {}
         self.transitions = {}
+        self.applied_enabled = {}
+        # Serialize mutations at the service boundary. Telemetry and lifecycle
+        # replies keep using the reentrant group while an operation is running.
+        self.operation_group = MutuallyExclusiveCallbackGroup()
         self.authorities = {}
         self.authority_subscriptions = [node.create_subscription(String,
             '/'+r+'/navigation_authority/state',
@@ -34,10 +39,10 @@ class RobotRuntime:
             callback_group=group) for r in self.owned_robots]
         self.services = [node.create_service(SetBool, '/'+r+'/runtime/set_enabled',
             lambda request, response, robot=r: self.request(robot, request, response),
-            callback_group=group) for r in self.owned_robots]
+            callback_group=self.operation_group) for r in self.owned_robots]
         self.restart_services = [node.create_service(Trigger, '/'+r+'/runtime/restart_navigation',
             lambda request, response, robot=r: self.restart_request(robot, response),
-            callback_group=group) for r in self.owned_robots]
+            callback_group=self.operation_group) for r in self.owned_robots]
 
     def manager_state(self, robot, manager, nodes, deadline, *, enabled=True, restart=False):
         """Resume inactive nodes; configure cleaned nodes instead of blindly resuming."""
@@ -112,6 +117,7 @@ class RobotRuntime:
                 raise RuntimeError('Enable robot before restarting its navigation')
             deadline = time.monotonic()+float(self.config.get('stage_management', {}).get('robot_activation_timeout_s', 90.))
             self.transitions[robot] = 'RESTARTING_NAVIGATION'
+            self.applied_enabled.pop(robot, None)
             self.node.publish()
             if hasattr(self.node,'ensure_navigation'):
                 self.node.ensure_navigation(robot)
@@ -122,6 +128,7 @@ class RobotRuntime:
             self.navigation_lifecycle(robot, deadline, restart=True)
             self.wait_stopped(robot, deadline)
             self.errors.pop(robot, None)
+            self.applied_enabled[robot] = True
             response.success = True
         except Exception as error:
             self.errors[robot] = str(error)
@@ -188,10 +195,15 @@ class RobotRuntime:
             self.localized = True
             self.active = set(self.runtime.localization_state()['active_robots'])
         if self.node.telemetry:
-            self.node.telemetry.set_active(self.active - self.transitions.keys() - self.errors.keys())
+            sensors = self.active - self.transitions.keys() - self.errors.keys()
+            if hasattr(self.node, 'required_sensor_robots'):
+                sensors |= self.node.required_sensor_robots()
+            self.node.telemetry.set_active(sensors)
         return {r:dict(registered=True, enabled=r in self.active and r not in self.transitions and r not in self.errors,
                        phase=self.transitions.get(r, 'ERROR' if r in self.errors else 'ACTIVE' if r in self.active else 'STANDBY'),
                        localization_initialized=ready and r in localization.get('verified_robots',self.fleet['robots']),
+                       activation_confirmed=(r not in self.transitions and r not in self.errors and
+                           self.applied_enabled.get(r) == (r in self.active)),
                        error=self.errors.get(r, '')) for r in self.owned_robots}
 
     def receive_authority(self, robot, message):
@@ -253,9 +265,13 @@ class RobotRuntime:
         return response
 
     def set_enabled(self, robot, enabled):
+        if (self.applied_enabled.get(robot) == enabled and
+                (robot in self.active) == enabled and robot not in self.errors):
+            return
         try:
             self._set_enabled(robot, enabled)
             self.errors.pop(robot, None)
+            self.applied_enabled[robot] = enabled
         except Exception as error:
             self.errors[robot] = str(error)
             raise

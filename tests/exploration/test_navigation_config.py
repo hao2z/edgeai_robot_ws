@@ -34,6 +34,12 @@ class NavigationConfig(unittest.TestCase):
                 self.assertEqual((min(p[1] for p in points),max(p[1] for p in points)),
                                  (min(p[1] for p in body),max(p[1] for p in body)))
             self.assertEqual(yaml.safe_load(monitor['rotation']['points']),body)
+            # Half-body regions only for near-straight motion; turning translation sweeps
+            # the far end of the body, so it must fall through to the full-body region.
+            for name in ('forward','reverse'):
+                self.assertLessEqual(max(abs(monitor[name]['theta_min']),abs(monitor[name]['theta_max'])),.2)
+            self.assertEqual(monitor['velocity_polygons'][-1],'rotation')
+            self.assertEqual((monitor['rotation']['theta_min'],monitor['rotation']['theta_max']),(-1000.,1000.))
             self.assertEqual({k:monitor[k] for k in original_limits}, original_limits)
 
     def test_namespace_preserves_localization_tuning(self):
@@ -98,6 +104,9 @@ class NavigationConfig(unittest.TestCase):
         module = importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         params = load_navigation(CONFIG, 'rpp')
         params['navigation_launch']['ros__parameters']['optional_servers'] = ['smoother_server']
+        # 组合模式默认关闭；本测试专门覆盖组合路径。
+        params['navigation_launch']['ros__parameters']['use_composition'] = True
+        params['navigation_launch']['ros__parameters']['use_intra_process_comms'] = True
         with tempfile.TemporaryDirectory() as tmp:
             filename = Path(tmp)/'nav.yaml';filename.write_text(yaml.safe_dump(params))
             for robot in ('robot1', 'robot2', 'robot3'):
@@ -106,7 +115,7 @@ class NavigationConfig(unittest.TestCase):
                     ros_remaps=[('/tf','/tf'), ('navigate_to_pose','/'+robot+'/navigation_backend/navigate_to_pose')])
                 SetParameter('use_sim_time', True).execute(context)
                 with patch.object(module, 'ComposableNodeContainer') as container:
-                    module.navigation_nodes(params, str(filename), robot)
+                    module.navigation_nodes(params, str(filename), robot, 'true')
                 settings = container.call_args.kwargs
                 self.assertEqual(settings['executable'], 'component_container_isolated')
                 # Child costmaps consume process-wide YAML, not only parent overrides.
@@ -158,7 +167,7 @@ class NavigationConfig(unittest.TestCase):
             config=load_navigation(CONFIG,controller)
             for namespace,derived in [('',config),('robot2',namespaced_config(config,'robot2'))]:
                 params=derived['global_costmap']['global_costmap']['ros__parameters']
-                self.assertEqual(params['plugins'],['static_layer','obstacle_layer','inflation_layer'])
+                self.assertEqual(params['plugins'],['static_layer','obstacle_layer','peer_footprint','inflation_layer'])
                 self.assertEqual(params['obstacle_layer']['combination_method'],1)
                 scan=params['obstacle_layer']['scan']
                 self.assertEqual(scan['topic'],'/robot2/scan' if namespace else '/scan')

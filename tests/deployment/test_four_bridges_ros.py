@@ -98,12 +98,13 @@ class FourBridges(unittest.TestCase):
                                 if processes[-1].poll() is not None or time.monotonic()>end:
                                     self.fail('Router failed to listen')
                                 time.sleep(.05)
+                expected_stopped=set()
                 def spin_until(predicate,timeout=30):
                     end=time.monotonic()+timeout
                     while time.monotonic()<end:
                         for executor in executors:executor.spin_once(timeout_sec=.01)
                         if predicate():return
-                        if any(p.poll() is not None for p in processes):break
+                        if any(p.poll() is not None and p not in expected_stopped for p in processes):break
                     for output in files:
                         output.flush();print(Path(output.name).read_text()[-2500:])
                     self.fail('Four-bridge exchange timed out')
@@ -132,6 +133,17 @@ class FourBridges(unittest.TestCase):
                     t.child_frame_id for t in m.transforms),
                     QoSProfile(depth=100,durability=DurabilityPolicy.TRANSIENT_LOCAL))
                 spin_until(lambda:all(r+'/base_link' in late for r in robots))
+                # The first robot is not a gateway or management dependency.
+                expected_stopped.add(processes[1])
+                processes[1].terminate()
+                processes[1].wait(timeout=5)
+                survivor=sources[2].create_client(Trigger,'/robot4/runtime/restart_navigation')
+                spin_until(survivor.service_is_ready)
+                survivor_result=survivor.call_async(Trigger.Request())
+                publishers['robot2'].publish(String(data='robot2-after-robot1-offline'))
+                spin_until(lambda:survivor_result.done() and 'robot2-after-robot1-offline' in received['robot2'])
+                self.assertEqual(survivor_result.result().message,'robot4')
+                self.assertEqual(counts['robot4'],3)
             finally:
                 for process in processes:process.terminate()
                 for process in processes:

@@ -36,9 +36,13 @@
       </Fallback>
       <Fallback>
         <Inverter><Task2BEnabled/></Inverter>
-        <Task2BPlan>
-          <ExecuteTask stage="2B" task="{b_action}" target_ids="{b_targets}" request_id="{b_request}" task_options="{b_options}" outcome="{b_outcome}"/>
-        </Task2BPlan>
+        <Sequence>
+          <!-- Idempotent after 2A; required when a resumed session starts at task2b. -->
+          <RetryMissionStage stage="rescue_membership"><MissionStage step="activate_rescue"/></RetryMissionStage>
+          <Task2BPlan>
+            <ExecuteTask stage="2B" task="{b_action}" target_ids="{b_targets}" request_id="{b_request}" task_options="{b_options}" outcome="{b_outcome}"/>
+          </Task2BPlan>
+        </Sequence>
       </Fallback>
     </Sequence>
   </BehaviorTree>

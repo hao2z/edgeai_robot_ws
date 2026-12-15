@@ -50,7 +50,7 @@ frontier_explorer:
     weight_distance_wd: 1.0
     weight_gain_ws: 1.0
     # MRTSP 行驶时间估计上限；与 DWB max_vel_x / max_vel_theta 同步，非速度指令。
-    max_linear_speed_vmax: 0.6
+    max_linear_speed_vmax: 0.25
     max_angular_speed_wmax: 0.9
     sensor_effective_range_m: 1.5
     # 前沿选择的最小距离，米。

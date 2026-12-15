@@ -64,6 +64,7 @@ def resume_exploration(node, robots, timeout_s=25.):
 def run(step, c):
     import rclpy
     import yaml
+    from edgeai_runtime.clock_config import ros_time_argument
     from edgeai_tasks.single_rescue import Rescue
     from edgeai_search.search_policy import observation_positions
     from nav2_msgs.action import NavigateToPose

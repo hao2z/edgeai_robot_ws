@@ -3,7 +3,7 @@ param(
     [string]$Session = '',
     [string[]]$Robots = @('all'),
     [string]$Distro = 'Ubuntu-24.04',
-    [switch]$KeepHardware
+    [switch]$KeepHardware = $true
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Session) {

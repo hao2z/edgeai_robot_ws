@@ -26,6 +26,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from navigation_status import runtime_settings, render
 from mission_display import mission_description
 from language import localize
+from robot_colors import unit_color
 
 
 def planar(transform):
@@ -98,7 +99,7 @@ class NavigationDiagnostics(Node):
                   'local_footprint': ('/local_costmap/published_footprint', PolygonStamped),
                   'scan': ('/scan', LaserScan), 'odom': ('/odom', Odometry),
                   'global_plan': ('/plan', NavPath), 'trajectory': ('/local_plan', NavPath),
-                  'collision_arc': ('/lookahead_arc', NavPath),
+                  'collision_arc': ('/lookahead_collision_arc', NavPath),
                   'depth_cloud': ('/camera/obstacle_points', PointCloud2),
                   'cmd_vel_nav': ('/cmd_vel_nav', Twist), 'cmd_vel_smoothed': ('/cmd_vel_smoothed', Twist),
                   'cmd_vel': ('/cmd_vel', Twist), 'rotating': ('/is_rotating_to_heading', Bool),
@@ -291,8 +292,9 @@ class NavigationDiagnostics(Node):
             anchor_xy = apply_pose(self.initial_map_odom, [odom_base[:2]])[0]
             correction = math.dist(anchor_xy, base[:2])
             for key, ident, color, dashed in (
-                    ('global_footprint', 1, (.30,.56,1.) if self.robot == 'robot2' else (0.,1.,1.), True),
-                    ('local_footprint', 2, (.45,.82,1.) if self.robot == 'robot2' else (1.,.85,0.), False)):
+                    # Same per-robot color as this robot's paths; dashed marks the global envelope.
+                    ('global_footprint', 1, unit_color(self.robot, .7), True),
+                    ('local_footprint', 2, unit_color(self.robot), False)):
                 if key == 'global_footprint' and not self.get_parameter('show_global_outline').value:
                     continue
                 try:

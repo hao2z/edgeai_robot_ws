@@ -38,13 +38,6 @@ case ${1:-status} in
     docker start "$container" >/dev/null
     docker exec "$container" bash -c 'set -e; cd /opt/edgeai/project; source /opt/ros/jazzy/setup.bash; source /opt/edgeai/benchmark-build/install/local_setup.bash; exec python3 scripts/simulation/benchmark_four_robots.py --headless-rendering --case "$1" --output "/opt/edgeai/results/$2.json"' benchmark "$case_name" "$label"
     ;;
-  full)
-    label=${2:-full-mission}
-    [[ $label =~ ^[a-zA-Z0-9_-]+$ ]]
-    docker start "$container" >/dev/null
-    [[ -f $base/results/robots-four-active.yaml ]] || { echo "Create the benchmark fleet manifest in results/robots-four-active.yaml first." >&2; exit 1; }
-    docker exec "$container" bash -c 'set -eo pipefail; cd /opt/edgeai/project; export EDGEAI_BUILD_ROOT=/opt/edgeai/benchmark-build EDGEAI_NATIVE_CACHE=/opt/edgeai/benchmark-cache; export EDGEAI_COORDINATOR_HOST=local EDGEAI_HEADLESS_RENDERING=true EDGEAI_GUI=false EDGEAI_RVIZ=false EDGEAI_RUNTIME_PROFILE=performance EDGEAI_ROS_DOMAIN=198 GALLIUM_DRIVER=; export EDGEAI_SESSION_DIR=/opt/edgeai/results/"$1"; export EDGEAI_ROBOTS_FILE=/opt/edgeai/results/robots-four-active.yaml; source /opt/ros/jazzy/setup.bash; source "$EDGEAI_BUILD_ROOT/install/local_setup.bash"; exec bash scripts/ros/with-ros-env.sh bash scripts/simulation/run-autonomous-mission.sh 1200 "$EDGEAI_SESSION_DIR/map" rpp obstacle_rooms rectangle' benchmark "$label"
-    ;;
   status)
     docker ps -a --filter "name=^/$container$" --format '{{.Names}} {{.Status}}'
     docker image ls "$image" --format '{{.Repository}}:{{.Tag}} {{.Size}}'
@@ -66,5 +59,5 @@ case ${1:-status} in
     [[ $(realpath -m "$base") == /home/ypfree/edgeai-simulation-benchmark ]]
     rm -rf -- "$base"
     ;;
-  *) echo 'Usage: simulation-benchmark.sh prepare|run [physics|lidar|rgbd|all] [label]|full [label]|status|stop|clean' >&2; exit 2 ;;
+  *) echo 'Usage: simulation-benchmark.sh prepare|run [physics|lidar|rgbd|all] [label]|status|stop|clean; integrated missions use R1-Simulation.ps1 Start' >&2; exit 2 ;;
 esac

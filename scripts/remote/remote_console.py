@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import time
 import unicodedata
+from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -38,6 +39,9 @@ class Client:
                 except (ValueError, KeyError):
                     detail = error.reason
             raise ValueError(f'HTTP {error.code}: {detail}') from error
+        except HTTPException as error:
+            # Truncated/malformed replies are transport interruptions; callers retry OSError.
+            raise ConnectionError(f'Incomplete HTTP reply: {error!r}') from error
 
     def wait(self, request_id):
         offset, shown = 0, False
@@ -157,6 +161,12 @@ def show_plan(item):
         text += ' · ' + (', '.join(participants) if participants else 'automatic allocation / 自动分配')
         if task.get('requires_success'):
             text += ' · after / 前置 ' + ', '.join(map(str, task['requires_success']))
+        if task.get('repeat_of') is not None:
+            text += f" · repeat of / 重复目标 {task['repeat_of']}"
+        adjusted = task.get('location_adjusted')
+        if isinstance(adjusted, dict):
+            text += (f" · moved to free point / 已移到空闲点 arena ({adjusted.get('x')}, {adjusted.get('y')}),"
+                     f" {adjusted.get('moved_m')} m")
         return safe_text(text)
 
     print('\nRetained tasks / 保留任务（不代表重新执行）')

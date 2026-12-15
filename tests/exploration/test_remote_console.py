@@ -47,6 +47,24 @@ class FleetContextTest(unittest.TestCase):
         messages=engine.history_messages(turns,'Try that assignment again')
         self.assertIn('radius_m must be positive',messages[-1]['content'])
 
+    def test_unreachable_server_and_refusals_are_not_replayed_as_turns(self):
+        # A refusal or missing reply in history made the model refuse
+        # "robot1 rescues target 4" deterministically on R1.
+        folder=self.run/'task2b-round-1';folder.mkdir()
+        rows=[dict(instruction='robot1 rescues target 4',content='',
+                   error='<urlopen error [Errno 111] Connection refused>'),
+              dict(instruction='robot1 rescues target 4',
+                   content='{"tasks":[],"error":"specific unsupported requirement"}',
+                   error='Instruction cannot be executed: specific unsupported requirement'),
+              dict(instruction='Robot4 rescues target3',
+                   content='{"tasks":[{"target_id":3,"requires_success":[]}]}')]
+        (folder/'inference.jsonl').write_text('\n'.join(map(json.dumps,rows))+'\n')
+        turns=list(engine.previous_turns(self.run))
+        self.assertEqual([t[0] for t in turns],['Robot4 rescues target3'])
+        messages=engine.history_messages(turns,'robot1 rescues target1')
+        self.assertNotIn('unsupported',json.dumps(messages))
+        self.assertNotIn('Connection refused',json.dumps(messages))
+
     def test_historical_retry_reason_is_separate_from_current_running_state(self):
         self.write('coordinator-checkpoint.json',dict(session=self.run.name,stage='task2b',
             localization_ready=True,task2b_results=[dict(round=1,id='target_4',target_id=4,

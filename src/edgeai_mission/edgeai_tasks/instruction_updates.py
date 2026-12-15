@@ -5,7 +5,7 @@ from copy import deepcopy
 def raw_task(task):
     row = {k: deepcopy(v) for k, v in task.items()
            if k in ('target_id', 'robots', 'operation', 'location', 'robot_count',
-                    'required_robots', 'radius_m', 'dwell_s')}
+                    'required_robots', 'radius_m', 'dwell_s', 'repeat_of')}
     row['rescue_type'] = task['kind']
     row['requires_success'] = [int(str(d).removeprefix('target_')) for d in task['requires_success']]
     return row
@@ -15,6 +15,9 @@ def merge_instruction(plan, previous, participants, manifest, *, completed=(), r
     # Completion consumes work. Keep its outcome in audit logs, not in the
     # next command's active plan; fulfilled dependencies are consumed with it.
     completed=set(completed)
+    # Reinforcing a completed task re-opens it: its location and participants
+    # still come from the consumed record.
+    finished={task['target_id']:task for task in previous if task['target_id'] in completed}
     previous=[dict(task,requires_success=[d for d in task['requires_success']
                 if int(str(d).removeprefix('target_')) not in completed])
               for task in previous if task['target_id'] not in completed]
@@ -52,6 +55,8 @@ def merge_instruction(plan, previous, participants, manifest, *, completed=(), r
             if task.get('operation', 'rescue') != 'rescue' or 'location' in task:
                 raise ValueError('Reinforcement requires an existing rescue target')
             old = rows.get(marker)
+            if old is None and marker in finished:
+                old = raw_task(dict(finished[marker], requires_success=[]))
             if old is None:
                 if marker not in manifest:
                     raise ValueError('Reinforcement target is unknown')

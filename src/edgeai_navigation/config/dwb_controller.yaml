@@ -1,16 +1,16 @@
 # DWB独立调参；运行时按到点策略派生普通/朝向/救援控制器。
 FollowPath:
-  plugin: nav2_rotation_shim_controller::RotationShimController
+  plugin: edgeai_navigation::LatestTfRotationShim
   # DWB 倒车速度下限，m/s；负数允许倒车，须与速度平滑器匹配。
-  min_vel_x: -0.3
+  min_vel_x: -0.25
   min_vel_y: 0.0
   # DWB 前进速度上限，m/s；同时受 max_speed_xy 和平滑器限制。
-  max_vel_x: 0.6
+  max_vel_x: 0.25
   max_vel_y: 0.0
   # DWB 角速度幅值上限，rad/s；最终受平滑器正反向边界限制。
   max_vel_theta: 0.9
   min_speed_xy: 0.0
-  max_speed_xy: 0.6
+  max_speed_xy: 0.25
   min_speed_theta: 0.0
   # 线加速度上限，m/s²；速度平滑器还有独立限制。
   acc_lim_x: 0.4

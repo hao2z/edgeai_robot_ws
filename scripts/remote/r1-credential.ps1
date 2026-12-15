@@ -26,8 +26,10 @@ function Invoke-R1Sudo {
     $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($credential.Password)
     try {
         # No PTY: sudo reads only the password line, with no terminal echo.
+        # Windows PowerShell pipes a UTF-8 BOM and CRLF to native commands; sudo
+        # would read them as part of the password, so strip both on R1 first.
         $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
-        $sshOutput = $plain | & ssh @SshOptions r1 "sudo -S -p '' -- $Command" 2>&1
+        $sshOutput = $plain | & ssh @SshOptions r1 "sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r`$//' | sudo -S -p '' -- $Command" 2>&1
         $code = $LASTEXITCODE
         $sshOutput | ForEach-Object { Write-Output $_ }
     } finally {

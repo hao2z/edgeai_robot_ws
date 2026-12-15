@@ -4,8 +4,9 @@ require_confirmation: false  # 一次有效定位即可救援；多帧确认仅�
 goal_source: detected_target  # detected_target 或 map_pose
 approach_selection:
   enabled: true
-  angles_deg: [0, 30, -30, 60, -60]
-  max_candidates: 5
+  # 偏离标牌法向的角度；校验限制±70°，再大就绕到标牌侧后方，相机看不到标牌。
+  angles_deg: [0, 15, -15, 30, -30, 45, -45, 60, -60, 70, -70]
+  max_candidates: 24  # 角度×距离（含extra_distances_m）的候选上限，校验上限30
 update_target_during_rescue: true  # 救援期间沿用交接时的地图目标坐标。
 target_update_distance_m: 0.10
 target_update_yaw_rad: 0.20

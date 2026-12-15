@@ -8,6 +8,9 @@ from edgeai_runtime.geometry import compose, relative, grid_cell as cell
 
 
 
+NORMAL_OFFSETS_DEG=(0,)+tuple(d for a in range(5,75,5) for d in (a,-a))
+
+
 def footprint_clear(grid,pose,footprint,pad=.005):
     # Sample the entire padded rectangular envelope, including its boundary.
     xs,ys=zip(*footprint);xmin,xmax=min(xs)-pad,max(xs)+pad;ymin,ymax=min(ys)-pad,max(ys)+pad
@@ -45,7 +48,9 @@ def parking_pairs(grid,target,footprint,config):
     for radius in config.get('parking_radii_m',[.50,.55,.60]):
         if not math.isfinite(radius) or radius<=0:raise ValueError('Invalid cooperative parking radius')
         if radius>config['radius_m']-config['position_margin_m']+1e-6:continue
-        for degrees in (range(0,360,30) if target.get('virtual') else (0,25,-25,45,-45,65,-65)):
+        # 5° steps: in a corner, 15° steps left every clear pose on one side of the normal
+        # (real test 2026-12-15, target 10: +15° blocked by one wall cell, no separated pair).
+        for degrees in (range(0,360,30) if target.get('virtual') else NORMAL_OFFSETS_DEG):
             yaw=target['yaw']+math.radians(degrees)
             pose=[target['x']+radius*math.cos(yaw),target['y']+radius*math.sin(yaw),
                   math.atan2(-math.sin(yaw),-math.cos(yaw))]

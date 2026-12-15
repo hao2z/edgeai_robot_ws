@@ -8,8 +8,8 @@ home=/home/ypfree/edgeai-coordinator
 container=edgeai-coordinator-dev
 docker inspect "$container" >/dev/null
 docker start "$container" >/dev/null
-if [[ $mode == provision ]]; then
-    docker exec "$container" bash -c 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3-yaml python3-numpy python3-pil python3-colcon-common-extensions ros-jazzy-behaviortree-cpp nlohmann-json3-dev ros-jazzy-nav2-msgs ros-jazzy-sensor-msgs ros-jazzy-lifecycle-msgs ros-jazzy-tf2-ros ros-jazzy-tf2-geometry-msgs ros-jazzy-rmw-cyclonedds-cpp'
+if [[ $mode == provision ]] || ! docker exec "$container" dpkg -s ros-jazzy-nav2-map-server ros-jazzy-nav2-lifecycle-manager ros-jazzy-slam-toolbox python3-opencv ros-jazzy-cv-bridge >/dev/null 2>&1; then
+    docker exec "$container" bash -c 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-opencv ros-jazzy-cv-bridge python3-yaml python3-numpy python3-pil python3-colcon-common-extensions ros-jazzy-behaviortree-cpp nlohmann-json3-dev ros-jazzy-nav2-msgs ros-jazzy-nav2-map-server ros-jazzy-nav2-lifecycle-manager ros-jazzy-slam-toolbox ros-jazzy-sensor-msgs ros-jazzy-lifecycle-msgs ros-jazzy-tf2-ros ros-jazzy-tf2-geometry-msgs ros-jazzy-rmw-cyclonedds-cpp'
 fi
 # Never deploy over a live build/session, or replace its supervisor.
 if [[ -f $home/run/coordinator.key ]]; then

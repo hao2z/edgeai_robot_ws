@@ -2,9 +2,9 @@
 reservation_radius_m: 0.7  # 共享前沿池的目标预留间距；所有车辆均可领取任意来源的未预留候选。
 completion_hold_s: 1.0  # 候选来源均新鲜、没有可重试的前沿且导航全部结束后的确认时间。
 max_candidate_age_s: 1.5
-frontier_match_radius_m: 0.6  # 旧目标附近仍有候选则继续，容忍前沿投影点漂移。
-frontier_update_hold_s: 1.0  # ROS时间；多个新鲜快照连续不含旧前沿后取消；断流不触发。
-frontier_min_navigation_s: 4.0  # ROS时间；下发后至少保留这么久，避免频繁换点。
+frontier_match_radius_m: 0.8  # 旧目标附近仍有候选则继续，容忍前沿投影点漂移。
+frontier_update_hold_s: 2.5  # ROS时间；多个新鲜快照连续不含旧前沿后取消；断流不触发。
+frontier_min_navigation_s: 8.0  # ROS时间；下发后至少保留这么久，避免频繁换点。
 max_navigation_attempts: 1  # 每车每个前沿区域一轮的失败上限，主点和备选共用。
 failure_cooldown_s: 5.0
 max_retry_rounds: 2

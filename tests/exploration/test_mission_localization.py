@@ -8,13 +8,37 @@ import unittest
 from unittest.mock import Mock
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path[:0]=[str(ROOT/'src/edgeai_mission/scripts'),str(ROOT/'src/edgeai_mission'),
+sys.path[:0]=[str(ROOT/'src/edgeai_mapping/scripts'),str(ROOT/'src/edgeai_mission'),
               str(ROOT/'src/edgeai_navigation')]
-from mission_localization import prepare_localization, start_localization_budget
+from mission_localization import prepare_localization, start_localization_budget, save_localization_graph
 from edgeai_runtime.mission_fleet import fleet_layout,localization_priors,configured_fleet
 
 
 class MissionLocalization(unittest.TestCase):
+    def test_compressed_remote_graph_is_restored_losslessly(self):
+        import base64
+        import zlib
+        with tempfile.TemporaryDirectory() as temporary:
+            data={'.posegraph': b'graph-data'*1000, '.data': b'scan-data'*1000}
+            payload=dict(encoding='zlib+base64', **{ext:base64.b64encode(zlib.compress(value)).decode()
+                         for ext,value in data.items()})
+            node=NS(directory=Path(temporary),distributed_mapping=True,
+                    create_client=Mock(),destroy_client=Mock(),event=Mock(),
+                    service=Mock(return_value=NS(success=True,message=json.dumps(payload))))
+            save_localization_graph(node)
+            for ext,value in data.items():
+                self.assertEqual((node.directory/('localization-graph'+ext)).read_bytes(),value)
+            self.assertTrue((node.directory/'localization-graph.ready').exists())
+
+    def test_delayed_authority_state_is_not_a_revocation(self):
+        from edgeai_mapping.localization_runtime import LocalizationRuntime
+        node=NS(sequences={'robot3':7},states={'robot3':dict(command_sequence=7,mode='MANUAL')},
+                state_received={'robot3':0.},c={'authority_state_max_age_s':2.})
+        LocalizationRuntime.check_owner(node)
+        node.states['robot3']['command_sequence']=8
+        with self.assertRaisesRegex(RuntimeError,'ownership changed'):
+            LocalizationRuntime.check_owner(node)
+
     def test_startup_uses_native_manager_owner(self):
         from edgeai_mapping.localization_runtime import LocalizationRuntime
         from nav2_msgs.srv import ManageLifecycleNodes

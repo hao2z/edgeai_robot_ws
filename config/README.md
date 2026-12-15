@@ -9,7 +9,7 @@
 用户的 `%LOCALAPPDATA%/EdgeAI/robots/<账户>.credential.xml`，使用 `-UpdateCredential` 更新。
 SSH 主机密钥保存在忽略的 `runtime/robot-tools/known_hosts`。
 
-`deployment.yaml` 定义应用通信域、R1 桥接端点和公共会话宿主。R1 的 SSH 地址/账户
+`deployment.yaml` 定义各车应用通信域与 R1 桥接端点，不指定公共管理机器人。R1 的 SSH 地址/账户
 由本机 SSH 配置中的 `Host r1` 定义，与机器人主机清单分开。
 
 算法和硬件参数继续由各 ROS 包维护：导航在 `src/edgeai_navigation/config/`，建图及定位在

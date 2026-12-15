@@ -156,7 +156,8 @@ class InstructionPlan(unittest.TestCase):
         self.assertIn('robot1, robot2, robot3',request['messages'][0]['content'])
         self.assertIn('+X east',request['messages'][0]['content'])
         branches=request['response_format']['schema']['properties']['tasks']['items']['oneOf']
-        self.assertIn('location',branches[1]['required'])
+        self.assertTrue(any('location' in branch['required'] for branch in branches))
+        self.assertEqual(request['chat_template_kwargs'], {'enable_thinking': False})
         self.assertEqual(record['request'],request)
         self.assertEqual(record['finish_reason'],'stop')
 
@@ -179,9 +180,35 @@ class InstructionPlan(unittest.TestCase):
                  row(location=dict(x=1.,y=0.),dwell_s=0.),
                  row(location=dict(x=1.,y=0.),radius_m=0.)]
         for task in valid:
+            task.setdefault('required_robots', [])
+            task.setdefault('robot_count', 1)
             with self.subTest(task=task):self.assertTrue(validator.is_valid(dict(tasks=[task])))
         for task in invalid:
             with self.subTest(task=task):self.assertFalse(validator.is_valid(dict(tasks=[task])))
+
+    def test_named_robot_schema_requires_total_or_reinforcement_increment(self):
+        from jsonschema import Draft202012Validator
+        schema=json.loads((ROOT/'scripts/llm/task2b-example-request.json').read_text())['response_format']['schema']
+        validator=Draft202012Validator(schema)
+        base=dict(target_id=10,requires_success=[],required_robots=['robot4'])
+        valid=[dict(base,robot_count=1),dict(base,robot_count=2),
+               dict(base,operation='navigate',robot_count=1,location=dict(x=1.,y=0.)),
+               dict(base,operation='navigate',robot_count=1),
+               dict(base,update='reinforce',additional_robots=1),
+               dict(base,update='reinforce',robot_count=3),
+               dict(target_id=10,requires_success=[],update='reinforce',required_robots=[],additional_robots=1),
+               dict(target_id=10,requires_success=[],required_robots=[],robot_count=2)]
+        invalid=[base,dict(target_id=10,requires_success=[],required_robots=[]),dict(base,operation='navigate'),
+                 dict(base,operation='navigate',location=dict(x=1.,y=0.)),
+                 dict(base,robot_count=0),dict(base,additional_robots=1),
+                 dict(base,update='reinforce'),
+                 dict(base,update='reinforce',robot_count=3,additional_robots=1)]
+        for task in valid:
+            with self.subTest(task=task):self.assertTrue(validator.is_valid(dict(tasks=[task])))
+        for task in invalid:
+            with self.subTest(task=task):self.assertFalse(validator.is_valid(dict(tasks=[task])))
+        compiled=self.compile([dict(base,robot_count=1)])
+        self.assertEqual(compiled[0]['kind'],'single')
 
     def test_cancel_only_and_unrepresentable_instructions(self):
         self.assertEqual(self.compile([]),[])
@@ -216,7 +243,11 @@ class Task2BPlanValidation(unittest.TestCase):
             for index,example in enumerate(examples):
                 with self.subTest(example=index):
                     path.write_text(json.dumps(example))
-                    load_task2b_plan(path,catalogue,['robot1','robot2','robot3','robot4'],dependency_targets=[1])
+                    # Reinforcement examples state their context: that virtual task is active.
+                    existing=[dict(id=t['target_id'],type='single') for t in example['tasks']
+                              if t.get('update')=='reinforce' and t['target_id']>=100000]
+                    load_task2b_plan(path,catalogue,['robot1','robot2','robot3','robot4'],dependency_targets=[1],
+                                     existing_targets=existing)
 
     def load(self, rows, *, dependency_targets=(), **envelope):
         with tempfile.TemporaryDirectory() as directory:

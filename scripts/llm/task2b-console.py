@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import time
 import urllib.error
@@ -47,12 +48,23 @@ def allocation_context(context):
     if not isinstance(context, dict):
         return {'robots': {}}
     result = {'robots': {}}
+    # Everything the planner sees is in the arena frame it also writes
+    # locations in: x east, y north, yaw counter-clockwise from east.
+    arena = context.get('arena_in_map')
+
+    def to_arena(x, y, yaw=None):
+        c, s = math.cos(arena[2]), math.sin(arena[2])
+        dx, dy = x-arena[0], y-arena[1]
+        value = {'x': round(c*dx+s*dy, 2), 'y': round(-s*dx+c*dy, 2)}
+        if yaw is not None:
+            value['yaw'] = round(math.atan2(math.sin(yaw-arena[2]), math.cos(yaw-arena[2])), 2)
+        return value
     for name, row in context.get('robots', {}).items():
         if not isinstance(row, dict):
             continue
         pose = row.get('pose', {})
-        position = ({'frame': 'map', **{key: pose[key] for key in ('x', 'y', 'yaw')}}
-                    if isinstance(pose, dict) and pose.get('status') == 'available'
+        position = ({'frame': 'arena', **to_arena(pose['x'], pose['y'], pose['yaw'])}
+                    if arena and isinstance(pose, dict) and pose.get('status') == 'available'
                     and all(key in pose for key in ('x', 'y', 'yaw')) else None)
         assignment = row.get('assignment', {})
         task = {key: assignment[key] for key in ('target_id', 'state') if key in assignment}
@@ -61,6 +73,9 @@ def allocation_context(context):
             task['state'] = navigation
         result['robots'][name] = {'enabled': row.get('enabled'),
                                  'position': position, 'current_task': task or None}
+    if arena and isinstance(context.get('targets'), dict):
+        result['targets'] = {str(i): {'frame': 'arena', **to_arena(p['x'], p['y'])}
+                             for i, p in context['targets'].items()}
     active = context.get('active_plan')
     if isinstance(active, dict):
         result['current_tasks'] = {key: active[key] for key in ('tasks', 'states') if key in active}
@@ -258,6 +273,16 @@ def fleet_context(run, settings, *, now=None):
     context = dict(session_id=run.name, collected_unix_s=now, registered_count=len(rows),
                    roster_source='settings.fleet.localization_robots',
                    sources=sources, robots=rows)
+    reference=load('mission-reference.json')
+    arena=reference.get('arena_in_map') if isinstance(reference,dict) else None
+    if (isinstance(arena,list) and len(arena)==3
+            and all(type(v) in (int,float) and math.isfinite(v) for v in arena)):
+        context['arena_in_map']=arena
+        registry=load('cooperative-targets.json')
+        if isinstance(registry,dict) and isinstance(registry.get('targets'),list):
+            context['targets']={row['id']:dict(x=row['x'],y=row['y']) for row in registry['targets']
+                if isinstance(row,dict) and type(row.get('id')) is int
+                and all(type(row.get(k)) in (int,float) and math.isfinite(row[k]) for k in ('x','y'))}
     active_plan=load('task2b-active-plan.json')
     if isinstance(active_plan,dict):
         context['active_plan']={k:active_plan[k] for k in ('round','tasks','states') if k in active_plan}
@@ -325,7 +350,15 @@ def previous_turns(run):
                 instruction = entry['instruction']
                 if not instruction or not isinstance(instruction, str):
                     continue
-                reply = ('I did not produce a valid rescue plan.' if entry.get('error')
+                # Turns without a model plan are not conversation: an unreachable
+                # server (no reply) or a model refusal ({"tasks":[],"error":...}).
+                # Replaying them primes the small model to refuse every later
+                # instruction, even trivially valid ones.
+                content = entry.get('content')
+                plan = json.loads(content) if isinstance(content, str) and content.strip() else None
+                if not isinstance(plan, dict) or plan.get('error'):
+                    continue
+                reply =('I did not produce a valid rescue plan.' if entry.get('error')
                          else json.dumps(json.loads(entry['content']), separators=(',', ':')))
             except (ValueError, KeyError, TypeError):
                 continue
@@ -459,19 +492,138 @@ def read_stream(response, display, record=None, on_chunk=None):
     return json.loads(''.join(chunks['content']))
 
 
-def constrain_navigation_schema(request, targets, context=None):
-    """Separate rescue, coordinate navigation and references to known destinations."""
-    tasks = request['response_format']['schema']['properties']['tasks']
+VIRTUAL_TARGET_MIN = 100000
+EXTRA_VIRTUAL_TASKS = 4
+
+
+def constrain_navigation_schema(request, targets, context=None, robot_names=()):
+    """Constrain the grammar to this session's targets, robots and plan shapes.
+
+    R1's llama.cpp enforces enum, const, integer minimum and maxItems, but not
+    number ranges or uniqueItems; those remain validator/normalizer checks.
+    The top-level anyOf is what the grammar follows; the sibling properties
+    keep the same constraints for JSON Schema validation.
+    """
+    schema = request['response_format']['schema']
+    tasks = schema['properties']['tasks']
     branches = tasks['items']['oneOf']
-    known = {row['id'] for row in targets}
+    catalogue = sorted({row['id'] for row in targets})
+    known = set(catalogue)
     if isinstance(context, dict):
         for row in (context.get('active_plan') or {}).get('tasks', []):
             if isinstance(row, dict) and type(row.get('target_id')) is int:
                 known.add(row['target_id'])
-    if known:
-        branches[2]['properties']['target_id'] = {'type': 'integer', 'enum': sorted(known)}
-    else:
-        branches.pop()
+    known = sorted(known)
+    names = list(dict.fromkeys(robot_names))
+
+    def robots(prop):
+        if names:
+            prop['items'] = {'type': 'string', 'enum': names}
+            prop['maxItems'] = len(names)
+    for branch in list(branches):
+        properties = branch['properties']
+        for key in ('required_robots', 'robots'):
+            if key in properties:
+                robots(properties[key])
+        if properties.get('update') == {'const': 'reinforce'}:
+            properties.pop('location', None)  # The validator rejects it anyway.
+            properties['target_id'] = {'type': 'integer', 'enum': known}
+        elif 'repeat_of' in properties:
+            properties['target_id'] = {'type': 'integer', 'minimum': VIRTUAL_TARGET_MIN}
+            properties['repeat_of'] = {'type': 'integer', 'enum': known}
+        elif 'location' in branch['required']:
+            properties['target_id'] = {'type': 'integer', 'minimum': VIRTUAL_TARGET_MIN}
+        elif properties.get('operation') == {'const': 'navigate'}:
+            if known:
+                properties['target_id'] = {'type': 'integer', 'enum': known}
+            else:
+                branches.remove(branch)
+        elif 'location' in properties:
+            # Rescue: a known target, or a new point with a fresh virtual ID.
+            located = json.loads(json.dumps(branch))
+            located['required'] = list(dict.fromkeys(branch['required']+['location']))
+            located['properties']['target_id'] = {'type': 'integer', 'minimum': VIRTUAL_TARGET_MIN}
+            branches.append(located)
+            properties.pop('location')
+            properties['target_id'] = {'type': 'integer', 'enum': known}
+    for branch in branches:
+        location = branch['properties'].get('location')
+        for option in (location or {}).get('oneOf', []):
+            if 'relative_to' in option['properties'] and catalogue:
+                option['properties']['relative_to'] = {'type': 'integer', 'enum': catalogue}
+    # Degenerate repetition (one target emitted dozens of times) ends here.
+    tasks['maxItems'] = len(known)+EXTRA_VIRTUAL_TASKS
+    top = schema['properties']
+    for key in ('enable_robots', 'disable_robots', 'cancel_robots'):
+        if key in top:
+            robots(top[key])
+    if 'cancel_targets' in top and known:
+        top['cancel_targets']['items'] = {'type': 'integer', 'enum': known}
+    schema.setdefault('$defs', {})['task'] = tasks['items']
+    work = {'type': 'array', 'items': {'$ref': '#/$defs/task'}, 'maxItems': tasks['maxItems']}
+    empty = {'type': 'array', 'maxItems': 0}
+    availability = {key: top[key] for key in ('enable_robots', 'disable_robots') if key in top}
+
+    def shape(required, **properties):
+        return {'type': 'object', 'additionalProperties': False,
+                'required': required, 'properties': properties}
+    schema['anyOf'] = [
+        shape(['tasks', 'error'], tasks=empty, error={'type': 'string', 'minLength': 8}),
+        # llama.cpp emits required properties first, and the model starts with
+        # "action": without an action-first assign/append shape it can only
+        # choose replace_all (observed on R1). The action-less form stays valid.
+        shape(['action', 'tasks'], action={'type': 'string', 'enum': ['assign', 'append']},
+              **availability, tasks=dict(work, minItems=1)),
+        shape(['tasks'], **availability, tasks=dict(work, minItems=1)),
+        shape(['action', 'tasks'], action={'const': 'replace_all'}, **availability, tasks=work),
+        shape(['action', 'cancel_robots', 'tasks'], action={'const': 'cancel_robot'},
+              cancel_robots=dict(top['cancel_robots'], minItems=1), tasks=empty),
+        shape(['action', 'cancel_targets', 'tasks'], action={'const': 'cancel_target'},
+              cancel_targets=dict(top['cancel_targets'], minItems=1), tasks=empty),
+        # Pure availability change; the running plan is retained.
+        shape(['tasks'], **availability, tasks=empty),
+    ]
+
+
+def check_stated_coordinates(plan, instructions):
+    """Reject absolute points the operator never gave (e.g. for an unknown target).
+
+    Every x/y must appear as a numeral in the operator's instructions, this one
+    or an earlier one ("the same point"). Relative displacements are exempt.
+    """
+    numbers = set()
+    for text in instructions:
+        for token in re.findall(r'[-+−]?\d+(?:\.\d+)?', str(text)):
+            value = float(token.replace('−', '-'))
+            numbers.update((value, abs(value)))
+    for task in plan.get('tasks', []) if isinstance(plan, dict) else []:
+        location = task.get('location') if isinstance(task, dict) else None
+        if not isinstance(location, dict) or 'x' not in location:
+            continue
+        missing = [key for key in ('x', 'y') if type(location.get(key)) in (int, float)
+                   and not any(math.isclose(abs(location[key]), n, abs_tol=1e-6) for n in numbers)]
+        if missing:
+            raise ValueError(f"Target {task.get('target_id')}: coordinates ({location.get('x')}, {location.get('y')}) "
+                             'were not stated by the operator; a target that is not in the catalogue has no '
+                             'known position, so return an error instead')
+
+
+def normalize_plan(plan):
+    """Drop values the grammar cannot exclude but the instruction never meant.
+
+    A zero or negative radius/dwell is the model filling an unspecified optional
+    field; omitting it selects the configured standard, as the prompt requires.
+    """
+    notes = []
+    for task in plan.get('tasks', []) if isinstance(plan, dict) else []:
+        if not isinstance(task, dict):
+            continue
+        for key in ('radius_m', 'dwell_s'):
+            value = task.get(key)
+            if key in task and (type(value) not in (int, float) or not math.isfinite(value) or value <= 0):
+                notes.append(f"target {task.get('target_id')}: dropped {key}={value!r}")
+                task.pop(key)
+    return notes
 
 
 def resolve_plan(url, instruction, targets, names, *, turns=(), display=False, record=None, robot_names=(), on_chunk=None,
@@ -481,7 +633,7 @@ def resolve_plan(url, instruction, targets, names, *, turns=(), display=False, r
     except UnicodeEncodeError as error:
         raise ValueError('Invalid terminal input encoding / 终端输入编码无效，请重新粘贴整行') from error
     request = json.loads(Path(__file__).with_name('task2b-example-request.json').read_text(encoding='utf-8'))
-    constrain_navigation_schema(request, targets, context)
+    constrain_navigation_schema(request, targets, context, robot_names)
     lookup = ', '.join(
         f"{names.get(str(t['id']), str(t['id']))} = {t['id']} ({t['type']})" for t in targets
     )
@@ -512,6 +664,57 @@ def resolve_plan(url, instruction, targets, names, *, turns=(), display=False, r
             except (ValueError, KeyError, TypeError):
                 detail = error.reason
         raise ValueError(f'R1 HTTP {error.code}: {detail}') from error
+    except urllib.error.URLError as error:
+        raise ValueError(f'R1 LLM service is not reachable ({error.reason}); start or wait for '
+                         f'R1-Inference.ps1, then resend / LLM 服务未就绪，请启动或等待后重发') from error
+
+
+def plan_instruction(url, instruction, targets, names, settings, candidate, *, record, turns=(),
+                     robot_names=(), context=None, display=False, on_chunk=None):
+    """Infer, normalize and validate a plan; one automatic repair on rejection.
+
+    A plan that parses but fails validation is sent back once with the exact
+    reason. Refusals and transport failures are not retried.
+    """
+    turns = list(turns)  # previous_turns() is a generator; both attempts need it.
+    stated = [instruction]+[turn[0] for turn in turns]
+    # The 8B planner substitutes a known target (or invents coordinates) for an
+    # unknown target number instead of refusing; catch that without inference.
+    known = {row['id'] for row in targets}
+    if isinstance(context, dict):
+        known.update(row.get('target_id') for row in (context.get('active_plan') or {}).get('tasks', [])
+                     if isinstance(row, dict))
+    unknown = sorted({int(n) for n in re.findall(r'(?i)(?:target|目标)\s*#?\s*(\d+)', instruction)} - known)
+    if unknown:
+        raise ValueError(f"Target {', '.join(map(str, unknown))} is not in this mission's catalogue "
+                         f"(known: {', '.join(map(str, sorted(i for i in known if type(i) is int)))}) / 目标不在本任务目录中")
+
+    def attempt(text, history):
+        plan = resolve_plan(url, text, targets, names, turns=history, display=display, record=record,
+                            robot_names=robot_names, on_chunk=on_chunk, context=context)
+        notes = normalize_plan(plan)
+        if notes:
+            record.setdefault('normalized', []).extend(notes)
+        check_stated_coordinates(plan, stated)
+        Path(candidate).write_text(json.dumps(plan, indent=2), encoding='utf-8')
+        return plan, validate_plan(candidate, settings, targets)
+    try:
+        return attempt(instruction, turns)
+    except ValueError as error:
+        content = ''.join(record.get('content') or [])
+        try:
+            rejected = json.loads(content)
+        except ValueError:
+            raise error
+        if not isinstance(rejected, dict) or rejected.get('error'):
+            raise
+        record['first_attempt'] = dict(content=content, error=str(error)[:512])
+        if display:
+            print(f'Plan rejected, asking R1 to correct it once / 计划被拒，自动修正一次: {error}', flush=True)
+        repair = (f'Your plan for this instruction was rejected by the executor: {error}\n'
+                  f'Output a corrected plan for the same instruction: {instruction}')
+        return attempt(repair, list(turns)+[(instruction, json.dumps(rejected, separators=(',', ':')),
+                                             dict(status='plan rejected', error=str(error)[:512]))])
 
 
 def activation_robots(plan, settings, run):
@@ -560,7 +763,11 @@ def validate_plan(candidate, settings, targets):
     effective_path=Path(candidate).with_name('task2b-effective-plan.json')
     effective_path.write_text(json.dumps(effective))
     tasks=load_task2b_plan(effective_path,targets,settings['fleet']['localization_robots'])
-    prepare_instruction(settings, tasks)
+    prepared=prepare_instruction(settings, tasks)
+    # Show the operator where a blocked virtual point was moved before confirming.
+    for task in tasks:
+        adjusted=prepared['instruction_tasks'][str(task['target_id'])].get('location_adjusted')
+        if adjusted:task['location_adjusted']=adjusted
     update_path=Path(candidate).with_name('task2b-update.json')
     update_path.write_text(json.dumps(update))
     return tasks
@@ -587,12 +794,10 @@ def submit_round(directory, run, url, settings, targets, *, history=None):
         started = time.monotonic()
         try:
             print('Waiting for R1 / 正在生成任务计划…', flush=True)
-            plan = resolve_plan(url, instruction, targets, settings.get('task2b_target_names', {}),
-                                turns=previous_turns(run), display=True, record=record,
-                                robot_names=settings['fleet']['localization_robots'],
-                                context=fleet_context(run, settings))
-            candidate.write_text(json.dumps(plan, indent=2), encoding='utf-8')
-            tasks = validate_plan(candidate, settings, targets)
+            plan, tasks = plan_instruction(url, instruction, targets, settings.get('task2b_target_names', {}),
+                                           settings, candidate, turns=previous_turns(run), display=True,
+                                           record=record, robot_names=settings['fleet']['localization_robots'],
+                                           context=fleet_context(run, settings))
         except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
             record['error'] = str(error)
             print(f'Plan rejected / 计划未提交: {error}', file=sys.stderr)

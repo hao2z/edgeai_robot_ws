@@ -13,6 +13,10 @@ from edgeai_tasks.rescue_policy import select_goal
 from edgeai_tasks.cooperative_policy import footprint_clear, separated
 from edgeai_tasks.rescue_membership import RescueMembership
 
+# Rejections that depend only on the (fixed) map, not on robot state or time.
+STATIC_MAP_REJECTIONS = ('destination footprint intersects map obstacle or unknown cells',
+                         'all approach footprints intersect map obstacle or unknown cells')
+
 
 class FleetRescueUnits(RescueMembership, ExplorationUnits):
     task_name = 'single_rescue'
@@ -341,7 +345,7 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
             return rejected('outside candidate robot pool')
         if spec.get('operation') == 'navigate':
             if not footprint_clear(self.map, self.pose_values(goal), self.footprint, self.padding):
-                return rejected('destination footprint intersects map obstacle or unknown cells')
+                return rejected(STATIC_MAP_REJECTIONS[0])
             return [goal]
         node = self.children[robot].node
         try:
@@ -356,7 +360,7 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
         clear=[g for g in options if footprint_clear(self.map,self.pose_values(g),self.footprint,self.padding)]
         # Current peer occupancy is transient; Nav2 owns avoidance and yielding.
         # Reserved task destinations are checked separately by the allocator.
-        return clear or rejected('all approach footprints intersect map obstacle or unknown cells')
+        return clear or rejected(STATIC_MAP_REJECTIONS[1])
 
     def resume_updated_rescue(self, robot, entry):
         # A canceled action can become terminal before the owner publishes IDLE.
@@ -421,13 +425,19 @@ class FleetRescueUnits(RescueMembership, ExplorationUnits):
             elif (self.held_assignments or not self.enabled_robots
                   or any(self.timeout_cooling(r,target_id) for r in self.enabled_robots)):
                 self.waiting_since.pop(target_id, None)
-            elif wall - self.waiting_since.setdefault(target_id, wall) >= self.settings['assignment_timeout_s']:
+            else:
                 reasons={r:self.assignment_rejections.get((r,target_id),
                     'pose unavailable' if poses.get(r) is None else
                     'robot not ready' if r not in ready else 'conflicts with another reserved destination')
                     for r in self.robots}
-                self.event('ASSIGNMENT_UNAVAILABLE',target_id=target_id,robots=reasons)
-                self.skip(target_id, 'No feasible available rescue assignment before timeout: '+json.dumps(reasons))
+                # On a frozen map, "every approach footprint hits the map" for
+                # every robot cannot change by waiting; skip without the timeout.
+                static = (self.map is not None and not self.c.get('mapping', {}).get('continuous', False)
+                          and all(reasons[r] in STATIC_MAP_REJECTIONS for r in self.robots))
+                if static or wall - self.waiting_since.setdefault(target_id, wall) >= self.settings['assignment_timeout_s']:
+                    self.event('ASSIGNMENT_UNAVAILABLE',target_id=target_id,robots=reasons,static_map=static)
+                    self.skip(target_id, ('No feasible rescue approach on the fixed map: ' if static else
+                        'No feasible available rescue assignment before timeout: ')+json.dumps(reasons))
 
     def advance_rescues(self):
         self._advance()

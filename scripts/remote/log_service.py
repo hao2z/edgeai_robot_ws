@@ -2,6 +2,7 @@
 import argparse
 import base64
 import hmac
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -14,6 +15,9 @@ from urllib.request import Request, urlopen
 
 CHUNK = 256 * 1024
 SUFFIXES = {'.log', '.jsonl', '.json', '.txt'}
+# A truncated or malformed HTTP reply (e.g. IncompleteRead) is a transport
+# interruption like a refused connection: retry on the next poll.
+TRANSIENT_SYNC_ERRORS = (OSError, ValueError, HTTPException)
 
 
 # Re-export the established Python API for existing operator clients.
@@ -23,7 +27,7 @@ from mission_commands import Commands, Conflict
 def log_path(root, relative):
     root = Path(root).resolve()
     path = (root / relative).resolve()
-    if path == root or not path.is_relative_to(root) or (path.suffix not in SUFFIXES and path.name != 'task2b-ready'):
+    if path == root or not path.is_relative_to(root) or (path.suffix not in SUFFIXES and path.name not in ('task2b-ready','ready')):
         raise ValueError('Invalid log path')
     return path
 
@@ -104,7 +108,7 @@ def server(root, token, host, port, *, inference_url='http://127.0.0.1:18080', c
                     return
                 elif url.path == '/files':
                     result = {'files': sorted(p.relative_to(root).as_posix() for p in root.rglob('*')
-                        if p.is_file() and (p.suffix in SUFFIXES or p.name == 'task2b-ready') and p.resolve().is_relative_to(root)
+                        if p.is_file() and (p.suffix in SUFFIXES or p.name in ('task2b-ready','ready')) and p.resolve().is_relative_to(root)
                         and not p.name.startswith('task2b-request-'))}
                 elif url.path == '/commands':
                     q = parse_qs(url.query)
@@ -235,7 +239,7 @@ def main():
                 if disconnected:
                     print('Log service reconnected', flush=True)
                 disconnected = False
-            except (OSError, ValueError) as error:
+            except TRANSIENT_SYNC_ERRORS as error:
                 if a.once:
                     raise
                 if not disconnected:

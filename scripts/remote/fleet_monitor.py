@@ -1,4 +1,4 @@
-"""Local RViz/commands, logs and browser GUI over direct authenticated services.
+"""Shared fleet RViz, commands and logs for physical and simulated robots.
 
 Closing local monitoring never sends a stop command to the remote simulation.
 """
@@ -7,11 +7,24 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import time
 
 
-def prepare_monitor_rviz(path, *, images=False, costmaps=False):
+def powershell_executable():
+    """Resolve Windows PowerShell even when the ROS environment strips Windows PATH."""
+    executable = shutil.which('powershell.exe')
+    if executable:
+        return executable
+    # WSL exposes the Windows system drive even with appendWindowsPath disabled.
+    executable = Path('/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe')
+    if executable.is_file():
+        return str(executable)
+    raise FileNotFoundError('Windows PowerShell unavailable: cannot open monitor windows')
+
+
+def prepare_monitor_rviz(path, *, images=False, costmaps=False, north_angle=None, physical=False):
     import yaml
     path = Path(path)
     config = yaml.safe_load(path.read_text())
@@ -24,9 +37,26 @@ def prepare_monitor_rviz(path, *, images=False, costmaps=False):
             topic = item.get('Topic', {}).get('Value', '')
             if topic.endswith('/local_costmap/published_footprint'):
                 item['Enabled'] = item['Value'] = True
-            elif ('/camera/' in topic and not images) or ('_costmap/' in topic and not costmaps):
+            if topic.endswith('/published_footprint'):
+                # Robot TF arrives over the network; a 1-deep TF filter queue
+                # drops the footprint whenever TF is slightly late.
+                item['Topic']['Depth'] = max(int(item['Topic'].get('Depth', 1)), 10)
+            if physical and item.get('Class') == 'rviz_default_plugins/RobotModel':
+                # monitor_robot_model.py publishes the body once, latched; a
+                # Volatile subscriber started later never receives it.
+                item['Description Topic']['Durability Policy'] = 'Transient Local'
+                item['Description Topic']['Reliability Policy'] = 'Reliable'
+            elif ('/camera/' in topic and not images) or (
+                    '_costmap/' in topic and not costmaps and not topic.endswith('/local_costmap/published_footprint')):
+                # costmaps=False hides grids only; the robot footprint stays on by default.
                 item['Enabled'] = item['Value'] = False
     displays(config['Visualization Manager']['Displays'])
+    view = config['Visualization Manager'].get('Views', {}).get('Current', {})
+    if north_angle is not None and view.get('Class') == 'rviz_default_plugins/TopDownOrtho':
+        # The map frame follows the primary robot's odometry, which keeps its
+        # heading across sessions when hardware is not restarted. Rotate the
+        # view so that robot's initial heading (arena north) points up.
+        view['Angle'] = float(north_angle)
     path.write_text(yaml.safe_dump(config, sort_keys=False))
 
 
@@ -45,7 +75,7 @@ def open_gui(host, token):
     # Fragment settings are consumed by noVNC, not sent in static HTTP requests.
     url = base+'#'+urlencode({'autoconnect':'true','resize':'scale',
                              'path':'websockify?'+urlencode({'token':token})})
-    subprocess.run(['powershell.exe','-NoProfile','-Command', f"Start-Process '{url}'"],check=True)
+    subprocess.run([powershell_executable(),'-NoProfile','-Command', f"Start-Process '{url}'"],check=True)
     print(f'Remote Gazebo desktop opened at {base}; authenticated WebSocket, no SSH tunnel.',flush=True)
 
 
@@ -55,15 +85,15 @@ def open_activity_window(root, directory, lifetime):
         return subprocess.check_output(['wslpath','-w',str(path.resolve())],text=True).strip()
     (directory/'logs').mkdir(parents=True,exist_ok=True)
     (directory/'logs/events.log').touch(exist_ok=True)
-    subprocess.run(['powershell.exe','-NoProfile','-ExecutionPolicy','Bypass','-File',
+    subprocess.run([powershell_executable(),'-NoProfile','-ExecutionPolicy','Bypass','-File',
         windows(root/'Open-ROS-Monitor.ps1'),'-SessionDirectory',windows(directory/'logs'),
         '-LifetimeFile',windows(lifetime)],check=True)
 
 
-def open_instruction_window(root,directory,lifetime,host,session,port=18999):
+def open_instruction_window(root,directory,lifetime,host,session,port=18989):
     def windows(path):
         return subprocess.check_output(['wslpath','-w',str(path.resolve())],text=True).strip()
-    return subprocess.Popen(['powershell.exe','-NoProfile','-ExecutionPolicy','Bypass','-File',
+    return subprocess.Popen([powershell_executable(),'-NoProfile','-ExecutionPolicy','Bypass','-File',
         windows(root/'scripts/llm/Open-Task2B-Console.ps1'),'-WaitForStage',
         '-SessionDirectory',windows(directory/'logs'),'-SessionName',session,
         '-CommandServiceUrl',f'http://{host}:{port}','-CommandTokenFile',windows(directory/'monitor.key'),
@@ -123,17 +153,21 @@ def main():
             temporary.write_text(json.dumps(record));temporary.replace(a.ready_file)
     def ensure_log_sync(url):
         nonlocal sync_process
+        if sync_process is not None and sync_process.poll() is not None:
+            # Log mirroring is auxiliary: restart it instead of closing RViz.
+            print(f'Log sync exited (code {sync_process.returncode}); restarting', flush=True)
+            children.remove(sync_process)
+            sync_process = None
         if sync_process is not None:return
         try:fcntl.flock(sync_lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:return  # Another local view already owns this session's writer.
         command = ['python3',str(root/'scripts/remote/log_service.py'),'sync','--url',url,
             '--token-file',str(a.directory/'monitor.key'),'--directory',str(a.directory/'logs'),'--interval','2']
-        if a.physical:
-            command += ['--session',info['session']['session']]
+        command += ['--session',info['session']['session']]
         sync_process=start(command)
     try:
         from urllib.request import Request, urlopen
-        log_port = 18989 if a.physical else 18999
+        log_port = 18989
         url = f'http://{a.host}:{log_port}'
         with urlopen(Request(url+'/health',headers={'Authorization':'Bearer '+token}),timeout=20) as response:
             if not json.load(response)['ok']: raise RuntimeError('Remote log service unavailable')
@@ -158,29 +192,60 @@ def main():
         env = dict(os.environ,ROS_DOMAIN_ID='194',RMW_IMPLEMENTATION='rmw_cyclonedds_cpp',
                    ROS_DISTRO=os.environ.get('ROS_DISTRO') or 'jazzy',
                    CYCLONEDDS_URI=REMOTE_CYCLONEDDS_URI,RUST_LOG='warn')
-        config = make_config('local',194,f'tcp/{a.host}:{18988 if a.physical else 18998}',a.directory/'monitor.key')
+        config = make_config('local',194,f'tcp/{a.host}:18988',a.directory/'monitor.key')
         config['plugins']['ros2dds']['ros_automatic_discovery_range'] = 'LOCALHOST'
+        if a.physical:
+            # The monitor-only robot body below must never leave this machine.
+            config['plugins']['ros2dds']['deny'] = {'publishers': ['/tf_static', '/robot[0-9]+/robot_description']}
         filename = a.directory/'local-bridge.json'
         filename.write_text(json.dumps(config)); filename.chmod(0o600)
         binary = Path.home()/'.cache/edgeai-bridge/1.10.2/zenoh-bridge-ros2dds'
         if not binary.exists(): subprocess.run(['bash',str(root/'scripts/remote/install-bridge.sh'),str(binary.parent)],check=True)
         with (a.directory/'local-bridge.log').open('ab') as log:
-            start([str(binary),'-c',str(filename)],env=env,stdout=log,stderr=subprocess.STDOUT)
+            bridge = start([str(binary),'-c',str(filename)],env=env,stdout=log,stderr=subprocess.STDOUT)
         if a.probe:
             result = subprocess.run(['bash',str(root/'scripts/ros/ros-command.sh'),'python3',
-                str(root/'scripts/remote/simulation_probe.py'),'--robots',','.join(info['session']['robots'])],env=env)
+                str(root/'scripts/remote/monitor_probe.py'),'--robots',','.join(info['session']['robots'])],env=env)
             raise SystemExit(result.returncode)
-        prepare_monitor_rviz(a.directory/'remote-monitor.rviz',images=info['session'].get('images',False),
-                             costmaps=info['session'].get('costmaps',False))
-        rviz = start(['bash',str(root/'scripts/remote/simulation_monitor_rviz.sh'),
-                      str(a.directory/'remote-monitor.rviz'),str(not a.physical).lower()],env=env)
+        reference = a.directory/'logs/mission-reference.json'
+        def read_north():
+            try:return json.loads(reference.read_text())['arena_in_map'][2]
+            except (OSError, ValueError, KeyError, IndexError):return None
+        def launch_rviz(north):
+            prepare_monitor_rviz(a.directory/'remote-monitor.rviz',images=info['session'].get('images',False),
+                                 costmaps=info['session'].get('costmaps',False),north_angle=north,
+                                 physical=a.physical)
+            return start(['bash',str(root/'scripts/remote/monitor_rviz.sh'),
+                          str(a.directory/'remote-monitor.rviz'),
+                          str(info['session'].get('use_sim_time',not a.physical)).lower()],env=env)
+        # The reference is written only after SLAM publishes map->odom, which is
+        # usually after the monitor starts. Open RViz now; reopen it once rotated.
+        deadline = time.monotonic()+10
+        while (north_angle := read_north()) is None and time.monotonic()<deadline:
+            ensure_log_sync(url)
+            time.sleep(.5)
+        if north_angle is None:
+            print('Mission reference not available yet; RViz reopens north-up once it arrives.',flush=True)
+        if a.physical:
+            # Physical robots publish no robot_description; show their body locally.
+            with (a.directory/'monitor-robot-model.log').open('ab') as log:
+                start(['bash',str(root/'scripts/ros/ros-command.sh'),'python3',
+                       str(root/'scripts/remote/monitor_robot_model.py'),'--robots',','.join(info['session']['robots'])],
+                      env=env,stdout=log,stderr=subprocess.STDOUT)
+        rviz = launch_rviz(north_angle)
         time.sleep(1)
         if rviz.poll() is not None:raise RuntimeError('RViz exited during startup')
         acknowledge('ready',mode='rviz')
         print('Remote RViz/ROS controls active on local domain 194. Close to detach; remote mission continues.',flush=True)
         while rviz.poll() is None:
             ensure_log_sync(url)
-            if any(c.poll() is not None for c in children[:-1] if c is not console_process): raise RuntimeError('Monitor transport exited; inspect local-bridge.log')
+            if bridge.poll() is not None: raise RuntimeError('Monitor transport exited; inspect local-bridge.log')
+            if north_angle is None and (north_angle := read_north()) is not None:
+                print('Mission reference arrived; reopening RViz north-up.',flush=True)
+                rviz.terminate()
+                try:rviz.wait(timeout=5)
+                except subprocess.TimeoutExpired:rviz.kill();rviz.wait()
+                rviz = launch_rviz(north_angle)
             time.sleep(.5)
     except KeyboardInterrupt: pass
     except Exception as error:

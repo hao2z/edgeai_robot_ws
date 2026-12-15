@@ -2,7 +2,7 @@ param(
     [Parameter(Position=0)][ValidateSet('Deploy','Start','Stop','Status','Connect','Logs')][string]$Action = 'Status',
     [string]$SshHost = 'r1',
     [ValidatePattern('^[A-Za-z0-9.-]+$')][string]$ListenAddress = '130.237.11.123',
-    [ValidateRange(0,232)][int]$Domain = 199,
+    [ValidateRange(0,232)][int]$Domain = 196,
     [ValidateRange(0,232)][int]$LocalDomain = 198,
     [ValidateRange(1024,65535)][int]$BridgePort = 18988,
     [ValidateRange(1024,65535)][int]$LogPort = 18989,
@@ -42,7 +42,7 @@ if ($Action -eq 'Deploy') {
     }
     & scp @options $key "${SshHost}:$remoteHome/run/bridge.key"
     if ($LASTEXITCODE -ne 0) { throw 'Cannot deploy bridge credential.' }
-    $files = @('bridge_config.py','bridge_service.py','log_service.py','probe-routes.json','install-bridge.sh') |
+    $files = @('bridge_config.py','bridge_service.py','probe-routes.json','install-bridge.sh') |
         ForEach-Object { Join-Path $PSScriptRoot "scripts/remote/$_" }
     & scp @options @files "${SshHost}:$remoteHome/scripts/"
     if ($LASTEXITCODE -ne 0) { throw 'Cannot deploy bridge scripts.' }
@@ -62,5 +62,5 @@ if ($Action -eq 'Deploy') {
     if ($LASTEXITCODE -ne 0) { throw 'Remote log synchronization failed.' }
 } else {
     $operation = $Action.ToLowerInvariant()
-    Invoke-Remote "python3 ~/$remoteHome/scripts/bridge_service.py $operation --domain $Domain --host $ListenAddress --bridge-port $BridgePort --log-port $LogPort"
+    Invoke-Remote "python3 ~/$remoteHome/scripts/bridge_service.py $operation --domain $Domain --host $ListenAddress --bridge-port $BridgePort"
 }

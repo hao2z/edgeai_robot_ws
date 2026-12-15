@@ -35,6 +35,36 @@ class WheelVelocityTest(unittest.TestCase):
                 for actual, target in zip(velocity, expected):
                     self.assertAlmostEqual(actual, target, delta=.002)
 
+    def test_static_friction_compensation_moves_wheels_through_motor_deadband(self):
+        def run(static):
+            control = WheelVelocity(Parameters(static_friction_duty=(static, static), integral_limit_duty=.05))
+            factor = control.p.ticks_per_revolution / (2 * math.pi * control.p.wheel_radius_m)
+            velocity, travelled, peak = [0., 0.], [0., 0.], 0.
+            for step in range(121):
+                now = step * .05
+                control.receive_encoders(*(round(x * factor) for x in travelled), now + 1., now)
+                control.receive_command(.05, 0., now)
+                duty = control.step(now)
+                peak = max(peak, *map(abs, duty))
+                for wheel in range(2):
+                    # Breakaway needs 0.16 duty at rest; a moving wheel loses 0.04.
+                    friction = .16 if abs(velocity[wheel]) < .005 else .04
+                    effective = max(0., abs(duty[wheel]) - friction) * math.copysign(1, duty[wheel])
+                    velocity[wheel] += .25 * (effective * .8 - velocity[wheel])
+                    travelled[wheel] += velocity[wheel] * .05
+            return velocity, peak
+        stuck, _ = run(0.)
+        self.assertTrue(all(abs(v) < .005 for v in stuck))
+        moving, peak = run(.1)
+        self.assertTrue(all(abs(v - .05) < .005 for v in moving))
+        # The boost fades once the wheel moves instead of adding a lasting offset.
+        self.assertLess(peak, .25)
+
+    def test_static_friction_is_not_applied_when_stopped(self):
+        control = self.controller(static_friction_duty=(.1, .1))
+        control.receive_command(0., 0., .05)
+        self.assertEqual(control.step(.05), (0., 0.))
+
     def test_command_and_encoder_watchdogs_zero_output_and_integral(self):
         for stale_command in (True, False):
             control = self.controller()

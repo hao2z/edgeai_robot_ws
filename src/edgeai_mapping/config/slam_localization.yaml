@@ -15,6 +15,6 @@ check_min_dist_and_heading_precisely: true
 scan_buffer_size: 5
 scan_buffer_maximum_scan_distance: 2.0
 transform_publish_period: 0.05
-transform_timeout: 0.2
+transform_timeout: 0.4  # 实机 RPLidar ~7 Hz 且时间戳在扫描起点：扫描到达时已旧约 0.14 s，map->odom 需覆盖 2 个周期+处理时间，0.2 会周期性落后于 now。
 restamp_tf: false
 map_update_interval: 1.0  # Bounds lifecycle thread join time. Private grid is lazy.

@@ -1,6 +1,5 @@
-"""SSH/sudo entry for the dedicated container. Does not touch the live coordinator."""
+"""Manage simulated robots; tasks use the same standalone R1 service as hardware."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -30,7 +29,7 @@ def stop_gateways():
         marker.unlink()
 
 
-def start_gateways(address, ports=(18998,18999), reset=True):
+def start_gateways(address, ports=(), reset=True):
     # Docker's existing dedicated container has no published ports. Use the
     # installed TCP forwarder; authentication stays in Zenoh and HTTP, not SSH.
     marker=BASE/'results'/'monitor-gateways.json'
@@ -221,18 +220,28 @@ print(json.dumps(dict(files=len(names),changed=len(changed),build_required=neede
         directory=BASE/'results'/a.session
         if directory.exists():raise RuntimeError('Use a new session name; existing results are preserved')
         directory.mkdir(parents=True)
-        inference_key=BASE.parent/'edgeai-inference'/'api.key'
-        if a.task2b_interactive=='true' and inference_key.is_file():
-            inside('mkdir','-p',ROOT+'/runtime')
-            command('docker','cp',str(inference_key),CONTAINER+':'+ROOT+'/runtime/r1-api.key')
-            inside('chmod','600',ROOT+'/runtime/r1-api.key')
+        # R1-internal access to the existing authenticated supervisor. The
+        # coordinator itself remains the single host-network service.
+        gateway=command('docker','inspect','--format','{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}',CONTAINER,capture=True)
         start_gateways(current['address'])
+        with (BASE/'results'/'monitor-gateway.log').open('ab') as log:
+            relay=subprocess.Popen(['socat',f'TCP-LISTEN:18991,bind={gateway},reuseaddr,fork',
+                'TCP:127.0.0.1:18990'],stdout=log,stderr=log,start_new_session=True)
+        time.sleep(.2)
+        if relay.poll() is not None:raise RuntimeError('Internal coordinator management relay failed')
+        marker=BASE/'results'/'monitor-gateways.json'
+        records=json.loads(marker.read_text())
+        records.append(dict(pid=relay.pid,port=18991,start_ticks=Path(f'/proc/{relay.pid}/stat').read_text().split()[21]))
+        marker.write_text(json.dumps(records))
+        inside('mkdir','-p','/opt/edgeai/control')
+        command('docker','cp',str(BASE.parent/'edgeai-coordinator/run/coordinator.key'),CONTAINER+':/opt/edgeai/control/coordinator.key')
+        inside('chmod','600','/opt/edgeai/control/coordinator.key')
         args=['python3',ROOT+'/scripts/remote/simulation_session.py','run','--session',a.session,'--arena',a.arena,
               '--duration',str(a.duration),'--domain',str(a.domain),'--profile',a.profile,
               '--task2b-interactive',a.task2b_interactive]
         args += ['--images'] if a.images else []
         args += ['--costmaps'] if a.costmaps else []
-        command('docker','exec','-d',CONTAINER,'bash','-c','exec "$@" > /opt/edgeai/results/session-worker.log 2>&1','worker',*args)
+        command('docker','exec','-d','-e',f'EDGEAI_R1_CONTROL_URL=http://{gateway}:18991/control',CONTAINER,'bash','-c','exec "$@" > /opt/edgeai/results/session-worker.log 2>&1','worker',*args)
         deadline=time.monotonic()+20
         while time.monotonic()<deadline:
             info=status()

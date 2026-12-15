@@ -1,11 +1,10 @@
-"""SSH-managed bridge and read-only log service; no robot lifecycle ownership."""
+"""SSH-managed R1 ROS router; the independent coordinator owns HTTP services."""
 import argparse
 import json
 import os
 from pathlib import Path
 import signal
 import subprocess
-import sys
 import time
 from bridge_config import REMOTE_CYCLONEDDS_URI, make_config
 
@@ -25,9 +24,7 @@ def main():
     p.add_argument('--domain', type=int, default=199)
     p.add_argument('--host', default='127.0.0.1')
     p.add_argument('--bridge-port', type=int, default=18988)
-    p.add_argument('--log-port', type=int, default=18989)
     p.add_argument('--routes', type=Path)
-    p.add_argument('--bridge-only', action='store_true', help='Coordinator container owns the HTTP service')
     a = p.parse_args()
     home = a.home.resolve()
     run = home/'run'
@@ -53,14 +50,14 @@ def main():
                 if running(item):
                     os.killpg(item['pid'], signal.SIGKILL)
             pidfile.unlink(missing_ok=True)
-            print('Bridge and log service stopped')
+            print('R1 router stopped')
             return
         if any(running(i) for i in state.values()):
-            if set(state) == ({'bridge'} if a.bridge_only else {'bridge', 'logs'}) and all(running(i) for i in state.values()):
+            if set(state) == {'bridge'} and all(running(i) for i in state.values()):
                 requested = str(a.routes.resolve()) if a.routes else ''
                 if state['bridge'].get('routes', '') != requested or state['bridge'].get('domain') != a.domain:
                     raise RuntimeError('Bridge configuration differs; stop before restarting')
-                print('Bridge and log service already running')
+                print('R1 router already running')
                 return
             raise RuntimeError('Partial service failure; stop before restarting')
         token = run/'bridge.key'
@@ -72,12 +69,7 @@ def main():
         logs.mkdir(exist_ok=True)
         commands = {
             'bridge': [str(home/'bin/zenoh-bridge-ros2dds'), '-c', str(config_path)],
-            'logs': [sys.executable, '-u', str(home/'scripts/log_service.py'), 'serve',
-                     '--directory', str(logs), '--token-file', str(token),
-                     '--host', a.host, '--port', str(a.log_port)],
         }
-        if a.bridge_only:
-            commands.pop('logs')
         environment = dict(os.environ, ROS_DISTRO='jazzy', ROS_DOMAIN_ID=str(a.domain), RUST_LOG=os.environ.get('RUST_LOG', 'warn'),
                            CYCLONEDDS_URI=REMOTE_CYCLONEDDS_URI,
                            ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST')

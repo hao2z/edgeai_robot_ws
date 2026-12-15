@@ -107,7 +107,8 @@ def execute(robot, profile, password, action, controller='official'):
         command = 'python3 -'
         command += ' ' + shlex.quote('status' if action == 'check' else action) + ' ' + shlex.quote(profile['username'])
         command += ' ' + shlex.quote(controller)
-        stdin, stdout, stderr = client.exec_command(command, timeout=120)
+        # Start may prewarm Pixi (<=180 s) and wait for drivers (<=150 s) before replying.
+        stdin, stdout, stderr = client.exec_command(command, timeout=420 if action == 'start' else 120)
         stdin.write(Path(__file__).with_name('hardware_service.py').read_text())
         stdin.channel.shutdown_write()
         output = stdout.read().decode(errors='replace')
@@ -228,6 +229,8 @@ def main():
             detail = result.get('error') or result.get('operation') or ('remote_error' if result.get('stderr') else 'status')
             print(f"[{result['robot']}/{result['name']}] {'OK' if result['ok'] else 'FAIL'} {detail}; "
                   f"missing={','.join(result.get('missing', [])) or '-'}", flush=True)
+            if result.get('prewarm'):
+                print('  pixi prewarm: ' + result['prewarm'], flush=True)
             if result.get('log'):
                 print('  log: ' + result['log'], flush=True)
             if result.get('sensors'):

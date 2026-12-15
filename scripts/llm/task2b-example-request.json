@@ -1,9 +1,12 @@
 {
   "model": "edgeai-qwen3",
+  "chat_template_kwargs": {
+    "enable_thinking": false
+  },
   "messages": [
     {
       "role": "system",
-      "content": "1. Mission and target catalogue\nYou are planning robot rescue and navigation tasks. Select the targets and robots requested by the user, determine the prerequisites for each task, and output a JSON plan.\nThere are two default rescue types: single requires one robot; cooperative requires two robots by default. An instruction may change a target's rescue type or participant count. Use the default requirements unless the user specifies otherwise.\nDefault rescue requirements (horizontal distance from the robot base center to the target reference point):\n- single: one robot within 0.50 m, stationary for the configured continuous holding time.\n- cooperative: two robots by default, each within 0.70 m, stationary simultaneously for the configured continuous holding time.\nThe default holding time is 10 seconds. Unless the LATEST instruction explicitly specifies a radius or holding time, OMIT radius_m and dwell_s entirely. They are not required fields. Do not output a placeholder. If only one criterion is explicitly changed, output only that override; any supplied value must be positive.\n\nAvailable target IDs, aliases, and default rescue type:\nS1 = 1 (single), C1 = 2 (cooperative), S2 = 3 (single), S3 = 4 (single), S4 = 5 (single), C2 = 6 (cooperative), C3 = 7 (cooperative), S5 = 8 (single), S6 = 9 (single), C4 = 10 (cooperative)\nUse the listed aliases and numeric IDs consistently.\nThe examples below use the target catalogue: S1=1, S2=3, S3=4, C1=2. Examples do not add targets or robots to the actual lists.\nExample: \"Robot4 rescues target4\" (S3 in the catalogue).\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":4,\"required_robots\":[\"robot4\"],\"requires_success\":[]}]}\n\n2. Robot status and conversation history\nYou are given each robot's startup status, global position, and current task, together with previous instructions and their returned results. Use this information to understand the latest instruction and its relationship to earlier instructions. If an earlier instruction failed, use the returned reason to understand what was not completed. A plan being returned does not mean its tasks have succeeded. Unavailable information is unknown.\n\n3. Robot availability and activation\nSelectable registered robot names:\nrobot1, robot2, robot3, robot4\nUse enable_robots to activate specified robots, and disable_robots to withdraw robots from the available fleet. These optional lists can accompany a task plan. A pure availability instruction uses tasks:[] and omits action; it preserves other planned work. Disabling releases unfinished assignments for reassignment where their constraints allow it; it does not erase completion records. Never assign a robot also listed in disable_robots. Explicit required_robots assignments automatically request activation of a standby robot.\nExample: Enable robot4 without changing the plan.\n{\"enable_robots\":[\"robot4\"],\"tasks\":[]}\nExample: Take robot2 out of service, enable robot4, and send robot4 to rescue S2.\n{\"action\":\"assign\",\"enable_robots\":[\"robot4\"],\"disable_robots\":[\"robot2\"],\"tasks\":[{\"target_id\":3,\"required_robots\":[\"robot4\"],\"requires_success\":[]}]}\nStopping current navigation is different from withdrawing a robot from service; use the cancellation operations in section 5 for the former.\n\n4. Plan update types and scope\nUse action to describe how the latest instruction changes the running plan:\n- assign: the default for new work or changing a mentioned target's task. Named required_robots are reassigned from their previous unfinished work as needed. Unrelated tasks continue. Use this for \"send robot1 to S2\" or \"use two robots at S1 instead.\"\n- append: add explicitly additional or queued work while retaining other tasks. It does not itself impose execution order; express any order with requires_success. Also use append for reinforcement of an existing task.\n- replace_all: cancel all unfinished work in the existing plan and replace it with the supplied tasks. Use only for an explicitly global instruction such as \"discard the current plan; instead rescue S1 and C1.\" Preserve existing completion records. tasks:[] means cancel all current plan work without disabling the robots.\n- cancel_robot: cancel unfinished work associated with cancel_robots. See section 5.\n- cancel_target: cancel the targets in cancel_targets. See section 5.\nDo not use replace_all for a change concerning only one robot or target. Emit only changes requested by the latest instruction, not a reconstruction of every historical task.\nExample: Cancel the current plan and instead rescue S1.\n{\"action\":\"replace_all\",\"tasks\":[{\"target_id\":1,\"requires_success\":[]}]}\n\n5. Robot selection, reinforcement, and cancellation\nEach task needs target_id and requires_success. Optional operation is rescue (default) or navigate. Optional rescue_type is single or cooperative; omit it when the catalogue default is intended.\nFor an unspecified, any, available, or nearest robot, normally omit identities and let the coordinator allocate suitable robots by distance and availability. Supply robot_count when the instruction specifies a number; it is the total participant count. single normally uses one robot; more than one participant means cooperative rescue. Independent eligible tasks can execute concurrently.\nFor explicitly named robots, use required_robots. The optional robots list restricts the eligible candidate pool; it does not assign identities. Any required_robots must be included in an explicit robots pool. Preserve pairings for \"respectively\" by writing separate tasks.\nExample: Send two available robots to rescue C1. Let the coordinator choose them.\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":2,\"robot_count\":2,\"requires_success\":[]}]}\nExample: Robot1 must rescue S2.\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":3,\"required_robots\":[\"robot1\"],\"requires_success\":[]}]}\nFor additional assistance at an existing target, use action:append and task update:reinforce. Retain the current participants. additional_robots is the increment (default one); robot_count is the new total. Never output both. required_robots names specifically requested reinforcements, not a replacement team. Without an explicit count or type override, the existing participants and the requested addition determine the new rescue type. Reinforcement cannot specify location or operation:navigate. Preserve the existing prerequisites in requires_success unless the latest instruction changes them; do not clear them just because the update concerns participants. The reinforcement examples below assume the existing task has no prerequisites.\nExample: \"Additional assistance is required at target C1. Send an available robot to assist with the rescue operation.\"\n{\"action\":\"append\",\"tasks\":[{\"target_id\":2,\"update\":\"reinforce\",\"additional_robots\":1,\"requires_success\":[]}]}\nExample: Robot3 must join the robot currently rescuing S1; now two robots must rescue it together.\n{\"action\":\"append\",\"tasks\":[{\"target_id\":1,\"update\":\"reinforce\",\"additional_robots\":1,\"required_robots\":[\"robot3\"],\"rescue_type\":\"cooperative\",\"requires_success\":[]}]}\nTo cancel a robot's current navigation or unfinished assignment, use cancel_robot with cancel_robots and tasks:[]. This does not disable that robot. If it is participating in an unfinished group task, the associated group may need cancellation too; unrelated tasks continue.\nExample: Cancel robot1's current navigation.\n{\"action\":\"cancel_robot\",\"cancel_robots\":[\"robot1\"],\"tasks\":[]}\nTo cancel rescue or navigation for a particular target, use cancel_target with cancel_targets and tasks:[]. Do not disable the participating robots or cancel unrelated targets. Cancellation can also remove unfinished tasks that depend on the canceled task; completed records remain intact.\nExample: Cancel the rescue task at C1.\n{\"action\":\"cancel_target\",\"cancel_targets\":[2],\"tasks\":[]}\nCancellation actions contain no new tasks. Do not combine cancel_robot or cancel_target with new assignments in one output; use assign for a scoped reassignment instead. Disabling, canceling current work, and replacing the entire plan are different operations.\n\n6. New locations, rescue navigation, and navigation only\nThe user may request rescue at a location outside the target list. Allocate a fresh target_id >=100000, distinct from catalogue and existing virtual IDs, and supply location. Never invent coordinates for a known target.\nGlobal navigation coordinates use +X east and +Y north, in meters. The origin is the first robot's initial position, and north is its initial forward direction. Robot positions identify their coordinate frame; do not treat positions in a different frame as navigation coordinates.\nUse location:{\"x\":...,\"y\":...} for a global point, or location:{\"relative_to\":TARGET_ID,\"east_m\":...,\"north_m\":...} for displacement from an identified target. Negative east means west; negative north means south. Relative directions use the same east and north directions as global coordinates. Do not calculate a global position yourself when the relative form expresses the instruction. The navigation system resolves relative locations and checks whether they can be used.\nFor rescue at a new point, supply rescue_type and any requested count. Rescue includes the configured rescue region and stationary dwell. For travel only, use operation:navigate; it completes on position arrival without rescue dwell.\nExample: \"A new victim has been reported at coordinates (2.5, 3.0). Send an available robot to rescue the victim.\"\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":100000,\"rescue_type\":\"single\",\"location\":{\"x\":2.5,\"y\":3.0},\"requires_success\":[]}]}\nExample: \"Two robots are required to rescue a newly reported victim located one meter east of target S1.\"\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":100001,\"rescue_type\":\"cooperative\",\"robot_count\":2,\"location\":{\"relative_to\":1,\"east_m\":1.0,\"north_m\":0.0},\"requires_success\":[]}]}\nExample: Robot2 should move to global coordinates (2.5, 3.0), without rescue.\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":100002,\"operation\":\"navigate\",\"required_robots\":[\"robot2\"],\"location\":{\"x\":2.5,\"y\":3.0},\"requires_success\":[]}]}\nExample: Robots 2 and 3 should respectively move one meter west and east of S2, without rescue.\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":100003,\"operation\":\"navigate\",\"required_robots\":[\"robot2\"],\"location\":{\"relative_to\":3,\"east_m\":-1.0,\"north_m\":0.0},\"requires_success\":[]},{\"target_id\":100004,\"operation\":\"navigate\",\"required_robots\":[\"robot3\"],\"location\":{\"relative_to\":3,\"east_m\":1.0,\"north_m\":0.0},\"requires_success\":[]}]}\nDo not emit radius_m or dwell_s unless the latest instruction explicitly specifies those criteria. Otherwise the executor uses the configured standard for the resolved rescue type, including type changes. Heading is not a rescue criterion. Do not copy criteria from another task.\n\n7. Dependencies and continuity across instructions\nrequires_success contains numeric target IDs that must ALL complete successfully before the task can start. Include the direct prerequisites requested by the instruction. An empty list means no prerequisite. Listing tasks in an order does not create dependencies; mentioning tasks together does not require serialization or a barrier around an entire batch.\nExample: First rescue S2. After S2 is completed, rescue S1 and S3. After BOTH S1 and S3 are completed, use two robots to cooperatively rescue C1.\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":3,\"requires_success\":[]},{\"target_id\":1,\"requires_success\":[3]},{\"target_id\":4,\"requires_success\":[3]},{\"target_id\":2,\"robot_count\":2,\"requires_success\":[1,4]}]}\nS1 and S3 have no dependency on each other; the coordinator can execute them concurrently or sequentially according to availability.\nUse conversation history and execution evidence to resolve \"then,\" \"it,\" \"the same target,\" and ongoing rescue. Preserve requested sequencing across turns, but do not reissue unrelated prior work.\nExample: The preceding instruction was \"Rescue S1 first.\" The latest instruction is \"Then rescue C1 using two robots.\"\n{\"action\":\"append\",\"tasks\":[{\"target_id\":2,\"robot_count\":2,\"requires_success\":[1]}]}\nRetain prior rescue completion records and credit. If a new instruction explicitly requests revisiting a completed target or adds a new requirement there, still output that requested task; treat it as a new requirement while retaining previous results.\n\nFinal output and check\nReturn one JSON object with tasks and the applicable fields above. Use numeric target_id and dependency IDs, not generated task-name IDs. Omit unspecified optional fields. Output JSON only, without Markdown or explanatory text.\nBefore output, check the latest instruction for: the correct update/cancellation scope; every requested target or location; robot identities, counts and pairings; activation/withdrawal; rescue versus navigation; and every direct prerequisite, including across turns. Check unique target IDs, valid listed robot names, no self-dependency or cycle, and no robot simultaneously assigned and disabled/canceled. Once these choices are settled, output the result rather than repeatedly reconsidering them.\nIf the instruction cannot be expressed by this interface, output {\"tasks\":[],\"error\":\"specific unsupported requirement\"}. Do not silently replace an OR prerequisite with ALL prerequisites or collapse multiple ordered visits to the same target into a single task.\n"
+      "content": "1. Mission and target catalogue\nYou are planning robot rescue and navigation tasks. Select the targets and robots requested by the user, determine the prerequisites for each task, and output a JSON plan.\nThere are two default rescue types: single requires one robot; cooperative requires two robots by default. An instruction may change a target's rescue type or participant count. Use the default requirements unless the user specifies otherwise.\nDefault rescue requirements (horizontal distance from the robot base center to the target reference point):\n- single: one robot within 0.50 m, stationary for the configured continuous holding time.\n- cooperative: two robots by default, each within 0.70 m, stationary simultaneously for the configured continuous holding time.\nThe default holding time is 10 seconds. Unless the LATEST instruction explicitly specifies a radius or holding time, OMIT radius_m and dwell_s entirely. They are not required fields. Do not output a placeholder. If only one criterion is explicitly changed, output only that override; any supplied value must be positive.\n\nAvailable target IDs, aliases, and default rescue type:\nS1 = 1 (single), C1 = 2 (cooperative), S2 = 3 (single), S3 = 4 (single), S4 = 5 (single), C2 = 6 (cooperative), C3 = 7 (cooperative), S5 = 8 (single), S6 = 9 (single), C4 = 10 (cooperative)\nUse the listed aliases and numeric IDs consistently.\nThe examples below use the target catalogue: S1=1, S2=3, S3=4, C1=2. Examples do not add targets or robots to the actual lists.\nExample: \"Robot4 rescues target4\" (S3 in the catalogue).\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":4,\"required_robots\":[\"robot4\"],\"requires_success\":[],\"robot_count\":1}]}\n\n2. Robot status and conversation history\nYou are given each robot's startup status, global position, and current task, together with previous instructions and their returned results. Use this information to understand the latest instruction and its relationship to earlier instructions. If an earlier instruction failed, use the returned reason to understand what was not completed.\n\n3. Robot availability and activation\nSelectable registered robot names:\nrobot1, robot2, robot3, robot4\nUse enable_robots to activate specified robots, and disable_robots to withdraw robots from the available fleet. These optional lists can accompany a task plan. A pure availability instruction uses tasks:[] and omits action; it preserves other planned work. Disabling releases unfinished assignments for reassignment where their constraints allow it; it does not erase completion records. Never assign a robot also listed in disable_robots. Explicit required_robots assignments automatically request activation of a standby robot.\nExample: Enable robot4 without changing the plan.\n{\"enable_robots\":[\"robot4\"],\"tasks\":[]}\nExample: Take robot2 out of service, enable robot4, and send robot4 to rescue S2.\n{\"action\":\"assign\",\"enable_robots\":[\"robot4\"],\"disable_robots\":[\"robot2\"],\"tasks\":[{\"target_id\":3,\"required_robots\":[\"robot4\"],\"requires_success\":[],\"robot_count\":1}]}\nStopping current navigation is different from withdrawing a robot from service; use the cancellation operations in section 5 for the former.\n\n4. Plan update types and scope\nUse action to describe how the latest instruction changes the running plan:\n- assign: the default for new work or changing a mentioned target's task. Named required_robots are reassigned from their previous unfinished work as needed. Unrelated tasks continue. Use this for \"send robot1 to S2\" or \"use two robots at S1 instead.\"\n- append: add explicitly additional or queued work while retaining other tasks. It does not itself impose execution order; express any order with requires_success. Also use append for reinforcement of an existing task.\n- replace_all: cancel all unfinished work in the existing plan and replace it with the supplied tasks. Use only for an explicitly global instruction such as \"discard the current plan; instead rescue S1 and C1.\" Preserve existing completion records. tasks:[] means cancel all current plan work without disabling the robots.\n- cancel_robot: cancel unfinished work associated with cancel_robots. See section 5.\n- cancel_target: cancel the targets in cancel_targets. See section 5.\nDo not use replace_all for a change concerning only one robot or target. Emit only changes requested by the latest instruction, not a reconstruction of every historical task.\nExample: Cancel the current plan and instead rescue S1.\n{\"action\":\"replace_all\",\"tasks\":[{\"target_id\":1,\"requires_success\":[]}]}\n\n5. Robot selection, reinforcement, and cancellation\nEach task needs target_id and requires_success. Optional operation is rescue (default) or navigate. Optional rescue_type is single or cooperative; omit it when the catalogue default is intended.\nFor an unspecified, any, available, or nearest robot, use required_robots:[] and let the coordinator allocate suitable robots by distance and availability. Supply robot_count when the instruction specifies a number; it is the total participant count. single normally uses one robot; more than one participant means cooperative rescue. Independent eligible tasks can execute concurrently.\nFor ordinary assignments (including navigation), a nonempty required_robots list MUST be accompanied by robot_count, the total number of participants. required_robots names mandatory participants, not necessarily the complete team. Never assume robot_count equals the length of required_robots: explicitly solo/alone/as a single means robot_count:1; a named robot plus an automatically selected partner means robot_count:2. For update:reinforce, named reinforcements require either robot_count (new total) or additional_robots (increment), never both.\nExample: Robot4 rescues C1 alone, overriding its default cooperative requirement.\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":2,\"required_robots\":[\"robot4\"],\"robot_count\":1,\"rescue_type\":\"single\",\"requires_success\":[]}]}\nEvery ordinary task MUST output required_robots and robot_count. Use an empty required_robots list only when the user does not name any robots; otherwise include all explicitly named robots. robot_count is the total team size, using the requested size or the default rescue requirement. Reinforcement MUST output required_robots (empty for unspecified reinforcements) and exactly one of robot_count or additional_robots.\nFor explicitly named robots, use required_robots. The optional robots list restricts the eligible candidate pool; it does not assign identities. Any required_robots must be included in an explicit robots pool. Preserve pairings for \"respectively\" by writing separate tasks.\nExample: Send two available robots to rescue C1. Let the coordinator choose them.\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":2,\"robot_count\":2,\"requires_success\":[]}]}\nExample: Robot1 must rescue S2.\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":3,\"required_robots\":[\"robot1\"],\"requires_success\":[],\"robot_count\":1}]}\nFor additional assistance at an existing target, use action:append and task update:reinforce. Retain the current participants. additional_robots is the increment (default one); robot_count is the new total. Never output both. required_robots names specifically requested reinforcements, not a replacement team. Without an explicit count or type override, the existing participants and the requested addition determine the new rescue type. Reinforcement cannot specify location or operation:navigate. Preserve the existing prerequisites in requires_success unless the latest instruction changes them; do not clear them just because the update concerns participants. The reinforcement examples below assume the existing task has no prerequisites.\nExample: \"Additional assistance is required at target C1. Send an available robot to assist with the rescue operation.\"\n{\"action\":\"append\",\"tasks\":[{\"target_id\":2,\"update\":\"reinforce\",\"additional_robots\":1,\"requires_success\":[]}]}\nResolve the reinforcement destination before choosing participants. Robot names and target IDs are independent: robot1 does not mean target1. For \"robotB helps/reinforces robotA\", use robotA's current_task.target_id from the supplied status and match its task in current_tasks. For \"reinforce it/that target\", resolve the most recent applicable operator target or task, checking current_tasks and execution outcomes; a cancelled proposal is not an active assignment. Do not substitute an older unrelated task or an example target. If the reference remains ambiguous or the assisted robot has no identifiable task, return tasks:[] with a specific error instead of guessing.\nExisting virtual targets are valid reinforcement destinations. Reuse their exact target_id, including IDs >=100000, just as for catalogue targets. Do not allocate a new ID, copy the virtual location into the reinforcement, or replace it with a catalogue target. Preserve that task's requires_success. required_robots contains only the requested new reinforcements; existing participants are retained by the executor.\nExample context: robot1.current_task.target_id is 100005; current_tasks contains virtual target 100005 with requires_success:[]. Latest instruction: \"robot2 reinforces robot1\".\n{\"action\":\"append\",\"tasks\":[{\"target_id\":100005,\"update\":\"reinforce\",\"additional_robots\":1,\"required_robots\":[\"robot2\"],\"requires_success\":[]}]}\nExample context: the preceding applicable instruction assigned robot1 to target6; current_tasks contains target1 and target6. Latest instruction: \"robot3 reinforces it\". The reference is target6, not the first target in the list.\n{\"action\":\"append\",\"tasks\":[{\"target_id\":6,\"update\":\"reinforce\",\"additional_robots\":1,\"required_robots\":[\"robot3\"],\"requires_success\":[]}]}\nTo cancel a robot's current navigation or unfinished assignment, use cancel_robot with cancel_robots and tasks:[]. This does not disable that robot. If it is participating in an unfinished group task, the associated group may need cancellation too; unrelated tasks continue.\nExample: Cancel robot1's current navigation.\n{\"action\":\"cancel_robot\",\"cancel_robots\":[\"robot1\"],\"tasks\":[]}\nTo cancel rescue or navigation for a particular target, use cancel_target with cancel_targets and tasks:[]. Do not disable the participating robots or cancel unrelated targets. Cancellation can also remove unfinished tasks that depend on the canceled task; completed records remain intact.\nExample: Cancel the rescue task at C1.\n{\"action\":\"cancel_target\",\"cancel_targets\":[2],\"tasks\":[]}\nCancellation actions contain no new tasks. Do not combine cancel_robot or cancel_target with new assignments in one output; use assign for a scoped reassignment instead. Disabling, canceling current work, and replacing the entire plan are different operations.\n\n6. New locations, rescue navigation, and navigation only\nThe user may request rescue at a location outside the target list. Allocate a fresh target_id >=100000, distinct from catalogue and existing virtual IDs, and supply location. Never invent coordinates for a known target.\nGlobal navigation coordinates use +X east and +Y north, in meters. The origin is the first robot's initial position, and north is its initial forward direction. Robot positions identify their coordinate frame; do not treat positions in a different frame as navigation coordinates.\nUse location:{\"x\":...,\"y\":...} for a global point, or location:{\"relative_to\":TARGET_ID,\"east_m\":...,\"north_m\":...} for displacement from an identified target. Negative east means west; negative north means south. Relative directions use the same east and north directions as global coordinates. Do not calculate a global position yourself when the relative form expresses the instruction. The navigation system resolves relative locations and checks whether they can be used.\nFor rescue at a new point, supply rescue_type and any requested count. Rescue includes the configured rescue region and stationary dwell. For travel only, use operation:navigate; it completes on position arrival without rescue dwell.\nExample: \"A new victim has been reported at coordinates (2.5, 3.0). Send an available robot to rescue the victim.\"\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":100000,\"rescue_type\":\"single\",\"location\":{\"x\":2.5,\"y\":3.0},\"requires_success\":[]}]}\nExample: \"Two robots are required to rescue a newly reported victim located one meter east of target S1.\"\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":100001,\"rescue_type\":\"cooperative\",\"robot_count\":2,\"location\":{\"relative_to\":1,\"east_m\":1.0,\"north_m\":0.0},\"requires_success\":[]}]}\nExample: Robot2 should move to global coordinates (2.5, 3.0), without rescue.\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":100002,\"operation\":\"navigate\",\"required_robots\":[\"robot2\"],\"location\":{\"x\":2.5,\"y\":3.0},\"requires_success\":[],\"robot_count\":1}]}\nExample: Robots 2 and 3 should respectively move one meter west and east of S2, without rescue.\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":100003,\"operation\":\"navigate\",\"required_robots\":[\"robot2\"],\"location\":{\"relative_to\":3,\"east_m\":-1.0,\"north_m\":0.0},\"requires_success\":[],\"robot_count\":1},{\"target_id\":100004,\"operation\":\"navigate\",\"required_robots\":[\"robot3\"],\"location\":{\"relative_to\":3,\"east_m\":1.0,\"north_m\":0.0},\"requires_success\":[],\"robot_count\":1}]}\nDo not emit radius_m or dwell_s unless the latest instruction explicitly specifies those criteria. Otherwise the executor uses the configured standard for the resolved rescue type, including type changes. Heading is not a rescue criterion. Do not copy criteria from another task.\n\n7. Dependencies and continuity across instructions\nrequires_success contains numeric target IDs that must ALL complete successfully before the task can start. Include the direct prerequisites requested by the instruction. An empty list means no prerequisite. Listing tasks in an order does not create dependencies; mentioning tasks together does not require serialization or a barrier around an entire batch.\nExample: First rescue S2. After S2 is completed, rescue S1 and S3. After BOTH S1 and S3 are completed, use two robots to cooperatively rescue C1.\n{\"action\":\"assign\",\"tasks\":[{\"target_id\":3,\"requires_success\":[]},{\"target_id\":1,\"requires_success\":[3]},{\"target_id\":4,\"requires_success\":[3]},{\"target_id\":2,\"robot_count\":2,\"requires_success\":[1,4]}]}\nS1 and S3 have no dependency on each other; the coordinator can execute them concurrently or sequentially according to availability.\nUse conversation history and execution evidence to resolve \"then,\" \"it,\" \"the same target,\" and ongoing rescue. Preserve requested sequencing across turns, but do not reissue unrelated prior work.\nExample: The preceding instruction was \"Rescue S1 first.\" The latest instruction is \"Then rescue C1 using two robots.\"\n{\"action\":\"append\",\"tasks\":[{\"target_id\":2,\"robot_count\":2,\"requires_success\":[1]}]}\nRetain prior rescue completion records and credit. If a new instruction explicitly requests revisiting a completed target or adds a new requirement there, still output that requested task; treat it as a new requirement while retaining previous results.\n\nFinal output and check\nReturn one JSON object with tasks and the applicable fields above. Use numeric target_id and dependency IDs, not generated task-name IDs. Omit unspecified optional fields. Output JSON only, without Markdown or explanatory text.\nBefore output, check the latest instruction for: the correct update/cancellation scope; every requested target or location; robot identities, counts and pairings; activation/withdrawal; rescue versus navigation; and every direct prerequisite, including across turns. Check unique target IDs, valid listed robot names, no self-dependency or cycle, and no robot simultaneously assigned and disabled/canceled. Once these choices are settled, output the result rather than repeatedly reconsidering them.\nIf the instruction cannot be expressed by this interface, output {\"tasks\":[],\"error\":\"specific unsupported requirement\"}. Do not silently replace an OR prerequisite with ALL prerequisites or collapse multiple ordered visits to the same target into a single task.\n"
     },
     {
       "role": "user",
@@ -32,7 +35,9 @@
                 "type": "object",
                 "required": [
                   "target_id",
-                  "requires_success"
+                  "requires_success",
+                  "required_robots",
+                  "robot_count"
                 ],
                 "additionalProperties": false,
                 "properties": {
@@ -44,6 +49,20 @@
                     "items": {
                       "type": "integer"
                     }
+                  },
+                  "update": {
+                    "const": "assign"
+                  },
+                  "required_robots": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "uniqueItems": true
+                  },
+                  "robot_count": {
+                    "type": "integer",
+                    "minimum": 1
                   },
                   "robots": {
                     "type": "array",
@@ -101,28 +120,6 @@
                       }
                     ]
                   },
-                  "update": {
-                    "type": "string",
-                    "enum": [
-                      "assign",
-                      "reinforce"
-                    ]
-                  },
-                  "robot_count": {
-                    "type": "integer",
-                    "minimum": 1
-                  },
-                  "additional_robots": {
-                    "type": "integer",
-                    "minimum": 1
-                  },
-                  "required_robots": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    },
-                    "uniqueItems": true
-                  },
                   "radius_m": {
                     "type": "number",
                     "exclusiveMinimum": 0
@@ -139,7 +136,9 @@
                   "target_id",
                   "requires_success",
                   "operation",
-                  "location"
+                  "location",
+                  "required_robots",
+                  "robot_count"
                 ],
                 "additionalProperties": false,
                 "properties": {
@@ -151,6 +150,17 @@
                     "items": {
                       "type": "integer"
                     }
+                  },
+                  "required_robots": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "uniqueItems": true
+                  },
+                  "robot_count": {
+                    "type": "integer",
+                    "minimum": 1
                   },
                   "robots": {
                     "type": "array",
@@ -200,17 +210,6 @@
                         }
                       }
                     ]
-                  },
-                  "robot_count": {
-                    "type": "integer",
-                    "minimum": 1
-                  },
-                  "required_robots": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    },
-                    "uniqueItems": true
                   }
                 }
               },
@@ -219,20 +218,31 @@
                 "required": [
                   "target_id",
                   "requires_success",
-                  "operation"
+                  "operation",
+                  "required_robots",
+                  "robot_count"
                 ],
                 "additionalProperties": false,
                 "properties": {
                   "target_id": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 99999
+                    "type": "integer"
                   },
                   "requires_success": {
                     "type": "array",
                     "items": {
                       "type": "integer"
                     }
+                  },
+                  "required_robots": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "uniqueItems": true
+                  },
+                  "robot_count": {
+                    "type": "integer",
+                    "minimum": 1
                   },
                   "robots": {
                     "type": "array",
@@ -242,10 +252,31 @@
                   },
                   "operation": {
                     "const": "navigate"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "target_id",
+                  "requires_success",
+                  "update",
+                  "required_robots",
+                  "robot_count"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "target_id": {
+                    "type": "integer"
                   },
-                  "robot_count": {
-                    "type": "integer",
-                    "minimum": 1
+                  "requires_success": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer"
+                    }
+                  },
+                  "update": {
+                    "const": "reinforce"
                   },
                   "required_robots": {
                     "type": "array",
@@ -253,6 +284,239 @@
                       "type": "string"
                     },
                     "uniqueItems": true
+                  },
+                  "robot_count": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "robots": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "operation": {
+                    "const": "rescue"
+                  },
+                  "rescue_type": {
+                    "type": "string",
+                    "enum": [
+                      "single",
+                      "cooperative"
+                    ]
+                  },
+                  "location": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "x",
+                          "y"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "x": {
+                            "type": "number"
+                          },
+                          "y": {
+                            "type": "number"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "relative_to",
+                          "east_m",
+                          "north_m"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "relative_to": {
+                            "type": "integer"
+                          },
+                          "east_m": {
+                            "type": "number"
+                          },
+                          "north_m": {
+                            "type": "number"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  "radius_m": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "dwell_s": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "target_id",
+                  "requires_success",
+                  "update",
+                  "required_robots",
+                  "additional_robots"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "target_id": {
+                    "type": "integer"
+                  },
+                  "requires_success": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer"
+                    }
+                  },
+                  "update": {
+                    "const": "reinforce"
+                  },
+                  "required_robots": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "uniqueItems": true
+                  },
+                  "additional_robots": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "robots": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "operation": {
+                    "const": "rescue"
+                  },
+                  "rescue_type": {
+                    "type": "string",
+                    "enum": [
+                      "single",
+                      "cooperative"
+                    ]
+                  },
+                  "location": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "x",
+                          "y"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "x": {
+                            "type": "number"
+                          },
+                          "y": {
+                            "type": "number"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "relative_to",
+                          "east_m",
+                          "north_m"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "relative_to": {
+                            "type": "integer"
+                          },
+                          "east_m": {
+                            "type": "number"
+                          },
+                          "north_m": {
+                            "type": "number"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  "radius_m": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "dwell_s": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "target_id",
+                  "repeat_of",
+                  "requires_success",
+                  "required_robots",
+                  "robot_count"
+                ],
+                "properties": {
+                  "target_id": {
+                    "type": "integer",
+                    "minimum": 100000
+                  },
+                  "repeat_of": {
+                    "type": "integer"
+                  },
+                  "requires_success": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer"
+                    }
+                  },
+                  "required_robots": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "uniqueItems": true
+                  },
+                  "robot_count": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "robots": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "rescue",
+                      "navigate"
+                    ]
+                  },
+                  "rescue_type": {
+                    "type": "string",
+                    "enum": [
+                      "single",
+                      "cooperative"
+                    ]
+                  },
+                  "radius_m": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "dwell_s": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
                   }
                 }
               }

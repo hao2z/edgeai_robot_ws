@@ -10,7 +10,7 @@ max_angle: 0.60
 unchecked_distance: 0.10
 unchecked_angle: 0.35
 # 普通平移（含自行退让）使用原生BackUp/DriveOnHeading检查。
-ordinary_linear_speed: 0.06
+ordinary_linear_speed: 0.08
 ordinary_translation_time_allowance: 4.0
 # 普通平移持续无位移时提前切换下一候选，仍保留同方向其他幅度；使用ROS时间。
 no_progress_timeout_s: 1.5
@@ -18,8 +18,9 @@ no_progress_distance_m: 0.005
 # 实际移动达到此距离后，同一动作可在新位置重新尝试。
 retry_progress_m: 0.03
 # occupied与unchecked平移分别调速，共用平移时限；所有恢复旋转共用旋转时限。
-occupied_linear_speed: 0.03
-unchecked_linear_speed: 0.03
+# 实车电机死区约0.05 m/s，恢复平移速度需高于此值，否则指令在发但车不动。
+occupied_linear_speed: 0.08
+unchecked_linear_speed: 0.08
 translation_time_allowance: 10.0
 rotation_time_allowance: 6.0
 

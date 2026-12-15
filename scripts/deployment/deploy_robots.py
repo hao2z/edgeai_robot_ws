@@ -32,8 +32,26 @@ def archive_sources(destination):
                 info.uid = info.gid = info.mtime = 0
                 info.uname = info.gname = ''
                 with (ROOT / path).open('rb') as source:
+                    # Windows checkouts carry no exec bit; ROS launch needs it for installed scripts.
+                    info.mode = 0o755 if source.read(2) == b'#!' else 0o644
+                    source.seek(0)
                     archive.addfile(info, source)
     return hashlib.sha256(destination.read_bytes()).hexdigest()
+
+
+# Sources a running hardware stack depends on: the closed-loop wheel driver,
+# its ROS wrapper and the Pixi environment. Only these force a hardware restart.
+HARDWARE_SOURCES = ('src/edgeai_hardware/', 'scripts/ros/ros-command.sh', 'pixi.toml', 'pixi.lock',
+                    'edgeai.sh', 'docs/competition/Robot testing materias updated/locks/')
+
+
+def hardware_digest(archive):
+    digest = hashlib.sha256()
+    with tarfile.open(archive) as sources:
+        for member in sorted(sources.getmembers(), key=lambda entry: entry.name):
+            if member.name.startswith(HARDWARE_SOURCES):
+                digest.update(member.name.encode() + b'\0' + sources.extractfile(member).read() + b'\0')
+    return digest.hexdigest()
 
 
 START = Path(__file__).with_name('source_sync.py').read_text() + r'''
@@ -43,8 +61,8 @@ root.mkdir(parents=True,exist_ok=True)
 with (root/'deploy.lock').open('a') as lock:
  fcntl.flock(lock,fcntl.LOCK_EX)
  state=root/'deploy-state.json'
- if state.exists():
-  old=json.loads(state.read_text())
+ old=json.loads(state.read_text()) if state.exists() else {}
+ if old:
   if old.get('phase')=='building':
    try:
     process=pathlib.Path('/proc',str(old['pid']))
@@ -56,11 +74,23 @@ with (root/'deploy.lock').open('a') as lock:
  import hashlib
  if hashlib.sha256(archive.read_bytes()).hexdigest()!=sys.argv[1]: raise RuntimeError('Source archive checksum mismatch')
  project=root/'project';project.mkdir(exist_ok=True)
- sync_archive(archive,project)
+ built=old.get('phase')=='ready' and old.get('exit_code',0)==0 and (root/'env.sh').is_file()
+ changes=sync_archive(archive,project)
+ if built and not requires_build(changes):
+  # Symlinked install: edited configs/Python are live without colcon. Keep the
+  # verified build and only record the new source version.
+  record=dict(old,phase='ready',source_sha256=sys.argv[1],build='skipped',finished_at=time.time(),
+              changed=changes['changed'][:50],
+              hardware_sha256=sys.argv[2] if len(sys.argv)>2 else old.get('hardware_sha256'))
+  temporary=state.with_suffix('.tmp');temporary.write_text(json.dumps(record));temporary.replace(state)
+  with (root/'deploy.log').open('a') as log:
+   log.write('Build skipped: %d build-free file(s) changed\n'%len(changes['changed']))
+  print(json.dumps(record));sys.exit(0)
  command=['/bin/bash',str(project/'scripts/deployment/deploy-worker.sh'),sys.argv[1]]
  with (root/'deploy.log').open('ab') as log:
   process=subprocess.Popen(command,cwd=project,stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
- record={'phase':'building','pid':process.pid,'source_sha256':sys.argv[1],'started_at':time.time()}
+ record={'phase':'building','pid':process.pid,'source_sha256':sys.argv[1],'started_at':time.time(),
+         'hardware_sha256':sys.argv[2] if len(sys.argv)>2 else None}
  state.write_text(json.dumps(record))
  print(json.dumps(record))
 '''
@@ -72,7 +102,7 @@ state=json.loads((root/'deploy-state.json').read_text())
 log=root/'deploy.log'
 if log.exists():
  lines=log.read_text(errors='replace').splitlines()
- state['progress']=next((line for line in reversed(lines) if line.startswith(('Starting >>>','Finished <<<','Failed <<<','Summary:','ROBOT_BUILD_IMPORTS_OK'))), 'Preparing dependencies')
+ state['progress']=next((line for line in reversed(lines) if line.startswith(('Starting >>>','Finished <<<','Failed <<<','Summary:','ROBOT_BUILD_IMPORTS_OK','ROBOT_VERIFY_OK','ROBOT_VERIFY_FAILED'))), 'Preparing dependencies')
  state['log_updated_s_ago']=round(time.time()-log.stat().st_mtime,1)
 if state.get('phase')=='building':
  process=pathlib.Path('/proc',str(state['pid']))
@@ -108,7 +138,8 @@ def operate(robot, profile, password, action, archive, digest):
             sftp.put(str(archive), home + '/team_code/TeamPlaceHolder/source.tar.gz')
             sftp.close()
             step = 'start_build'
-            stdin, stdout, stderr = client.exec_command('python3 - ' + shlex.quote(digest), timeout=30)
+            command = 'python3 - ' + shlex.quote(digest) + ' ' + shlex.quote(hardware_digest(archive))
+            stdin, stdout, stderr = client.exec_command(command, timeout=30)
             stdin.write(START)
             stdin.channel.shutdown_write()
         else:
@@ -174,7 +205,12 @@ def deploy_and_wait(robot, profile, password, archive, digest, controller='close
         remember_host_keys(existing)
         if not existing['ok']:
             return existing
-        if existing.get('processes'):
+        # Hardware started from an earlier version keeps running when the sources
+        # it depends on are unchanged (e.g. only arena or navigation config).
+        kept = state.get('hardware_sha256')
+        if kept and existing.get('processes') and kept == hardware_digest(archive):
+            print(f'[{robot}] hardware sources unchanged; keeping the running hardware stack', flush=True)
+        elif existing.get('processes'):
             stopped = execute(robot, profile, password, 'stop', controller)
             remember_host_keys(stopped)
             if not stopped['ok']:

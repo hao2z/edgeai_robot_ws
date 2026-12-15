@@ -263,7 +263,7 @@ R1运行顶层协调器、任务执行器和探索/搜寻/救援分配，本地�
 
 本机仍运行Gazebo、RViz和原有实时日志终端。本轮全部本地记录及远端可导出的 `.log/.json/.jsonl/.txt` 记录集中在 `tests/results/runs/<session>/`；远端原始副本位于其中的 `edge/<session>/`，任务日志同步到原来的显示入口。`edge-session.log` 记录启停和同步异常，`edge-start.log` 记录远端引导错误，`bridge.log` 记录本地桥接异常。同步按字节续传，断线会提示并重连。凭据、SLAM原始图和原始传感器数据不随日志导出。
 
-Task 2B 的交互、推理和审计操作见 [R1 Task 2B 指南](r1-task2b.md)。`-CoordinatorHost local` 可用于本机开发对照。
+Task 2B 的交互、推理和审计操作见 [R1 Task 2B 指南](r1-task2b.md)。集成任务统一由独立 R1 协调器执行，本地只运行机器人端和监控。
 
 任务后台先完成车队上下文、数据执行器和单位服务初始化，再响应
 `/mission/tasks/<task>/ready`；执行器收到成功响应后才开始任务树和任务执行计时。

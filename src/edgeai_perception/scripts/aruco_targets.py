@@ -43,11 +43,17 @@ class Targets(Node):
                         outlier_distance_m=.30, stale_after_s=10.0, output_directory='',
                         target_types='', min_marker_distance_rate=.02,
                         map_anchoring='slam_graph',anchor_max_distance_m=3.0,
-                        anchor_processing_hz=5.0,target_publish_hz=5.0)
+                        anchor_processing_hz=5.0,target_publish_hz=5.0,frozen_registry='')
         for key, value in defaults.items():
             self.declare_parameter(key, value)
         self.p = {k: self.get_parameter(k).value for k in defaults}
         self.role = self.p['observation_role']
+        # Resumed session: republish the copied registry (RViz, rescue subscribers) and
+        # never rewrite it; the original session's graph anchors are not reconstructed.
+        self.frozen_registry = (json.loads(Path(self.p['frozen_registry']).read_text())
+                                if self.p['frozen_registry'] else None)
+        if self.frozen_registry is not None and self.role == 'detector':
+            raise ValueError('A frozen registry needs the registry or combined role')
         if self.role not in ('combined','detector','registry'):
             raise ValueError('Unknown observation role')
         if self.p['marker_size_m'] <= 0 or self.p['processing_hz'] <= 0:
@@ -137,6 +143,7 @@ class Targets(Node):
             self.warn('Invalid target registry state')
 
     def observation_received(self, message):
+        if self.frozen_registry is not None:return
         try:
             key,stamp,binding,row=decode_observation(message.data,self.registered_robots)
             source=(binding['robot_id'],key)
@@ -426,8 +433,41 @@ class Targets(Node):
             if source not in sources:sources.append(source)
         return sorted(sources,key=lambda source:json.dumps(source,sort_keys=True))
 
+    @staticmethod
+    def target_markers(key, point, orientation, state, now):
+        point = np.asarray(point, dtype=float)
+        m = Marker()
+        m.header.frame_id = 'map'; m.header.stamp = now.to_msg()
+        m.ns = 'aruco_target'; m.id = key; m.type = Marker.SPHERE; m.action = Marker.ADD
+        m.pose.position.x, m.pose.position.y, m.pose.position.z = map(float, point)
+        m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z, m.pose.orientation.w = map(float, orientation)
+        m.scale.x = m.scale.y = m.scale.z = .12
+        m.color.a = .85
+        m.color.r = 1.0 if state != 'confirmed' else .1
+        m.color.g = .7 if state != 'stale' else .2
+        label = Marker()
+        label.header = m.header; label.ns = 'aruco_label'; label.id = key
+        label.type = Marker.TEXT_VIEW_FACING; label.action = Marker.ADD
+        label.pose.position.x, label.pose.position.y, label.pose.position.z = map(float, point+[0, 0, .2])
+        label.pose.orientation.w = 1.0; label.scale.z = .13
+        label.color.r = label.color.g = label.color.b = label.color.a = 1.0
+        label.text = f'ID {key} [{state}]'
+        return [m, label]
+
+    def publish_frozen(self, now):
+        markers = MarkerArray()
+        clear=Marker(action=Marker.DELETEALL);clear.header.frame_id='map';clear.header.stamp=now.to_msg()
+        markers.markers.append(clear)
+        for row in self.frozen_registry.get('targets', []):
+            state = 'confirmed' if row.get('confirmed') else row.get('state', 'candidate')
+            markers.markers.extend(self.target_markers(int(row['id']), row['position'], row['orientation'], state, now))
+        self.estimates.publish(String(data=json.dumps(self.frozen_registry)))
+        self.markers.publish(markers)
+
     def publish(self):
         now = self.get_clock().now()
+        if self.frozen_registry is not None:
+            return self.publish_frozen(now)
         rows, markers = [], MarkerArray()
         clear=Marker(action=Marker.DELETEALL);clear.header.frame_id='map';clear.header.stamp=now.to_msg()
         markers.markers.append(clear)
@@ -457,24 +497,7 @@ class Targets(Node):
                              pending_anchor_observations=sum(bool(h[1].get('pending_anchor')) for h in history),
                              coordinate_source=('map_observation' if any(h[1].get('pending_anchor') for h in history)
                                                 else 'slam_keyframes' if self.mapping else 'fixed_map')))
-            m = Marker()
-            m.header.frame_id = 'map'; m.header.stamp = now.to_msg()
-            m.ns = 'aruco_target'; m.id = key; m.type = Marker.SPHERE; m.action = Marker.ADD
-            m.pose.position.x, m.pose.position.y, m.pose.position.z = map(float, point)
-            m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z, m.pose.orientation.w = orientation
-            m.scale.x = m.scale.y = m.scale.z = .12
-            m.color.a = .85
-            m.color.r = 1.0 if state != 'confirmed' else .1
-            m.color.g = .7 if state != 'stale' else .2
-            markers.markers.append(m)
-            label = Marker()
-            label.header = m.header; label.ns = 'aruco_label'; label.id = key
-            label.type = Marker.TEXT_VIEW_FACING; label.action = Marker.ADD
-            label.pose.position.x, label.pose.position.y, label.pose.position.z = map(float, point+[0, 0, .2])
-            label.pose.orientation.w = 1.0; label.scale.z = .13
-            label.color.r = label.color.g = label.color.b = label.color.a = 1.0
-            label.text = f'ID {key} [{state}]'
-            markers.markers.append(label)
+            markers.markers.extend(self.target_markers(key, point, orientation, state, now))
         output = dict(schema_version=1, frame_id='map', stamp_ns=now.nanoseconds,
                       map_binding=self.map_binding(),
                       orientation_convention='OpenCV marker axes; quaternion xyzw; yaw=outward normal heading',

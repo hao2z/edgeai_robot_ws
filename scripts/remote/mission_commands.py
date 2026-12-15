@@ -201,6 +201,10 @@ class Commands:
                     return begin_session_stage(run, body['stage'])
                 directory = freeze_session_stage(run, body['stage'], body['reason'])
                 return dict(sealed=True, stage=body['stage'], directory=str(directory))
+        if isinstance(body, dict) and body.get('operation') == 'update_resources':
+            from session_update import apply
+            with self.lock:
+                return apply(self.session(body.get('session')), body)
         if isinstance(body, dict) and body.get('operation') in ('start_stage', 'stage_status'):
             operation = body['operation']
             expected = {'session', 'operation', 'stage'} if operation == 'start_stage' else {'session', 'operation'}
@@ -209,9 +213,11 @@ class Commands:
             run = self.session(body['session'])
             stage = body.get('stage', 'status')
             if (operation == 'start_stage' and stage not in
-                    ('mapping', 'target_search', 'rescue', 'task2b')):
+                    ('mapping', 'target_search', 'rescue', 'task2b', 'restart')):
                 raise ValueError('Invalid mission stage')
-            if self.file(run, 'mission-result.json').exists():
+            # Restart relaunches the coordinator in operator mode from its
+            # checkpoint, including after the mission ended; robots stay up.
+            if stage != 'restart' and self.file(run, 'mission-result.json').exists():
                 raise Conflict('Mission has ended; start a new session')
             result = subprocess.run(
                 ['python3', str(Path(__file__).with_name('mission_control.py')),
@@ -342,13 +348,12 @@ class Commands:
         try:
             engine = self.engine()
             settings, targets = self.settings(run)
-            plan = engine.resolve_plan(self.inference_url, item['instruction'], targets,
-                settings.get('task2b_target_names', {}), turns=engine.previous_turns(run),
-                record=record, robot_names=settings['fleet']['localization_robots'], on_chunk=on_chunk,
-                context=engine.fleet_context(run, settings))
             candidate = self.file(folder, 'task2b-plan-candidate.json')
-            candidate.write_text(json.dumps(plan), encoding='utf-8')
-            tasks = engine.validate_plan(candidate, settings, targets)
+            plan, tasks = engine.plan_instruction(self.inference_url, item['instruction'], targets,
+                settings.get('task2b_target_names', {}), settings, candidate,
+                turns=engine.previous_turns(run), record=record,
+                robot_names=settings['fleet']['localization_robots'], on_chunk=on_chunk,
+                context=engine.fleet_context(run, settings))
             self.accepting(run)
             outcome.update(status='ready', plan=plan, tasks=tasks)
         except Exception as error:

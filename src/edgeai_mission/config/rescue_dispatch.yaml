@@ -10,4 +10,9 @@ navigation_timeout_s: 90.0  # 单次导航ROS时间上限；救援配置的同�
 # 派发后导航（含Nav2恢复）的累计ROS时间；目标更新/换停车点不重置。
 assignment_navigation_timeout_s: 90.0
 # 超时取消确认后，仅冷却原机器人与该目标；其他可用车可立即接手。
-timeout_robot_cooldown_s: 15.0
+# 只剩原车可用时这段就是纯等待（实机曾空等15s），与 failure_cooldown_s 一致即可。
+timeout_robot_cooldown_s: 5.0
+# 协作停车遇到启动类故障（如205 Start occupied）后重派前的等待，给局部代价地图/对方车让开留时间。
+# 同一停车点再次启动失败且车未移动（<start_fault_same_pose_m）时，改选其他停车点，不再原样重发。
+start_fault_retry_s: 3.0
+start_fault_same_pose_m: 0.05

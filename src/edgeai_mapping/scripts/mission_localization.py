@@ -7,7 +7,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-import time
+import zlib
 
 import rclpy
 from tf2_ros import TransformException
@@ -44,9 +44,11 @@ def save_localization_graph(node):
             response=node.service(client,Trigger.Request(),60.)
             if not response.success:raise RuntimeError(response.message)
             payload=json.loads(response.message)
-            if payload.get('encoding')!='base64':raise RuntimeError('Unsupported graph transport encoding')
+            encoding=payload.get('encoding')
+            if encoding not in ('base64','zlib+base64'):raise RuntimeError('Unsupported graph transport encoding')
             for ext in ('.posegraph','.data'):
                 data=base64.b64decode(payload[ext],validate=True)
+                if encoding=='zlib+base64':data=zlib.decompress(data)
                 if not data:raise RuntimeError('Empty reference graph '+ext)
                 graph.with_suffix(ext).write_bytes(data)
             ready.touch()
@@ -65,24 +67,85 @@ def save_localization_graph(node):
         node.destroy_client(client)
 
 
+def global_priors(node, mission):
+    """Prior-free pose per localization robot from one scan matched against the saved map."""
+    import math
+    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.time import Time
+    from sensor_msgs.msg import LaserScan
+    from edgeai_mapping.global_localization import load_map, localize, scan_points
+    fleet=mission['fleet']
+    occupied,free,resolution,origin=load_map(node.directory/'cooperative-map.yaml')
+    # On R1 (remote_execution) the runtime subscribes only to relayed quality, not
+    # scans; take one scan per robot through temporary subscriptions.
+    scans={}
+    subscriptions=[node.create_subscription(LaserScan,'/'+(ns+'/' if ns else '')+'scan',
+                                            lambda message,n=ns:scans.__setitem__(n,message),qos_profile_sensor_data)
+                   for ns in node.localization_namespaces]
+    try:
+        node.wait(lambda:all(ns in scans for ns in node.localization_namespaces),
+                  node.c.get('handover_capture_timeout_s',45.))
+    finally:
+        for subscription in subscriptions:node.destroy_subscription(subscription)
+    settings=node.c.get('global_localization',{})
+    poses=[]
+    for robot,ns in zip(fleet['localization_robots'],node.localization_namespaces):
+        scan=scans[ns]
+        laser=[]
+        def mount():
+            try:transform=node.buffer.lookup_transform(fleet['robots'][robot]['base_frame'],scan.header.frame_id,Time())
+            except Exception:return False
+            t,q=transform.transform.translation,transform.transform.rotation
+            laser[:]=[t.x,t.y,math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z))]
+            return True
+        node.wait(mount,10.)
+        points=scan_points(scan.ranges,scan.angle_min,scan.angle_increment,scan.range_min,scan.range_max,laser)
+        result=localize(occupied,free,resolution,origin,points,laser_xy=laser[:2],**settings)
+        node.event('GLOBAL_LOCALIZATION',robot=robot,**result)
+        if not result['accepted']:
+            raise RuntimeError('Global localization failed for '+robot+': '+result['reason'])
+        poses.append(result['pose'])
+    return poses
+
+
 def prepare_localization(node, mission):
     """Preserve the final-map priors across bounded startup retries."""
     from edgeai_runtime.geometry import compose, relative
     from edgeai_mapping.localization_runtime import pose_value
     from edgeai_runtime.mission_fleet import localization_priors
     d=node.directory
+    required=set(node.c.get('required_localization_namespaces',node.localization_namespaces))
     prior=d/'localization-handover.json'
     # On retry both old publishers may already be stopped. The saved map is
     # loaded by the new map_server; requiring a live /map here would deadlock.
-    node.wait(lambda:(prior.exists() or node.map is not None) and node.now()>0 and
-              all(ns in node.odom for ns in node.localization_namespaces),
+    # Prior-free resume reads the saved map file itself; /map only starts later.
+    fresh=bool(mission.get('resume',{}).get('fresh_localization'))
+    node.wait(lambda:(prior.exists() or node.map is not None or fresh) and node.now()>0 and
+              all(ns in node.odom for ns in required),
               node.c.get('handover_capture_timeout_s',45.))
+    if fresh and not prior.exists():
+        # Prior-free: each robot's pose comes from matching its scan against the
+        # saved map. Saved with current odometry so retries compose as usual.
+        poses=global_priors(node,mission)
+        saved=dict(namespaces=list(node.localization_namespaces),poses=poses,
+                   odom={ns:pose_value(node.odom[ns].pose.pose) for ns in node.localization_namespaces if ns in node.odom})
+        tmp=prior.with_suffix('.tmp');tmp.write_text(json.dumps(saved));tmp.replace(prior)
     if prior.exists():
         saved=json.loads(prior.read_text())
         if saved['namespaces']!=list(node.localization_namespaces):
             raise RuntimeError('Localization retry robot set changed')
+        # A saved prior is only valid with this robot's odometry change since the
+        # save. Without current odometry it may be stale (resumed session: robot4
+        # had moved 0.5 m/154 deg), so wait for every robot that has a saved odom.
+        tracked=set(saved['odom'])&set(node.localization_namespaces)
+        try:node.wait(lambda:all(ns in node.odom for ns in tracked),
+                      node.c.get('handover_capture_timeout_s',45.))
+        except RuntimeError as error:
+            if str(error)!='Cooperative phase timeout' or not required<=set(node.odom):raise
+            node.event('HANDOVER_STALE_PRIOR',robots=sorted(tracked-set(node.odom)))
         # Localization recovery may have rotated since the saved prior.
         poses=[compose(p,relative(saved['odom'][ns],pose_value(node.odom[ns].pose.pose)))
+               if ns in saved['odom'] and ns in node.odom else p
                for ns,p in zip(node.localization_namespaces,saved['poses'])]
     else:
         node.finalize_targets()
@@ -92,9 +155,10 @@ def prepare_localization(node, mission):
                 fleet=mission['fleet']
                 current={robot:node.tf_pose(fleet['robots'][robot]['base_frame']) for robot in fleet['mapping_robots']}
                 odom={robot:pose_value(node.odom[fleet['robots'][robot]['namespace']].pose.pose)
-                      for robot in fleet['localization_robots']}
+                      for robot in fleet['localization_robots'] if robot in node.odom}
                 ref=d/'mission-reference.json'
-                selected=localization_priors(fleet,current,odom,json.loads(ref.read_text()) if ref.exists() else None)
+                selected=localization_priors(fleet,current,odom,json.loads(ref.read_text()) if ref.exists() else None,
+                    allow_unobserved=set(fleet['localization_robots'])-required)
                 poses[:]=[selected[r] for r in fleet['localization_robots']]
                 return True
             except TransformException:return False
@@ -102,7 +166,7 @@ def prepare_localization(node, mission):
         # Save while SLAM still publishes TF. A failed localization start must not need
         # a now-finalized SLAM service to recreate its priors.
         saved=dict(namespaces=list(node.localization_namespaces),poses=poses,
-                   odom={ns:pose_value(node.odom[ns].pose.pose) for ns in node.localization_namespaces})
+                   odom={ns:pose_value(node.odom[ns].pose.pose) for ns in node.localization_namespaces if ns in node.odom})
         tmp=prior.with_suffix('.tmp');tmp.write_text(json.dumps(saved));tmp.replace(prior)
     node.event('HANDOVER',initial_poses=poses,owner='mission')
     # The map file and its target registry share the finalized graph coordinates.
@@ -117,7 +181,9 @@ def prepare_localization(node, mission):
     (d/'cooperative-targets.json').write_text(json.dumps(registry,indent=2))
     if getattr(node,'backend','amcl')=='slam':
         save_localization_graph(node)
-    node.stop_slam()
+    # A resumed session copied the finalized map/graph and never ran SLAM.
+    if not mission.get('resumed_from'):
+        node.stop_slam()
     node.start_localization(dict(zip(node.localization_namespaces,poses)))
 
 
@@ -138,6 +204,7 @@ def run(mission):
     required=list(fleet['search_robots'])
     if not required:raise ValueError('Localization handover requires explicitly selected search robots')
     settings.update(required_localization_namespaces=[fleet['robots'][r]['namespace'] for r in required],
+                    manages_localization=True,
                     joint_mapping=mission.get('joint_mapping',False),
                     localization_namespaces=namespaces,
                     navigation_robots=list(dict.fromkeys(fleet['running_navigation_robots']+fleet['search_robots'])),
@@ -174,6 +241,17 @@ def run(mission):
         for robot in fleet['localization_robots']:
             client=node.create_client(SetBool,'/'+robot+'/perception/set_enabled')
             try:
+                if robot not in active and not client.service_is_ready():
+                    node.event('STANDBY_UNAVAILABLE',robot=robot,operation='perception disabled')
+                    continue
+                if robot in active and mission.get('resumed_from'):
+                    # Perception starts with mapping, which a resumed session skips;
+                    # rescue then uses the copied, frozen target registry. Starting a
+                    # fresh detector would overwrite that registry with an empty one.
+                    try:node.wait(client.service_is_ready,3.)
+                    except RuntimeError:
+                        node.event('RESUMED_PERCEPTION_UNAVAILABLE',robot=robot)
+                        continue
                 result=node.service(client,SetBool.Request(data=robot in active),15.)
                 if not result.success:raise RuntimeError('Perception activation failed: '+robot)
             finally:node.destroy_client(client)

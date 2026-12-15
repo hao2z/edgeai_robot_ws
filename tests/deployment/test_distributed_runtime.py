@@ -14,24 +14,24 @@ sys.path[:0]=[str(ROOT/'src/edgeai_mission'), str(ROOT/'src/edgeai_runtime'), st
 from edgeai_runtime.deployment import robot_bundle, install_robot_bundle
 from mission_routes import HUB_TOPICS, ROBOT_SNAPSHOT, routes
 from scripts.deployment.runtime import bootstrap
-from scripts.deployment.simulation_coordinator import mirror_session
+from session_client import SessionMirror
 from observation_transport import encode_observation, decode_observation
 
 
 def fleet_config(directory):
     return dict(directory=str(directory),project_root=str(ROOT),use_sim_time=False,
-        deployment=dict(mode='distributed',session_host='robot1'),
+        deployment=dict(mode='distributed'),
         fleet=dict(robots={f'robot{i}':dict(namespace=f'robot{i}') for i in range(1,5)},
                    localization_robots=[f'robot{i}' for i in range(1,5)]))
 
 
 class Boundaries(unittest.TestCase):
-    def test_domains_are_per_robot_and_session_host_owns_shared_services(self):
+    def test_domains_are_per_robot_without_a_host_robot(self):
         from edgeai_runtime.deployment import configure_robot_domains, robot_domain
         config=fleet_config(Path('/tmp/test'))
-        config['deployment'].update(application_domain=198,session_host='robot3')
+        config['deployment'].update(application_domain=198)
         domains=configure_robot_domains(config)
-        self.assertEqual(domains,dict(robot3=198,robot1=200,robot2=202,robot4=204))
+        self.assertEqual(domains,dict(robot1=198,robot2=200,robot3=202,robot4=204))
         self.assertEqual(robot_domain(config,'robot4'),204)
         config['deployment']['robot_domains']['robot4']=200
         with self.assertRaises(ValueError):configure_robot_domains(config)
@@ -48,22 +48,22 @@ class Boundaries(unittest.TestCase):
         self.assertFalse(state['alpha']['available'])
         self.assertEqual(state['alpha']['phase'],'UNAVAILABLE')
         self.assertFalse(state['beta']['available'])
-    def test_log_io_failure_does_not_cancel_control_and_retries(self):
+    def test_mirror_keeps_local_resources_and_transfers_ready(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as temp:
-            source=Path(temp)/'source';source.mkdir()
-            destination=Path(temp)/'destination'
-            (source/'mission.log').write_text('progress')
-            failures=set()
-            with patch('scripts.deployment.simulation_coordinator.publish_file',
-                       side_effect=OSError(61,'No data available')), patch('builtins.print') as warning:
-                mirror_session(source,destination,failures)
-                mirror_session(source,destination,failures)
-                self.assertEqual(warning.call_count,1)
-            self.assertEqual(failures,{'mission.log'})
-            mirror_session(source,destination,failures)
-            self.assertEqual(failures,set())
-            self.assertEqual((destination/'mission.log').read_text(),'progress')
+            directory=Path(temp)/'run';directory.mkdir()
+            mirror=SessionMirror(directory,'http://r1','token')
+            mirror.source.mkdir(parents=True)
+            (directory/'mission-runtime.json').write_text('local')
+            (mirror.source/'mission-runtime.json').write_text('remote')
+            (mirror.source/'ready').touch()
+            (mirror.source/'mission.log').write_text('task progress')
+            mirror.next_audit=float('inf')
+            with patch('session_client.sync_once'):
+                mirror.sync()
+            self.assertEqual((directory/'mission-runtime.json').read_text(),'local')
+            self.assertTrue((directory/'ready').exists())
+            self.assertEqual((directory/'mission.log').read_text(),'task progress')
 
     def test_four_bridges_have_disjoint_exports_and_one_global_import(self):
         config=fleet_config('/sessions/example')

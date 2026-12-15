@@ -1,19 +1,38 @@
 # 真机场地配置：与仿真 robots_*.yaml 一样按名称指定各阶段参与车辆。
 # pose = [x, y, z, roll, pitch, yaw]，米/弧度；运行前按现场摆放修改。
-# 这里是粗略初始位姿，不是真值。以第一台建图车为公共地图初始参考。
+# 这里是粗略初始位姿，不是真值。
+# 统一的场地坐标系（与 Task 2B 指令、LLM 看到的位置、仿真 robots_*.yaml 同轴）：
+#   原点 = 第一台建图车起点；+Y = 它的初始正前方（北）；+X = 它的右侧（东）；
+#   yaw 从 +X（东）逆时针计，朝北 = 1.5707963。第一台建图车必须写 [0, 0, 0, 0, 0, 1.5707963]。
+# 例：它右边 0.5 m、同朝向 → [0.5, 0.0, 0, 0, 0, 1.5707963]；
+#     它正后方 0.5 m、朝东 → [0.0, -0.5, 0, 0, 0, 0.0]。
 session: physical-fleet
-mapping_robots: [robot1, robot2]
-search_robots: [robot1, robot2, robot3]
-rescue_robots: [robot1, robot2, robot3, robot4]
+mapping_robots: [robot3]
+search_robots: [robot3]
+rescue_robots: [robot3, robot4]
+# 建图完成门槛：原始 /map 已知栅格面积（m²），按现场场地大小设定。
+min_known_area_m2: 5.0
 robots:
-  - {name: robot1, pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
-  - {name: robot2, pose: [0.0, 0.6, 0.0, 0.0, 0.0, 0.0]}
-  - {name: robot3, pose: [0.0, 1.2, 0.0, 0.0, 0.0, 0.0]}
-  - {name: robot4, pose: [0.0, 1.8, 0.0, 0.0, 0.0, 0.0]}
+  - {name: robot3, pose: [0.0, 0.0, 0.0, 0.0, 0.0, 1.5707963]}
+  - {name: robot4, pose: [0.5, 0.0, 0.0, 0.0, 0.0, 1.5707963]}
 
 # 相对本文件；只选择现场使用的标记，不提供目标位置。
 # 字典、尺寸、救援范围和停留要求继承该目录现有比赛目标配置。
 targets_file: ../../src/edgeai_mission/config/competition_targets.yaml
-target_ids: [1, 2, 3, 4, 6]
-# 可按现场要求覆盖，例如 single: {dwell_s: 2.0}。
-rescue_rules: {}
+# 本次实机：S5 = ArUco ID 8，C4 = ArUco ID 10（名称序号不是ID）。
+# DICT_4X4_50，外黑框边长0.16 m，继承上述官方目录。
+target_ids: [8, 10]
+# 按现场打印标牌：S5一车0.5 m，C4两车0.7 m，均停留10 s。
+rescue_rules:
+  # normal_offset_m：停车点距标牌的法向距离；须满足 normal_offset_m + position_tolerance_m <= target_radius_m。
+  single:
+    target_radius_m: 0.50
+    normal_offset_m: 0.35
+    position_tolerance_m: 0.10
+    dwell_s: 10.0
+    heading_required: false
+    approach_selection:
+      enabled: true
+      # 角落场景：0.35m不够时尝试更大偏移；须 <= target_radius_m - position_tolerance_m。
+      extra_distances_m: [0.40]
+  cooperative: {radius_m: 0.70, dwell_s: 10.0, heading_required: false}

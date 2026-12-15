@@ -88,7 +88,39 @@ def stop_owned(directory, result):
     return result
 
 
-def wait_started(directory, pid, controller, timeout=55):
+# Same Pixi binary, robot.env and workspace as the organizer launcher's modules.
+PREWARM = r'''
+cd "$(dirname "$1")"
+if [ -f robot.env ]; then source robot.env; fi
+PATH="$PWD/bin:$PATH"
+cd "${ROBOT_WS:-$HOME/dd2419_ws}" || exit 0
+exec pixi run --frozen true
+'''
+
+
+def prewarm(launcher, environment, timeout=180):
+    """Resolve the launcher's Pixi environment once before its modules start.
+
+    The launcher starts one `pixi run` per module two seconds apart. After a
+    reboot each of them re-checks source-package build locks concurrently, and
+    on 13 December two of them deadlocked (odometry, velocity_adapter).
+    A serial run first leaves only cache hits for the launcher. Failure is
+    reported but does not block the launcher, which remains authoritative.
+    """
+    try:
+        completed = subprocess.run(['/bin/bash', '-c', PREWARM, 'prewarm', str(launcher)],
+                                   env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 'timeout'
+    except OSError as error:
+        return 'failed: ' + str(error)
+    if completed.returncode == 0:
+        return 'ok'
+    return 'failed: ' + completed.stderr.decode(errors='replace')[-300:]
+
+
+def wait_started(directory, pid, controller, timeout=150):
     deadline = time.monotonic() + timeout
     while True:
         result = status(directory)
@@ -175,7 +207,10 @@ def main():
                     environment['PATH'] = str(Path.home() / '.pixi/bin') + ':' + environment.get('PATH', '')
                     if controller == 'closed_loop':
                         environment['BRIDGE_WS'] = closed_loop_bridge()
+                    warmed = prewarm(launcher, environment)
                     with log.open('ab') as output:
+                        output.write(('EdgeAI Pixi prewarm: ' + warmed + '\n').encode())
+                        output.flush()
                         child = subprocess.Popen(['/bin/bash', str(launcher), '--all'], cwd=launcher.parent,
                                                  stdin=subprocess.DEVNULL, stdout=output, stderr=output,
                                                  start_new_session=True, env=environment)
@@ -186,6 +221,7 @@ def main():
                     record = dict(current, log=str(log))
                     (directory / 'launcher.json').write_text(json.dumps(record))
                     result = wait_started(directory, child.pid, controller)
+                    result['prewarm'] = warmed
             elif action == 'stop':
                 result = stop_owned(directory, result)
             else:
@@ -201,6 +237,14 @@ def main():
                 module_log = Path(failed.group(1).strip())
                 if module_log.is_relative_to(Path.home()) and module_log.is_file():
                     result['module_error'] = module_log.read_text(errors='replace')[-2500:]
+            # Some organizer launchers stay alive after a child exits and do
+            # not print ERROR. Include the missing child's actual stderr too.
+            for kind in result.get('missing', []):
+                match = re.search(r'Starting '+re.escape(kind)+r':[^\n]*\n[^\n]*log=([^\n]+)', contents)
+                if match:
+                    module_log = Path(match.group(1).strip()).resolve()
+                    if module_log.is_relative_to(Path.home().resolve()) and module_log.is_file():
+                        result.setdefault('module_errors', {})[kind] = module_log.read_text(errors='replace')[-2500:]
     print(json.dumps(result), flush=True)
     return 1 if result.get('operation') in ('partial_existing_stack', 'not_owned', 'stop_incomplete', 'controller_conflict', 'startup_failed', 'startup_timeout') else 0
 

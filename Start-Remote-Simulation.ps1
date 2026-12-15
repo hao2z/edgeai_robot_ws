@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('simple', 'midterm', 'competition', 'rooms', 'obstacle_rooms')][string]$Arena = 'obstacle_rooms',
+    [ValidateSet('simple', 'midterm', 'competition', 'rooms', 'obstacle_rooms')][string]$Arena = 'rooms',
     [ValidateSet('performance','debug')][string]$Profile = 'performance',
     [ValidateRange(30,3600)][int]$Duration = 3600,
     [string]$Distro = 'Ubuntu-24.04',

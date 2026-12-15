@@ -10,9 +10,7 @@ import subprocess
 import threading
 import time
 
-from log_service import sync_once
-from mission_routes import routes
-from ssh_client import resolve_ssh
+from log_service import TRANSIENT_SYNC_ERRORS, sync_once
 
 
 def publish_file(source, destination):
@@ -59,11 +57,13 @@ class SessionMirror:
                 continue
             relative = path.relative_to(self.source)
             name = relative.name
+            if name in ('events.log', 'events.jsonl', 'console.log', 'log-summary.json'):
+                continue  # Derived by the local simulation's existing event reducer.
             if (name in ('mission-runtime.json', 'mission-reference.json', 'localization-state.json',
                          'handover-targets.json', 'cooperative-targets.json', 'task1-output.json',
                          'truth.jsonl', 'truth-targets.json')
                     or name.endswith(('-truth.jsonl', '-local-audit.json', '-local-audit.log'))
-                    or name.startswith('.') or relative.suffix not in ('.log', '.json', '.jsonl', '.txt')):
+                    or name.startswith('.') or (relative.suffix not in ('.log', '.json', '.jsonl', '.txt') and name not in ('ready','task2b-ready'))):
                 continue
             destination = self.directory/('edge-start.log' if relative == Path('start.log') else relative)
             publish_file(path, destination)
@@ -90,97 +90,81 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--config', type=Path, required=True)
     p.add_argument('--domain', type=int, required=True)
-    p.add_argument('--remote-domain', type=int, default=199)
+    p.add_argument('--remote-domain', type=int)
     p.add_argument('--host', default='130.237.11.123')
     a = p.parse_args()
+    config = json.loads(a.config.read_text())
+    placement = config['deployment']
+    if placement.get('mode') != 'distributed' or placement.get('bridge_mode','per_robot') != 'per_robot':
+        p.error('Integrated missions require distributed deployment with one bridge per robot')
+    remote_domain = placement['coordinator_domain']
+    if a.remote_domain is not None and a.remote_domain != remote_domain:
+        p.error('--remote-domain differs from the prepared coordinator domain')
+    a.remote_domain = remote_domain
     if a.domain == a.remote_domain:
         p.error('Robot and edge DDS domains must differ')
-    config = json.loads(a.config.read_text())
     directory = Path(config['directory'])
     root = Path(config['project_root'])
     session = directory.name
     import re
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}', session):
         p.error('Invalid session ID')
-    ssh = resolve_ssh()
-    if not ssh:
-        raise RuntimeError('SSH client unavailable')
-    options = [ssh, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-               '-o', 'ConnectTimeout=10', 'r1']
-    def remote(command, data=None):
-        call = subprocess.run(options+[command], input=data, text=True,
-                              capture_output=True, timeout=110)
-        if call.returncode:
-            raise RuntimeError('R1 SSH: '+(call.stderr or call.stdout).strip())
-        return call.stdout
-    ctl = 'python3 ~/edgeai-coordinator/scripts/coordinator_ctl.py '
-    status = json.loads(remote(ctl+'status'))
+    from session_control import SessionControl
+    control = SessionControl()
+    status = control.call('status')
     if status['running']:
         raise RuntimeError('R1 already owns an active session; stop it explicitly first')
     if not status.get('built') or not status.get('logs_running'):
-        raise RuntimeError('R1 coordinator build or HTTP service is not ready; inspect R1-Coordinator.ps1 Status')
-    print('[INFO] R1 coordinator ready; starting session bridges (inference is managed separately)', flush=True)
-    local_routes = directory/'bridge-local-routes.json'
-    local_routes.write_text(json.dumps(routes(config, 'local')))
-    # Fixed remote path, no credentials or shell fragments in the payload.
-    remote("python3 -c 'import pathlib,sys,json; d=json.load(sys.stdin); "
-           "p=pathlib.Path.home()/\"edgeai-coordinator/run/mission-routes.json\"; "
-           "p.write_text(json.dumps(d))'", json.dumps(routes(config, 'remote')))
-    remote('python3 ~/edgeai-coordinator/scripts/bridge_service.py stop')
-    remote('python3 ~/edgeai-coordinator/scripts/bridge_service.py start --bridge-only '
-           f'--domain {a.remote_domain} --host {a.host} '
-           '--routes ~/edgeai-coordinator/run/mission-routes.json')
-    environment = dict(os.environ, EDGEAI_BRIDGE_ROUTES=str(local_routes))
+        raise RuntimeError('R1 coordinator build or HTTP service is not ready')
+    print('[INFO] Shared R1 coordinator ready; starting robot bridges',flush=True)
+    environment = dict(os.environ)
     stopping = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stopping.set())
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
-    bridge = None
     robot_bridges = []
     started = False
-    token = (root/'runtime/r1-bridge.key').read_text().strip()
+    token_file = Path(os.environ.get('EDGEAI_BRIDGE_TOKEN_FILE', str(root/'runtime/r1-bridge.key')))
+    token = token_file.read_text().strip()
     synchronize = SessionMirror(directory, f'http://{a.host}:18989', token).sync
     try:
-        if (config.get('deployment',{}).get('mode') != 'distributed' or
-                config.get('deployment',{}).get('bridge_mode','gateway') == 'gateway'):
-            with (directory/'bridge.log').open('ab') as output:
-                bridge = subprocess.Popen(['bash', str(root/'scripts/remote/connect-bridge.sh'),
-                    str(a.domain), f'tcp/{a.host}:18988'], env=environment, stdout=output,
-                    stderr=subprocess.STDOUT, start_new_session=True)
-        elif config.get('deployment',{}).get('mode') == 'distributed':
-            for robot in config['fleet']['robots']:
-                with (directory/(robot+'-bridge.log')).open('ab') as output:
-                    robot_bridges.append(subprocess.Popen(['python3',str(root/'scripts/deployment/runtime.py'),
-                        'bridge','--config',str(a.config),'--robot',robot,
-                        '--directory',str(directory/'bridges'/robot),
-                        '--token-file',str(root/'runtime/r1-bridge.key')],
-                        env=environment,stdout=output,stderr=subprocess.STDOUT,start_new_session=True))
-        remote(ctl+f'start --session {session} --domain {a.remote_domain}')
+        for robot in config['fleet']['robots']:
+            with (directory/(robot+'-bridge.log')).open('ab') as output:
+                robot_bridges.append(subprocess.Popen(['python3',str(root/'scripts/deployment/runtime.py'),
+                    'bridge','--config',str(a.config),'--robot',robot,
+                    '--directory',str(directory/'bridges'/robot),
+                    '--token-file',str(token_file)],
+                    env=environment,stdout=output,stderr=subprocess.STDOUT,start_new_session=True))
+        from session_bootstrap import stage
+        bootstrap = stage(config, directory)
+        control.stage(session,a.remote_domain,bootstrap)
+        control.call('start',session,a.remote_domain)
         started = True
         print('[INFO] R1 session started; mirroring authoritative logs to the local session directory', flush=True)
+        failed_bridges = set()
         next_status = 0.
         disconnected = False
         status_warning = None
         while not stopping.is_set():
-            if bridge is not None and bridge.poll() is not None:
-                raise RuntimeError('Local ROS bridge exited; inspect bridge.log')
-            if any(p.poll() is not None for p in robot_bridges):
-                raise RuntimeError('A robot ROS bridge exited; inspect robotN-bridge.log')
+            for robot, child in zip(config['fleet']['robots'],robot_bridges):
+                if child.poll() is not None and robot not in failed_bridges:
+                    print('[ERROR] '+robot+' bridge exited; remaining fleet retained',flush=True)
+                    failed_bridges.add(robot)
             try:
                 synchronize()
                 if disconnected:
                     print('[INFO] R1 log service reconnected', flush=True)
                 disconnected = False
-            except (OSError, ValueError) as error:
+            except TRANSIENT_SYNC_ERRORS as error:
                 if not disconnected:
                     print('[WARN] R1 log sync retry: '+str(error), flush=True)
                 disconnected = True
             if time.monotonic() >= next_status:
                 next_status = time.monotonic()+5.
                 try:
-                    status = json.loads(remote(ctl+'status'))
+                    status = control.call('status')
                     if type(status.get('running')) is not bool:
                         raise ValueError('Missing coordinator running state')
-                except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                except (RuntimeError, subprocess.TimeoutExpired, *TRANSIENT_SYNC_ERRORS) as error:
                     # Administrative transport failure is not a mission result.
                     # Preserve the live ROS bridge while retrying supervisor status.
                     if status_warning is None:
@@ -198,16 +182,10 @@ def main():
     finally:
         if started:
             try:
-                remote(ctl+f'stop --session {session}')
+                control.call('stop',session,a.remote_domain)
                 synchronize(final=True)
-            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+            except (RuntimeError, subprocess.TimeoutExpired, *TRANSIENT_SYNC_ERRORS) as error:
                 print('[ERROR] R1 session cleanup or final log sync failed: '+str(error), flush=True)
-        if bridge and bridge.poll() is None:
-            os.killpg(bridge.pid, signal.SIGTERM)
-            try:
-                bridge.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(bridge.pid, signal.SIGKILL)
         for child in robot_bridges:
             if child.poll() is None:os.killpg(child.pid,signal.SIGTERM)
         for child in robot_bridges:

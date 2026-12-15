@@ -1,5 +1,5 @@
 param(
-    [Parameter(Position=0)][ValidateSet('Start','Stop','Status','Reply')][string]$Action = 'Status',
+    [Parameter(Position=0)][ValidateSet('Start','Stop','Status','Reply')][string]$Action = 'Start',
     [ValidateSet('8B','14B')][string]$Model = '14B',
     [string]$Prompt,
     [string]$RequestFile,
@@ -18,6 +18,7 @@ if ($Action -eq 'Reply') {
     $body = if ($RequestFile) { Get-Content -LiteralPath $RequestFile -Raw -Encoding UTF8 } else {
         @{
             model = 'edgeai-qwen3'
+            chat_template_kwargs = @{enable_thinking = $false}
             messages = @(@{role='user'; content=$Prompt})
             temperature = 0.6
             top_p = 0.95

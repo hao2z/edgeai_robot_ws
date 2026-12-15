@@ -28,7 +28,7 @@ class FleetRVizConfig(unittest.TestCase):
                     def topics(items):
                         return {d.get('Topic', d.get('Description Topic', {})).get('Value') for d in items}
                     first, second = topics(groups['Robot 1']), topics(groups['Robot 2'])
-                    local = '/lookahead_arc' if controller == 'rpp' else '/local_plan'
+                    local = '/lookahead_collision_arc' if controller == 'rpp' else '/local_plan'
                     for topic in ('/plan', local, '/scan', '/diagnostics/navigation',
                                   '/navigation_authority/dispatched_goal', '/robot_description', '/truth/markers'):
                         self.assertIn(topic, first)

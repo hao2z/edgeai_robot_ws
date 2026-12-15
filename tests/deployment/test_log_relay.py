@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
 import tempfile
 import unittest
+import ast
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'src/edgeai_runtime'))
 from edgeai_runtime.log_relay import read_logs, apply_logs, CHUNK

@@ -4,11 +4,11 @@
     [ValidateSet('debug','performance')][string]$RuntimeProfile = 'performance',
     [ValidateSet('zh','en')][string]$Language = 'en',
     # r1: preflight + automatic bridge/coordinator start + local live logs. Inference uses R1-Inference.ps1 separately.
-    [ValidateSet('r1','local')][string]$CoordinatorHost = 'r1',
+    [ValidateSet('r1')][string]$CoordinatorHost = 'r1',
     # 各阶段参与车辆由地图 robots*.yaml 中的名称名单配置。
     [ValidateRange(30, 3600)][int]$Duration = 3600,
     [string]$Distro = 'Ubuntu-24.04',
-    [ValidateSet('simple', 'competition', 'midterm', 'rooms', 'obstacle_rooms')][string]$Arena = 'obstacle_rooms',
+    [ValidateSet('simple', 'competition', 'midterm', 'rooms', 'obstacle_rooms')][string]$Arena = 'competition',
     # Leave empty to use the selected arena's manifest. Count 0 means infer from the list.
     [ValidatePattern('^(?:[0-9]+:(?:single|cooperative)(?:,[0-9]+:(?:single|cooperative))*)$')][string]$Targets = '',
     [ValidateRange(0, 50)][int]$TargetCount = 0,
@@ -16,13 +16,14 @@
     [string]$Task2BPlan = '',
     [switch]$Task2BInteractive = $true,
     [switch]$DisableTask2B,
-    [ValidatePattern('^https?://[A-Za-z0-9.-]+(:[0-9]+)?/?$')][string]$R1Url = 'http://130.237.11.123:18080',
     [ValidateRange(0,232)][int]$DomainId = 86,
     [ValidateSet('mppi', 'dwb', 'rpp')][string]$Controller = 'rpp',
     [ValidateSet('lattice','navfn')][string]$Planner = 'lattice',
     [ValidateSet('config','true','false')][string]$DepthObstacles = 'config',
     [ValidateSet('native', 'pixi')][string]$Backend,
     [switch]$CheckOnly,
+    # Reuse the deployed shared R1 coordinator; default checks and deploys current source.
+    [switch]$NoDeploy,
     [switch]$InCurrentWindow,
     [switch]$NavigationTest,
     [switch]$CooperativeRescue,
@@ -97,6 +98,9 @@ if ($Task2BPlan) {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the Task 2B plan path in WSL.' }
     $task2bArgs[1] = "EDGEAI_TASK2B_PLAN=$linuxPlan"
 }
+if ($CoordinatorHost -eq 'r1' -and -not $specializedTest -and -not $CheckOnly -and -not $NoDeploy) {
+    & (Join-Path $PSScriptRoot 'scripts/remote/deploy-coordinator.ps1') -Distro $Distro
+}
 & $wslExe -d $Distro -- env @r1SshArgs @task2bArgs "EDGEAI_COORDINATOR_HOST=$CoordinatorHost" "EDGEAI_RUNTIME_PROFILE=$RuntimeProfile" "EDGEAI_LANGUAGE=$Language" "EDGEAI_ROS_BACKEND=$Backend" "EDGEAI_DEPTH_OBSTACLES=$DepthObstacles" "EDGEAI_TARGETS=$Targets" "EDGEAI_TARGET_COUNT=$TargetCount" "EDGEAI_COOPERATIVE_RESCUE=$cooperativeRescueFlag" bash "$linuxRoot/scripts/simulation/start-autonomous-mission.sh" --check --duration $Duration --controller $Controller --planner $Planner --arena $Arena --domain $DomainId
 if ($LASTEXITCODE -ne 0) { throw "Mission preflight failed (backend '$Backend', exit $LASTEXITCODE). See the check output above for the cause." }
 if ($CheckOnly) { return }
@@ -106,9 +110,11 @@ if (-not $InCurrentWindow) {
         '-File', "`"$PSCommandPath`"", '-InCurrentWindow', '-Duration', $Duration, '-Distro', "`"$Distro`"", '-Arena', $Arena, '-DomainId', $DomainId)
     $consoleArgs += @('-Controller', $Controller, '-Backend', $Backend, '-Language', $Language, '-RuntimeProfile', $RuntimeProfile)
     $consoleArgs += @('-Planner', $Planner, '-CoordinatorHost', $CoordinatorHost)
+    # The parent has already deployed (or explicitly reused) the shared service.
+    $consoleArgs += '-NoDeploy'
     $consoleArgs += @('-DepthObstacles', $DepthObstacles, '-TargetCount', $TargetCount)
     if ($Targets) { $consoleArgs += @('-Targets', $Targets) }
-    if ($Task2BInteractive) { $consoleArgs += @('-Task2BInteractive', '-R1Url', $R1Url) }
+    if ($Task2BInteractive) { $consoleArgs += '-Task2BInteractive' }
     elseif (-not $Task2BPlan) { $consoleArgs += '-DisableTask2B' }
     if ($Task2BPlan) { $consoleArgs += @('-Task2BPlan', "`"$Task2BPlan`"") }
     if ($TurnTest) { $consoleArgs += '-TurnTest' }
@@ -169,19 +175,8 @@ $mppiSourceFlag = if ($MPPISource) { 'true' } else { 'false' }
 # Use the same managed Linux entry as a direct WSL invocation. PowerShell owns
 # only Windows windows/capture; Linux owns test execution and history retention.
 Write-Host (Get-ProjectText '正在启动 WSL 托管任务……' 'Starting the managed WSL test entry...')
-$task2bWatcher = $null
-if ($Task2BInteractive) {
-    $task2bConsole = Join-Path $PSScriptRoot 'scripts/llm/Open-Task2B-Console.ps1'
-    $task2bWatcher = Start-Process -FilePath $windowsPowerShell -WindowStyle Hidden -PassThru -ArgumentList @(
-        '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$task2bConsole`"",
-        '-SessionDirectory', "`"$sessionDirectory`"", '-Distro', "`"$Distro`"", '-R1Url', $R1Url, '-WaitForStage')
-}
-try {
 & $wslExe -d $Distro -- env @r1SshArgs @task2bArgs "EDGEAI_COORDINATOR_HOST=$CoordinatorHost" "EDGEAI_RUNTIME_PROFILE=$RuntimeProfile" "EDGEAI_LANGUAGE=$Language" "EDGEAI_ROS_BACKEND=$Backend" "EDGEAI_DEPTH_OBSTACLES=$DepthObstacles" "EDGEAI_TARGETS=$Targets" "EDGEAI_TARGET_COUNT=$TargetCount" EDGEAI_MANAGED_SESSION=true "EDGEAI_COOPERATIVE_RESCUE=$cooperativeRescueFlag" "EDGEAI_GLOBAL_PLANNER=$Planner" "EDGEAI_NAVIGATION_TEST=$navigationTestMode" "EDGEAI_MPPI_USE_SOURCE=$mppiSourceFlag" "EDGEAI_MPPI_INVERT_LINEAR=$invertLinear" "EDGEAI_MOTION_FRAME=$MotionFrame" "EDGEAI_MOTION_ABLATION=$motionAblation" "EDGEAI_MOTION_TEST=$MotionTest" "EDGEAI_POINT_TEST_SCENARIO=$PointScenario" "EDGEAI_CONTROLLER=$Controller" "EDGEAI_SESSION_DIR=$linuxSession" "EDGEAI_SCAN360=$scanMode" "EDGEAI_TURN_TEST=$turnMode" "EDGEAI_RECOVERY_TEST=$recoveryMode" FORCE_COLOR=1 "EDGEAI_CAPTURE_ACK=$captureAck" bash $linuxRoot/scripts/simulation/start-autonomous-mission.sh $Duration $mapPath $Arena $DomainId
 $result = $LASTEXITCODE
-} finally {
-    if ($task2bWatcher -and -not $task2bWatcher.WaitForExit(2000)) { $task2bWatcher.Kill() }
-}
 if ($observer -and -not $observer.WaitForExit(15000)) { $observer.Kill() }
 Write-Host (Get-ProjectText "自主任务已结束（退出码 $result），窗口保留以便检查。" "Exploration process ended with code $result. The window stays open for inspection.")
 if ($result -ne 0) { throw "Exploration failed with code $result." }

@@ -1,4 +1,4 @@
-"""Bounded end-to-end remote monitor check, including transient-local data."""
+"""Bounded fleet monitor transport check, including transient-local data."""
 import argparse
 import json
 import time
@@ -14,7 +14,7 @@ from rclpy.time import Time
 
 def main():
     p = argparse.ArgumentParser(); p.add_argument('--robots', required=True); a = p.parse_args()
-    rclpy.init(); node = rclpy.create_node('remote_simulation_monitor_probe')
+    rclpy.init(); node = rclpy.create_node('remote_fleet_monitor_probe')
     received = set(); subscriptions = []; transforms=Buffer()
     robots=a.robots.split(',')
     requests = [(Clock, '/clock', False), (OccupancyGrid, '/map', True),

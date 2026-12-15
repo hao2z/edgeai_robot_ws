@@ -30,7 +30,10 @@ GridBased:
 
   # 搜索加速与后处理：通常保持
   cache_obstacle_heuristic: false  # 同目标重复规划可提速；建图变化时慎用缓存
-  lookup_table_size: 20.0  # m；启发式查表窗口，增大占用更多内存
+  # m；启发式查表窗口（以起点为中心±size/2）。启动时每个Lattice实例预计算一次，
+  # 耗时约与size²成正比：20m时树莓派上5个实例共10–17s。实机场地约5×5m，10m已覆盖；
+  # 窗口外距离由状态空间即时计算，只影响远距离搜索速度，不影响正确性。
+  lookup_table_size: 10.0
   analytic_expansion_ratio: 3.5  # 尝试直接连接终点的频率系数；通常保持
   analytic_expansion_max_length: 3.0  # m；直接连接最长距离，过小可能增加搜索耗时
   analytic_expansion_max_cost: 200.0  # 直接连接的软代价上限；降低更避开高代价区域

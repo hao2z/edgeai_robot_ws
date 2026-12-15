@@ -26,7 +26,7 @@ def bootstrap(source, root, directory, robot):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('role', choices=('robot', 'shared', 'bridge', 'monitor'))
+    p.add_argument('role', choices=('robot', 'bridge', 'monitor'))
     p.add_argument('--config', type=Path, required=True)
     p.add_argument('--robot')
     p.add_argument('--domain',type=int,default=194,help='Isolated local monitor DDS domain')
@@ -41,16 +41,7 @@ def main():
     source = json.loads(a.config.read_text())
     if a.role!='monitor':validate_robot(source, a.robot)
     source.setdefault('deployment', {})['mode'] = 'distributed'
-    if a.role == 'shared':
-        if source['deployment'].get('session_host', 'robot1') != a.robot:
-            p.error('Only the configured session_host may start the shared stage owner')
-        # Shared owner consumes a locally prepared session, including map and
-        # mission files. Copying a foreign absolute path is not a deployment.
-        if Path(source['project_root']).resolve() != ROOT:
-            p.error('Prepare the shared mission configuration in this checkout first')
-        a.config.write_text(json.dumps(source, indent=2))
-        command = ['python3', '-u', str(ROOT/'src/edgeai_mission/scripts/stage_manager.py'), '--config', str(a.config)]
-    elif a.role == 'robot':
+    if a.role == 'robot':
         directory = a.directory or ROOT/'runtime/robot-agents'/a.robot/Path(source['directory']).name
         if directory.name != Path(source['directory']).name:
             p.error('Local session directory basename must match the source session')

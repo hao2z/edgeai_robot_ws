@@ -25,10 +25,14 @@ def validate(request):
     if not isinstance(request, dict):
         raise ValueError('Expected an object')
     operation = request.get('operation')
-    if operation not in {'status', 'start', 'stop', 'build', 'stage', 'logs'}:
+    if operation not in {'status', 'start', 'stop', 'build', 'stage', 'logs', 'sync', 'hot_sync'}:
         raise ValueError('Unknown operation')
-    if set(request) - {'operation', 'session', 'domain', 'archive'}:
+    if set(request) - {'operation', 'session', 'domain', 'archive', 'resume_from'}:
         raise ValueError('Unknown fields')
+    resume = request.get('resume_from')
+    if resume is not None and (operation != 'stage' or not isinstance(resume, str)
+                               or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}', resume)):
+        raise ValueError('Invalid resume_from')
     session = request.get('session', 'default')
     if not isinstance(session, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}', session):
         raise ValueError('Invalid session')
@@ -53,6 +57,60 @@ def extract_snapshot(data, destination):
             if not target.is_relative_to(destination.resolve()):
                 raise ValueError('Snapshot escapes session')
         archive.extractall(destination, members=members, filter='data')
+
+
+# Finalized products of an earlier session that let a new session skip mapping
+# and target search. Paths inside them are relative or session-local.
+RESUME_REQUIRED = ('cooperative-map.yaml', 'cooperative-map.pgm', 'localization-handover.json',
+                   'targets.json', 'coordinator-checkpoint.json')
+RESUME_OPTIONAL = ('localization-graph.posegraph', 'localization-graph.data', 'localization-graph.ready',
+                   'handover-targets.json', 'cooperative-targets.json', 'mission-reference.json')
+
+
+def resume_session(source, directory):
+    """Seed a staged session with an earlier session's map, localization prior and targets.
+
+    The prior is the pose of each robot at that handover plus its odometry then;
+    localization composes it with the odometry change since, so the hardware
+    stack (odometry) must have kept running and robots must not have been carried.
+    """
+    import shutil
+    if source.resolve() == directory.resolve() or not source.is_dir() or source.is_symlink():
+        raise ValueError('Unknown resume session')
+    missing = [name for name in RESUME_REQUIRED if not (source/name).is_file()]
+    if missing:
+        raise ValueError('Resume session lacks finalized products: '+', '.join(missing))
+    bootstrap = json.loads((directory/'session-bootstrap.json').read_text())
+    runtime = json.loads(base64.b64decode(bootstrap['resources']['mission-runtime.json']))
+    if runtime.get('resumed_from') != source.name:
+        raise ValueError('Prepared session does not declare resumed_from='+source.name)
+    checkpoint = json.loads((source/'coordinator-checkpoint.json').read_text())
+    if 'missing_targets' not in checkpoint:
+        raise ValueError('Resume session has not completed target search')
+    if runtime.get('localization', {}).get('backend') == 'slam' and not all(
+            (source/name).is_file() for name in ('localization-graph.posegraph', 'localization-graph.data')):
+        raise ValueError('Resume session lacks the SLAM localization graph')
+    options = runtime.get('resume', {})
+    stage = options.get('stage', 'rescue')
+    if stage not in ('rescue', 'task2b'):
+        raise ValueError('Invalid resume stage')
+    # Prior-free: no earlier handover pose; localization matches scans to the map.
+    fresh = bool(options.get('fresh_localization', False))
+    copied = [name for name in RESUME_REQUIRED[:-1] + RESUME_OPTIONAL
+              if (source/name).is_file() and not (source/name).is_symlink()
+              and not (fresh and name == 'localization-handover.json')]
+    for name in copied:
+        shutil.copy2(source/name, directory/name)
+    # The coordinator installs the bootstrap at every launch; never let a locally
+    # prepared placeholder map or registry replace the resumed products.
+    for name in copied:
+        bootstrap['resources'].pop(name, None)
+    (directory/'session-bootstrap.json').write_text(json.dumps(bootstrap))
+    (directory/'coordinator-checkpoint.json').write_text(json.dumps(dict(
+        session=directory.name, stage=stage, localization_ready=False,
+        missing_targets=checkpoint['missing_targets'], rescue_results=[], task2b_results=[])))
+    (directory/'resume-source.json').write_text(json.dumps(dict(
+        session=source.name, copied=sorted(copied), stage=stage, fresh_localization=fresh)))
 
 
 class Supervisor:
@@ -116,6 +174,65 @@ class Supervisor:
                     project=str(self.project), runs=str(self.runs),
                     built=(self.build/'coordinator-build.ok').is_file())
 
+    # Packages copied into the build stage by build-coordinator.sh; their
+    # symlink-installed files point at this copy, not at the project tree.
+    STAGED_PACKAGES = ('edgeai_mission', 'edgeai_interfaces', 'edgeai_runtime', 'edgeai_mapping_msgs')
+
+    # Hot sync touches a running session: only Python, which every task goal
+    # loads in a fresh worker process. Trees, launch files and the command
+    # service are loaded once per session and stay as started.
+    HOT_SUFFIXES = ('.py',)
+
+    def sync(self, data, hot=False):
+        """Replace existing build-free source files without rebuilding.
+
+        The client decides that no build input changed. This side only accepts
+        regular files that already exist, so the symlinked install stays valid.
+        """
+        if not data or len(data) > LIMIT:
+            raise ValueError('Invalid sync archive size')
+        if not (self.build/'coordinator-build.ok').is_file():
+            raise ValueError('No completed build to keep; run a full Deploy and Build')
+        updates = {}
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:*') as archive:
+            members = archive.getmembers()
+            if len(members) > 2000 or sum(m.size for m in members) > LIMIT:
+                raise ValueError('Sync archive too large')
+            for member in members:
+                path = Path(member.name)
+                if (not member.isfile() or path.is_absolute() or '..' in path.parts or '\\' in member.name
+                        or not path.parts or path.parts[0] not in ('src', 'scripts', 'config')):
+                    raise ValueError('Unsafe sync entry: '+member.name)
+                if hot and (path.suffix not in self.HOT_SUFFIXES or member.name.endswith('.launch.py')):
+                    raise ValueError('Hot sync accepts task Python only: '+member.name)
+                target = (self.project/path).resolve()
+                if not target.is_relative_to(self.project.resolve()) or not target.is_file():
+                    raise ValueError('Sync only replaces existing files: '+member.name)
+                content = archive.extractfile(member).read()
+                updates[target] = content
+                if len(path.parts) > 2 and path.parts[0] == 'src' and path.parts[1] in self.STAGED_PACKAGES:
+                    staged = (self.build/'coordinator-source').joinpath(*path.parts[1:])
+                    if staged.is_file():
+                        updates[staged] = content
+        for target, content in updates.items():
+            temporary = target.with_name('.'+target.name+'.sync')
+            temporary.write_bytes(content)
+            os.chmod(temporary, target.stat().st_mode & 0o777)
+            temporary.replace(target)
+        if hot:
+            return dict(synced=len(members), files=len(updates), hot=True)
+        # The HTTP command service imports project modules at startup.
+        if self.log_process and self.log_process.poll() is None:
+            self.log_process.terminate()
+            try:
+                self.log_process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.log_process.kill()
+                self.log_process.wait()
+        self.log_retry = 0.
+        self.ensure_logs(self.service_domain())
+        return dict(synced=len(members), files=len(updates))
+
     def stop(self):
         if self.process and self.process.poll() is None:
             os.killpg(self.process.pid, signal.SIGINT)
@@ -162,8 +279,15 @@ class Supervisor:
             if self.status()['running'] and self.session != session:
                 raise ValueError('Active session differs')
             return self.stop()
+        if operation == 'hot_sync':
+            state = self.status()
+            if not state['running'] or state.get('kind') != 'start' or state.get('session') != session:
+                raise ValueError('Hot sync requires this session to be running')
+            return self.sync(base64.b64decode(request.get('archive', ''), validate=True), hot=True)
         if self.status()['running']:
             raise ValueError('A coordinator or build is already running')
+        if operation == 'sync':
+            return self.sync(base64.b64decode(request.get('archive', ''), validate=True))
         directory = self.runs / session
         if operation == 'stage':
             if directory.exists():
@@ -176,6 +300,8 @@ class Supervisor:
             try:
                 directory.mkdir(parents=True)
                 extract_snapshot(data, directory)
+                if request.get('resume_from'):
+                    resume_session(self.runs/request['resume_from'], directory)
             except Exception:
                 shutil.rmtree(directory)
                 raise

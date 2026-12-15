@@ -87,14 +87,18 @@ class HardwareServiceTest(unittest.TestCase):
                         patch.object(service, 'status', side_effect=[old, old, empty, ready]), \
                         patch.object(service, 'processes', return_value=[child]), \
                         patch.object(service, 'closed_loop_bridge', return_value='/project/bridge'), \
+                        patch.object(service, 'prewarm', return_value='ok') as warm, \
                         patch.object(service.subprocess, 'Popen', return_value=SimpleNamespace(pid=13)) as launch, \
                         patch.object(service.os, 'kill') as kill, \
                         patch.object(service.time, 'sleep'), contextlib.redirect_stdout(output):
                     result = service.main()
                 self.assertEqual(result, 0)
-                self.assertEqual(json.loads(output.getvalue())['operation'], 'started')
+                response = json.loads(output.getvalue())
+                self.assertEqual((response['operation'], response['prewarm']), ('started', 'ok'))
                 kill.assert_called_once_with(12, service.signal.SIGTERM)
                 self.assertEqual(launch.call_count, 1)
+                # Prewarm runs before (never concurrently with) the launcher's modules.
+                self.assertEqual(warm.call_count, 1)
                 record = json.loads((root / '.local/state/TeamPlaceHolder/hardware/launcher.json').read_text())
                 self.assertEqual((record['pid'], record['start']), (13, '200'))
 
@@ -115,6 +119,22 @@ class HardwareServiceTest(unittest.TestCase):
             self.assertIn('--robot robot4 --enable-motors', wrapper)
             odometry = bridge / 'src/robot_odometry/robot_odometry/odometry_node.py'
             self.assertEqual(odometry.resolve(), official.resolve())
+
+    def test_prewarm_uses_launcher_environment_and_never_blocks_startup(self):
+        launcher = Path('/home/robot/robot_startup/robot_start.sh')
+        environment = {'PATH': '/x'}
+        with patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stderr=b'')) as run:
+            self.assertEqual(service.prewarm(launcher, environment), 'ok')
+        command = run.call_args.args[0]
+        self.assertEqual(command[-1], str(launcher))
+        self.assertIn('robot.env', command[2])
+        self.assertIn('pixi run --frozen true', command[2])
+        self.assertIs(run.call_args.kwargs['env'], environment)
+        timeout = service.subprocess.TimeoutExpired('pixi', 1)
+        with patch.object(service.subprocess, 'run', side_effect=timeout):
+            self.assertEqual(service.prewarm(launcher, environment), 'timeout')
+        with patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=1, stderr=b'lock')):
+            self.assertEqual(service.prewarm(launcher, environment), 'failed: lock')
 
     def test_manually_started_stack_is_not_stopped(self):
         result, response, launches, kills = self.invoke('stop', {

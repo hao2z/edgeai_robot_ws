@@ -119,6 +119,33 @@ class GeometryTests(unittest.TestCase):
         finally:
             node.destroy_node(); rclpy.shutdown()
 
+    def test_frozen_registry_republishes_without_rewriting(self):
+        import rclpy
+        from aruco_targets import Targets
+        from rclpy.parameter import Parameter
+        registry = dict(schema_version=1, frame_id='map', stamp_ns=1,
+                        map_binding=dict(mode='fixed_map', epoch=2, graph_revision=5, finalized=True),
+                        targets=[dict(id=10, type='cooperative', position=[2.5, 2.2, .3],
+                                      orientation=[0., 0., .9, .43], state='stale', confirmed=True)])
+        rclpy.init()
+        with tempfile.TemporaryDirectory() as output:
+            path = Path(output)/'targets.json'
+            path.write_text(json.dumps(registry))
+            node = Targets(parameter_overrides=[Parameter('observation_role', value='registry'),
+                Parameter('output_directory', value=output), Parameter('frozen_registry', value=str(path))])
+            try:
+                published, markers = [], []
+                node.estimates.publish = published.append
+                node.markers.publish = markers.append
+                node.observation_received(None)  # ignored: frozen registry takes no new observations
+                node.publish()
+                self.assertEqual(json.loads(published[0].data), registry)
+                shown = [m for m in markers[0].markers if m.ns == 'aruco_label']
+                self.assertEqual([m.text for m in shown], ['ID 10 [confirmed]'])
+                self.assertEqual(json.loads(path.read_text()), registry)
+            finally:
+                node.destroy_node(); rclpy.shutdown()
+
 
 if __name__ == '__main__':
     unittest.main()

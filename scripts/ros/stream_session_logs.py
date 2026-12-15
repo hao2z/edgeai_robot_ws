@@ -413,7 +413,7 @@ def follow(directory):
     directory = Path(directory)
     names = ('sim', 'nav', 'explore', 'rviz', 'rosout', 'watch', 'alignment', 'authority', 'perception', 'suspects',
              'scan360', 'observation', 'target-search', 'rescue', 'cooperative', 'cooperative-nav', 'mission', 'localization', 'joint-mapping', 'fleet-exploration','fleet-search','fleet-rescue',
-             'edge-session', 'edge-start', 'stage-manager', 'mission-stage', 'bridge')
+             'edge-session', 'edge-start', 'stage-manager', 'mission-stage', 'bridge', 'robot-runtime')
     for name in names:
         (directory / f'{name}.log').touch(exist_ok=True)
     handles = {name: (directory / f'{name}.log').open(encoding='utf-8', errors='replace')

@@ -19,6 +19,10 @@ class Parameters:
     kp: tuple = (.6, .6)
     ki: tuple = (.8, .8)
     integral_limit_duty: float = .05
+    # Motor deadband (static friction) compensation: duty added in the direction
+    # of a moving wheel setpoint, so small speed commands still turn the wheel.
+    static_friction_duty: tuple = (0., 0.)
+    static_friction_min_speed_m_s: float = .005
     velocity_filter_tau_s: float = .08
     control_rate_hz: float = 20.
     command_timeout_s: float = .3
@@ -51,8 +55,11 @@ class Parameters:
         for signs in (self.encoder_signs, self.motor_signs):
             if any(x not in (-1, 1) for x in signs):
                 raise ValueError('Encoder/motor signs must be -1 or +1')
-        if any(x < 0 for pair in (self.kp, self.ki, self.feedforward_duty_per_m_s) for x in pair):
-            raise ValueError('PI/feedforward gains must be nonnegative')
+        if any(x < 0 for pair in (self.kp, self.ki, self.feedforward_duty_per_m_s,
+                                  self.static_friction_duty) for x in pair):
+            raise ValueError('PI/feedforward/static friction gains must be nonnegative')
+        if any(x >= self.max_duty for x in self.static_friction_duty):
+            raise ValueError('static_friction_duty must stay below max_duty')
 
 
 def clamp(value, limit):
@@ -137,6 +144,12 @@ class WheelVelocity:
             error = self.setpoint[i] - self.measured[i]
             proposed = clamp(self.integral[i] + self.p.ki[i] * error * dt, self.p.integral_limit_duty)
             feedforward = self.p.feedforward_duty_per_m_s[i] * self.setpoint[i]
+            if abs(self.setpoint[i]) >= self.p.static_friction_min_speed_m_s:
+                # Breakaway only: full boost while the wheel is still, fading to
+                # zero as its measured speed reaches the setpoint (PI does the rest).
+                moving = max(0., self.measured[i] * math.copysign(1., self.setpoint[i]))
+                share = max(0., 1. - moving / abs(self.setpoint[i]))
+                feedforward += math.copysign(self.p.static_friction_duty[i] * share, self.setpoint[i])
             raw = feedforward + self.p.kp[i] * error + proposed
             if abs(raw) <= self.p.max_duty or error * raw < 0:
                 self.integral[i] = proposed

@@ -2,6 +2,8 @@
 """Shared RViz runtime configuration for ordinary and static-map fleet missions."""
 from pathlib import Path
 import sys,yaml,os
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from robot_colors import rviz_color
 from copy import deepcopy
 source,output=map(Path,sys.argv[1:3]);config=yaml.safe_load(source.read_text())
 manager=config['Visualization Manager']
@@ -25,7 +27,7 @@ for display in manager['Displays']:
     if sys.argv[3]=='true' and display.get('Name')=='SLAM map (occupancy)':
         display['Name']='True map (world coordinates)'
     if sys.argv[4]=='rpp' and display.get('Name')=='Local trajectory (pink)':
-        display['Name']='RPP collision arc (pink)';display['Topic']['Value']='/lookahead_arc'
+        display['Name']='RPP collision arc (pink)';display['Topic']['Value']='/lookahead_collision_arc'
 if sys.argv[4]=='rpp':
     manager['Displays'].append({'Class':'rviz_default_plugins/PointStamped',
         'Name':'RPP lookahead point','Enabled':True,'Value':True,
@@ -34,10 +36,9 @@ if sys.argv[4]=='rpp':
 configured_names=nav['bt_navigator']['ros__parameters'].get('recovery_robot_names') or ['robot1']
 names=os.environ.get('EDGEAI_ROBOT_NAMES', ','.join(configured_names)).split(',')
 primary=names[0]
-path_colors=('90; 255; 125','255; 240; 80','110; 235; 255','255; 120; 210')
 for display in manager['Displays']:
     if display.get('Topic',{}).get('Value')=='/local_costmap/published_footprint':
-        display.update(Name='Robot footprint',Enabled=True,Value=True,Color=path_colors[0])
+        display.update(Name='Robot footprint',Enabled=True,Value=True,Color=rviz_color(primary))
 if len(names)>1:
     shared=[]
     groups=[[] for _ in names]
@@ -55,16 +56,16 @@ if len(names)>1:
             update=item.get('Update Topic',{})
             if update.get('Value','').startswith('/'):
                 update['Value']='/'+robot+update['Value']
-            if topic in ('/plan','/local_plan','/lookahead_arc'):
-                item['Color']=path_colors[index % len(path_colors)]
+            if topic in ('/plan','/local_plan','/lookahead_collision_arc'):
+                item['Color']=rviz_color(robot,index)
                 label='Global path' if topic=='/plan' else 'Local path / arc'
                 item['Name']=label+' · '+robot
-                if topic=='/plan':
-                    item['Line Style']='Lines'
-                    item['Line Width']=.025
+                # Lines ignores width and renders 1 px; Billboards stays visible remotely.
+                item['Line Style']='Billboards'
+                item['Line Width']=.04 if topic=='/plan' else .02
             if topic=='/local_costmap/published_footprint':
                 item.update(Name='Robot footprint · '+robot,Enabled=True,Value=True,
-                            Color=path_colors[index % len(path_colors)])
+                            Color=rviz_color(robot,index))
             if topic.endswith('/costmap'):
                 item['Enabled']=item['Value']=False
             if topic=='/truth/markers':

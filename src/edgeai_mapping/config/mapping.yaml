@@ -8,7 +8,8 @@ initial_pose_perturbation: # 仅仿真：扰动Gazebo实际起点，建图使用
   yaw_std_deg: 3.33 # 零均值高斯朝向标准差，单位度；超过上限重采样。
   seed: null # null每轮随机；填整数可复现，实际种子和误差保存到实验目录。
   max_attempts: 100 # 避免与静态障碍或其他车辆重叠；无合法位置时明确报错。
-min_known_area_m2: 20.0
+# 建图完成的已知面积门槛 min_known_area_m2 随场地而定，写在各场地配置
+# （config/arenas/robots_*.yaml、真机 real_test.yaml）中，此处不设默认值。
 # 无前沿且面积不足时，最多换位补充探索 3 次，然后报告建图不完整。
 supplement_attempts: 3
 reposition_timeout_s: 60.0

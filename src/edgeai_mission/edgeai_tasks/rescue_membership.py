@@ -13,9 +13,8 @@ class RescueMembership:
         self.join_waiting = set()
         self.retiring = set()
         self.quarantined = {}
-        prefix = '/mapping/runtime' if self.c.get('coordinator_host') == 'r1' else '/mission/stages'
         self.subscriptions.append(self.node.create_subscription(
-            String, prefix+'/state', self.runtime_membership,
+            String, '/mission/stages/state', self.runtime_membership,
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)))
 
     def runtime_membership(self, message):

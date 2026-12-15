@@ -22,6 +22,14 @@ The second prompt section describes only robot startup status, global positions,
 
 ## Update the prompt during a run
 
+Task 2B requests and direct `Reply -Prompt` requests disable thinking by default with
+`chat_template_kwargs.enable_thinking=false`. An explicit `-RequestFile` retains its own settings.
+The planner's JSON schema requires both `required_robots` and `robot_count` for every ordinary
+rescue or navigation assignment. An empty robot list lets the coordinator select participants.
+The count is the total team size, which can exceed
+the number of named robots. Reinforcement instead accepts either `robot_count` (new total)
+or `additional_robots` (increment), never both, together with `required_robots`.
+
 Save edits to `scripts/llm/task2b-prompt.txt`, then run:
 
 ```powershell
@@ -41,7 +49,7 @@ This copies only the prompt and `task2b-example-request.json` into both existing
 
 The launcher opens the console when Task 2B is ready. In the default `-CoordinatorHost r1` mode, the console uses the authenticated R1 command service on port 18989. R1 loads the session's current map and robot configuration, runs inference, streams output and validates the plan. Type `y` to confirm or decline to discard it. Confirmed instructions replace only work owned by explicitly assigned robots by default; unrelated work continues. Unmentioned tasks keep their navigation and completion state. Only explicitly canceled or reassigned actions wait for their own cancellation result. Completed rescue records remain available. Enter on an empty prompt closes the console. Use the second command to reopen it while Task 2B is accepting instructions. Type `:quit` to finish Task 2B.
 
-Use `-Task2BPlan <plan.yaml>` for a fixed plan or `-DisableTask2B` to omit the stage. For a WSL-only **local coordinator** run, set `EDGEAI_COORDINATOR_HOST=local` and `EDGEAI_TASK2B_INTERACTIVE=true`. After the run directory contains `task2b-ready`, run `python3 scripts/llm/task2b-console.py <run-directory> --url <R1-inference-URL>`. This console calls the inference endpoint directly. Both modes use recent instructions, plans and available task outcomes from the same run as planning context.
+Use `-Task2BPlan <plan.yaml>` for a fixed plan or `-DisableTask2B` to omit the stage. All mission types use the authenticated R1 command service; there is no local inference/plan-writing fallback. Recent instructions, plans and available task outcomes from the same run form the planning context.
 
 R1 saves interactive requests and their validation state under `task2b-round-N/`. The round's `inference.jsonl` records the instruction, inference request, reported model, output and validation outcome. Round result files and `instruction-result-*.json` record execution. The Windows launcher records console events in `task2b-console.log`. Stage submissions and the workstation’s separate `local_only` truth audit follow the [R1 submission procedure](fleet-task-coordination.md#r1-通信准备). Historical runs are described in the [Task 2B experiment notes](history/task2b-experiments-2026-11-22.md).
 

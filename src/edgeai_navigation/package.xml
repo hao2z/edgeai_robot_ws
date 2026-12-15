@@ -19,6 +19,8 @@
   <depend>nav2_msgs</depend>
   <depend>rclcpp_action</depend>
   <depend>nav2_rotation_shim_controller</depend>
+  <depend>nav2_controller</depend>
+  <depend>angles</depend>
   <exec_depend>nav2_smac_planner</exec_depend>
   <exec_depend>nav2_bringup</exec_depend>
   <exec_depend>nav2_common</exec_depend>

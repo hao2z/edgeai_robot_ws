@@ -147,21 +147,10 @@ fi
 echo "ROS backend=$EDGEAI_ROS_BACKEND controller=$controller arena=$arena domain=$domain duration=${duration}s runtime=$EDGEAI_RUNTIME_PROFILE gui=$EDGEAI_GUI rviz=$EDGEAI_RVIZ fps=$EDGEAI_RVIZ_FPS"
 if [[ ${EDGEAI_NAVIGATION_TEST:-false} != true && ${EDGEAI_TURN_TEST:-false} != true &&
       ${EDGEAI_RECOVERY_TEST:-false} != true ]]; then
+    bash "$PROJECT_ROOT/scripts/ros/ros-command.sh" python3 "$PROJECT_ROOT/scripts/ros/check_robot_runtime.py"
     if [[ ${EDGEAI_COORDINATOR_HOST:-r1} == r1 ]]; then
         python3 "$PROJECT_ROOT/scripts/remote/check_runtime.py"
     fi
-    mission_source="$PROJECT_ROOT/src/edgeai_mission"
-    mission_bin="$EDGEAI_BUILD_ROOT/install/edgeai_mission/lib/edgeai_mission"
-    for binary in mission_coordinator task_executor; do
-        executable="$mission_bin/$binary"
-        if [[ ! -x $executable || "$mission_source/src/$binary.cpp" -nt $executable ||
-              "$mission_source/src/mission_process.hpp" -nt $executable ||
-              "$PROJECT_ROOT/src/edgeai_interfaces/action/ExecuteTask.action" -nt $executable ]]; then
-            echo "Mission executable missing or out of date: $binary." >&2
-            echo 'Run: bash scripts/setup/build-workspace.sh --packages-select edgeai_mission' >&2
-            exit 1
-        fi
-    done
 fi
 if $check_only; then
     for package in edgeai_interfaces edgeai_runtime edgeai_simulation edgeai_mapping edgeai_navigation edgeai_exploration edgeai_perception edgeai_mission; do

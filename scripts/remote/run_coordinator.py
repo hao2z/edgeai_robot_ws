@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run all mission decisions in the edge DDS domain; bootstrap through ROS."""
+"""Own fleet orchestration on R1; robots own only their local lifecycle."""
 import argparse
 import json
 import os
@@ -17,7 +17,7 @@ def main():
     p.add_argument('--root', type=Path, required=True)
     p.add_argument('--operator-start', action='store_true', help='Preserve robot runtime and wait for an explicit stage')
     args = p.parse_args()
-    source_paths = [str(args.root/path) for path in ('src/edgeai_mission', 'src/edgeai_runtime', 'src/edgeai_mapping',
+    source_paths = [str(args.root/path) for path in ('src/edgeai_mission', 'src/edgeai_mission/scripts', 'src/edgeai_runtime', 'src/edgeai_mapping',
         'src/edgeai_navigation', 'src/edgeai_navigation/scripts', 'src/edgeai_exploration')]
     sys.path[:0] = source_paths
     os.environ['PYTHONPATH'] = os.pathsep.join(source_paths+[os.environ.get('PYTHONPATH', '')])
@@ -25,51 +25,35 @@ def main():
     from rclpy.executors import MultiThreadedExecutor
     from std_srvs.srv import Trigger
     from ament_index_python.packages import get_package_prefix
-    from edgeai_runtime.runtime_resources import install
-    from stage_proxy import StageProxy
+    from stage_manager import StageManager
     from telemetry_receiver import create_receiver
 
     args.directory.mkdir(parents=True, exist_ok=True)
     import fcntl
     lock = (args.directory/'.coordinator.lock').open('w')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    rclpy.init(args=['--ros-args', '-p', 'use_sim_time:=false'],
-                signal_handler_options=rclpy.signals.SignalHandlerOptions.NO)
     stopping = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
     signal.signal(signal.SIGINT, lambda *_: stopping.set())
-    node = rclpy.create_node('edge_coordinator_bootstrap')
-    client = node.create_client(Trigger, '/mapping/runtime/snapshot')
-    deadline = time.monotonic()+120.
-    child = proxy = receiver = executor = hub = scan_router = None
+    node = None
+    child = proxy = receiver = executor = hub = scan_router = event_stream = None
     try:
-        print('[INFO] R1 waiting for robot runtime snapshot over ROS bridge', flush=True)
-        while not client.service_is_ready():
-            if stopping.is_set():
-                return 130
-            if time.monotonic() >= deadline:
-                raise TimeoutError('Robot runtime snapshot unavailable')
-            rclpy.spin_once(node, timeout_sec=.1)
-        future = client.call_async(Trigger.Request())
-        while not future.done():
-            if stopping.is_set():
-                return 130
-            if time.monotonic() >= deadline:
-                raise TimeoutError('Robot runtime snapshot timed out')
-            rclpy.spin_once(node, timeout_sec=.1)
-        response = future.result()
-        if not response.success:
-            raise RuntimeError(response.message)
-        config_path = install(json.loads(response.message), args.directory, args.root)
+        from session_bootstrap import load
+        from coordinator_resources import register
+        config_path = load(args.directory, args.root)
         config = json.loads(config_path.read_text())
+        register(args.root, args.directory)
+        # Both physical and simulated fleets use this authoritative reducer.
+        with (args.directory/'event-stream.log').open('ab') as output:
+            event_stream = subprocess.Popen([sys.executable,
+                str(args.root/'scripts/ros/stream_session_logs.py'),str(args.directory)],
+                env=dict(os.environ,EDGEAI_ROBOT_NAMES=','.join(config['fleet']['robots'])),
+                stdout=output,stderr=subprocess.STDOUT,start_new_session=True)
         from edgeai_runtime.clock_config import ros_time_argument
-        print('[INFO] R1 runtime synchronized; starting stage proxy, telemetry receiver and mission coordinator', flush=True)
-        node.destroy_node()
-        node = None
-        rclpy.shutdown()
+        print('[INFO] R1 resources ready; starting direct stage owner and per-robot clients', flush=True)
         rclpy.init(args=['--ros-args','-p',ros_time_argument(config)],
             signal_handler_options=rclpy.signals.SignalHandlerOptions.NO)
-        proxy = StageProxy(config, config_path)
+        proxy = StageManager(config, config_path)
         receiver = create_receiver(config)
         executor = MultiThreadedExecutor(num_threads=4)
         executor.add_node(proxy)
@@ -110,6 +94,9 @@ def main():
         executor.add_node(supervisor)
         from edgeai_runtime.log_relay import FleetLogCollector
         log_collector = FleetLogCollector(supervisor, config, args.directory)
+        if config.get('use_sim_time',False):
+            from truth_log_collector import TruthLogCollector
+            truth_collector = TruthLogCollector(supervisor, config, args.directory)
         child=launch(operator_start=args.operator_start)
         print(f'[INFO] R1 mission coordinator running (pid={child.pid})', flush=True)
         reported_exit=False
@@ -144,10 +131,14 @@ def main():
             os.killpg(child.pid, signal.SIGKILL)
         return child.wait()
     finally:
+        if event_stream is not None and event_stream.poll() is None:
+            event_stream.terminate()
+            try:event_stream.wait(timeout=5)
+            except subprocess.TimeoutExpired:event_stream.kill();event_stream.wait()
         if child is not None and child.poll() is None:
             os.killpg(child.pid, signal.SIGTERM)
         if proxy:
-            proxy.stopping.set()
+            proxy.shutting_down.set()
         if executor:
             executor.shutdown(wait_for_threads=True)
         if 'supervisor' in locals():
@@ -163,7 +154,7 @@ def main():
             scan_router.destroy_node()
         if node:
             node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():rclpy.shutdown()
         lock.close()
 
 

@@ -16,6 +16,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'edgeai_runtime'))
 from edgeai_runtime.clock_config import use_sim_time
 
 
+def merge_rules(base, patch):
+    """Arena rescue rules patch nested sections key by key, not replace them."""
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            merge_rules(base[key], value)
+        else:
+            base[key] = value
+    return base
+
+
 def mission_targets(targets_file, cooperative, selection='', count=0):
     arena = yaml.safe_load(Path(targets_file).read_text())['targets']
     known = {row['id']: row['type'] for row in arena}
@@ -87,6 +97,7 @@ def load_task2b_plan(path, required_targets, robot_names=None, dependency_target
     task_fields = {
         'target_id', 'requires_success', 'robots', 'operation', 'location', 'rescue_type',
         'update', 'robot_count', 'additional_robots', 'required_robots', 'radius_m', 'dwell_s',
+        'repeat_of',
     }
     tasks = {}
     for row in plan['tasks']:
@@ -98,9 +109,19 @@ def load_task2b_plan(path, required_targets, robot_names=None, dependency_target
             raise ValueError('Task 2B update must be assign or reinforce')
         reinforce = update == 'reinforce'
         target, deps = row['target_id'], row['requires_success']
+        # A repeated visit to a known target is a fresh virtual ID at that
+        # target's localized pose, so each visit keeps its own task identity.
+        repeat = row.get('repeat_of')
+        if 'repeat_of' in row:
+            if type(repeat) is not int or repeat not in known:
+                raise ValueError(f'repeat_of must name a known target, got {repeat!r}')
+            if reinforce or 'location' in row:
+                raise ValueError('repeat_of cannot be combined with reinforce or location')
         if (type(target) is not int or not 0 <= target <= 2147483647
-                or (target not in known and 'location' not in row)):
+                or (target not in known and 'location' not in row and repeat is None)):
             raise ValueError(f'Task 2B target {target!r} not in selected arena targets')
+        if repeat is not None and target in manifest:
+            raise ValueError('Virtual targets must use a new target ID')
         if target in tasks:
             raise ValueError(f'Duplicate Task 2B target ID: {target}')
         if not isinstance(deps, list) or any(type(dep) is not int for dep in deps) or len(set(deps)) != len(deps):
@@ -139,7 +160,7 @@ def load_task2b_plan(path, required_targets, robot_names=None, dependency_target
             else:raise ValueError('Use arena x/y or relative_to/east_m/north_m')
             if any(type(v) not in (int,float) or not math.isfinite(v) for v in values):
                 raise ValueError('Location must contain finite coordinates')
-        kind = row.get('rescue_type', known.get(target, 'single'))
+        kind = row.get('rescue_type', known.get(repeat if repeat is not None else target, 'single'))
         if kind not in ('single', 'cooperative'):
             raise ValueError('Invalid rescue type')
         if operation == 'navigate':
@@ -174,10 +195,19 @@ def load_task2b_plan(path, required_targets, robot_names=None, dependency_target
             task['operation'] = operation
         if not reinforce or 'robots' in row:
             task['robots'] = robots
-        for field in ('location', 'robot_count', 'additional_robots', 'required_robots', 'radius_m', 'dwell_s'):
+        for field in ('location', 'robot_count', 'additional_robots', 'required_robots', 'radius_m', 'dwell_s',
+                      'repeat_of'):
             if field in row:
                 task[field] = row[field]
         tasks[target] = task
+    # repeat_of only disambiguates a second visit; the original visit must be in
+    # this plan or the active plan. Otherwise it is a substitute target
+    # (observed: "rescue target 9" became repeat_of 1).
+    planned = set(tasks) | {row['id'] for row in existing_targets}
+    for target, task in tasks.items():
+        if 'repeat_of' in task and task['repeat_of'] not in planned:
+            raise ValueError(f"Task 2B target {target}: repeat_of {task['repeat_of']} needs that target "
+                             'in this plan or the active plan; use the target ID itself for a single visit')
     pending = {target: {int(dep.removeprefix('target_')) for dep in task['requires_success']} for target, task in tasks.items()}
     for name, deps in pending.items():
         unknown = deps - tasks.keys() - external_targets
@@ -215,7 +245,7 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
         # The arena chooses the distance reference. A template may have a
         # marker-centred radius that does not apply to this arena.
         c.pop('target_radius_m', None)
-        c.update(rescue_rules['single'])
+        merge_rules(c, rescue_rules['single'])
     if c.get('goal_source') == 'detected_target':
         c.pop('target_id', None)
         c['allowed_target_ids'] = [target['id'] for target in required_targets if target['type'] == 'single']
@@ -223,7 +253,7 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
     (directory/'rescue-config.yaml').write_text(yaml.safe_dump(c, sort_keys=False))
     (directory/'target-search-config.yaml').write_text(yaml.safe_dump(search, sort_keys=False))
     coop = yaml.safe_load((source/'cooperative_rescue.yaml').read_text())
-    coop.update(rescue_rules.get('cooperative', {}))
+    merge_rules(coop, rescue_rules.get('cooperative', {}))
     cooperative_targets = [t['id'] for t in required_targets if t['type'] == 'cooperative']
     if cooperative_targets:
         coop['target_id'] = cooperative_targets[0]
@@ -250,8 +280,9 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
     if count not in (1,2,3,4) or (count==1 and cooperative):
         raise ValueError('Integrated missions support 1..4 robots; cooperative rescue needs at least two')
     robots=entries[:count]
-    if [r['name'] for r in robots]!=[f'robot{i+1}' for i in range(count)]:
-        raise ValueError(f'Expected {count} ordered robot entries in the spawn configuration')
+    names=[r['name'] for r in robots]
+    if len(names)!=count or len(set(names))!=count or not set(names)<= {'robot1','robot2','robot3','robot4'}:
+        raise ValueError(f'Expected {count} unique registered robot entries in the spawn configuration')
     poses=[r['pose'] for r in robots]
     if any(len(pose)!=6 or not all(math.isfinite(v) for v in pose) for pose in poses):
         raise ValueError('Robot spawn poses must contain six finite values')
@@ -263,9 +294,20 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
                 or len(set(group))!=len(group) or not set(group)<=known):
             raise ValueError(key+' must explicitly list unique registered robot names')
     primary=next(r for r in robots if r['name']==manifest['mapping_robots'][0])['pose']
+    # Arena axes (Task 2B, LLM status, physical scenes): +Y = the first mapping
+    # robot's initial heading. Gazebo shares those axes only if it faces +Y.
+    if abs(math.remainder(primary[5]-math.pi/2,2*math.pi))>1e-3:
+        raise ValueError(manifest['mapping_robots'][0]+' must start facing +Y (yaw 1.5707963) to define the arena frame')
     start=[*primary[:2],primary[5]]
     spawn_priors={r['name']:relative(start,[*pose[:2],pose[5]]) for r,pose in zip(robots,poses)}
     mapping=yaml.safe_load((root/'src/edgeai_mapping/config/mapping.yaml').read_text())
+    # The known-area completion threshold depends on the arena, so each arena
+    # file (simulation robots_*.yaml or physical scene) states it explicitly.
+    if 'min_known_area_m2' in mapping:
+        raise ValueError('min_known_area_m2 belongs in the arena configuration, not mapping.yaml')
+    if 'min_known_area_m2' not in manifest:
+        raise ValueError('Arena configuration must set min_known_area_m2: '+str(robots_file))
+    mapping['min_known_area_m2']=float(manifest['min_known_area_m2'])
     noise = mapping.get('initial_pose_perturbation', {})
     # Deliberate estimation error belongs to simulation, never hardware starts.
     if not use_sim_time():
@@ -353,8 +395,6 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
     placement['r1_endpoint']=os.environ.get('EDGEAI_R1_ENDPOINT',placement['r1_endpoint'])
     if placement['mode']!='distributed':
         raise ValueError('Integrated mapping requires EDGEAI_DEPLOYMENT_MODE=distributed, including single-robot missions')
-    if placement['session_host'] not in settings['fleet']['robots']:
-        raise ValueError('Unknown session_host in deployment.yaml')
     settings['deployment']=placement
     sys.path[:0] = [str(root/'src/edgeai_runtime'), str(root/'src/edgeai_mapping')]
     from edgeai_runtime.deployment import configure_robot_domains

@@ -13,6 +13,9 @@ POLICIES = {
     'frontier': ('frontier_goal_checker', 'GridBasedFrontier'),
     'cooperative': ('cooperative_goal_checker', 'GridBasedCooperative'),
 }
+# Upstream Nav2 shim and our latest-TF fork share parameters and policy handling.
+SHIM_PLUGINS = ('nav2_rotation_shim_controller::RotationShimController',
+                'edgeai_navigation::LatestTfRotationShim')
 CONTROLLERS = {'position':'FollowPath','heading':'FollowPathHeading','rescue':'FollowPathRescue',
                'frontier':'FollowPathFrontier','cooperative':'FollowPathCooperative'}
 
@@ -92,7 +95,7 @@ def configure_controllers(config, profile_dir=None):
         elif primary=='nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController':
             if type(follow.get('allow_reversing',False)) is not bool:
                 raise ValueError('allow_reversing must be a boolean: '+policy)
-        if follow['plugin']=='nav2_rotation_shim_controller::RotationShimController':
+        if follow['plugin'] in SHIM_PLUGINS:
             rpp_shim=primary=='nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController'
             if rpp_shim and not (heading or align_start):
                 follow['plugin']=primary

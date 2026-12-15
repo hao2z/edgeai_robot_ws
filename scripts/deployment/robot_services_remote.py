@@ -22,7 +22,9 @@ def alive(record):
 
 def stop(records):
     # Keep the bridge while the agent cancels its owned profiles.
-    for name in ('shared', 'agent', 'adapter', 'bridge'):
+    # Also stop owned processes recorded by earlier deployments before upgrade.
+    order=list(dict.fromkeys(['agent', 'adapter']+[name for name in records if name!='bridge']+['bridge']))
+    for name in order:
         record = records.get(name)
         if not record or not alive(record):
             continue
@@ -52,13 +54,17 @@ def main(request):
             return dict(ok=True, operation='stopped')
         desired = dict(session=request['session'], enable_motion=request['enable_motion'],
                        config_sha256=request['config_sha256'])
+        replaced = None
         if any(alive(r) for r in records.values()):
             required = ['bridge', 'adapter', 'agent']
-            if request['config']['deployment']['session_host'] == request['robot']:
-                required.append('shared')
             if all(alive(records.get(n, {})) for n in required) and all(state.get(k) == v for k, v in desired.items()):
                 return dict(ok=True, operation='already_running', **state)
-            raise RuntimeError('Existing services are partial or use another configuration; stop them before restarting')
+            if not request.get('replace'):
+                raise RuntimeError('Existing services are partial or use another configuration; stop them before restarting')
+            # Only processes recorded in this team-owned state file are signalled.
+            replaced = state.get('session')
+            stop(records)
+            statefile.unlink(missing_ok=True)
         project = ROOT / 'project'
         for path in (ROOT/'env.sh', project/'scripts/deployment/runtime.py', directory/'bridge.key', directory/'bridge-binary'):
             if not path.is_file():
@@ -99,14 +105,6 @@ def main(request):
                         agent=ros_command(['python3', '-u', str(project/'scripts/deployment/runtime.py'),
                             'robot', '--config', str(source), '--robot', request['robot'],
                             '--directory', str(ROOT/'runtime/sessions'/request['session'])]))
-        if config['deployment']['session_host'] == request['robot']:
-            sys.path.insert(0, str(project/'scripts/deployment'))
-            from runtime import bootstrap
-            shared = bootstrap(config, project, ROOT/'runtime/shared'/request['session'], request['robot'])
-            from edgeai_runtime.deployment import install_robot_bundle
-            install_robot_bundle(request['resources'], json.loads(shared.read_text()))
-            commands['shared'] = ros_command(['python3', '-u', str(project/'scripts/deployment/runtime.py'),
-                'shared', '--config', str(shared), '--robot', request['robot']])
         records = {}
         try:
             for name, command in commands.items():
@@ -127,8 +125,11 @@ def main(request):
             stop(records)
             statefile.unlink(missing_ok=True)
             raise
-        return dict(ok=True, operation='processes_started', **desired, processes=records,
-                    note='Process startup checked; R1 must confirm ROS management readiness')
+        result = dict(ok=True, operation='processes_started', **desired, processes=records,
+                      note='Process startup checked; R1 must confirm ROS management readiness')
+        if replaced is not None:
+            result['replaced_session'] = replaced
+        return result
 
 
 if __name__ == '__main__':

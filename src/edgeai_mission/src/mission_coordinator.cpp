@@ -86,7 +86,11 @@ public:
     config = declare_parameter<std::string>("config", "");
     c = readJson(config); directory = c.at("directory").get<std::string>();
     operator_start = declare_parameter<bool>("operator_start",false);
-    if(operator_start && fs::exists(directory/"coordinator-checkpoint.json")) {
+    // A session resumed from an earlier session's map/targets starts from the
+    // checkpoint R1 staged for it (stage "rescue", localization not yet ready),
+    // without waiting for an operator.
+    const bool resumed = c.contains("resumed_from");
+    if((operator_start || resumed) && fs::exists(directory/"coordinator-checkpoint.json")) {
       const auto saved=readJson(directory/"coordinator-checkpoint.json");
       if(saved.at("session")!=directory.filename().string()) {
         throw std::runtime_error("Coordinator checkpoint belongs to another session");

@@ -8,7 +8,6 @@ import subprocess
 import time
 
 from bridge_config import REMOTE_CYCLONEDDS_URI
-from simulation_routes import routes
 
 ROOT = Path('/opt/edgeai/project')
 RESULTS = Path('/opt/edgeai/results')
@@ -20,11 +19,12 @@ def run(a):
     env = dict(os.environ, EDGEAI_BUILD_ROOT='/opt/edgeai/benchmark-build',
                EDGEAI_NATIVE_CACHE='/opt/edgeai/benchmark-cache', EDGEAI_ROS_BACKEND='native',
                EDGEAI_COORDINATOR_HOST='r1', EDGEAI_SESSION_DIR=str(directory),
-               EDGEAI_DEPLOYMENT_MODE='distributed', EDGEAI_EMBEDDED_COORDINATOR='true',
+               EDGEAI_DEPLOYMENT_MODE='distributed',
                EDGEAI_BRIDGE_BINARY='/opt/edgeai/monitor-bin/zenoh-bridge-ros2dds',
-               EDGEAI_SIMULATION_ROUTER_PORT='18998',
-               EDGEAI_R1_ENDPOINT='tcp/127.0.0.1:18998',
-               EDGEAI_SIMULATION_ROUTER_TOKEN_FILE=str(RESULTS/'monitor.key'),
+               EDGEAI_R1_ENDPOINT='tcp/130.237.11.123:18988',
+               EDGEAI_BRIDGE_TOKEN_FILE=str(RESULTS/'monitor.key'),
+               EDGEAI_R1_CONTROL_URL=os.environ['EDGEAI_R1_CONTROL_URL'],
+               EDGEAI_R1_CONTROL_KEY='/opt/edgeai/control/coordinator.key',
                EDGEAI_GUI='false', EDGEAI_RVIZ='false', EDGEAI_HEADLESS_RENDERING='true',
                EDGEAI_ROS_DOMAIN=str(a.domain), ROS_DOMAIN_ID=str(a.domain),
                RMW_IMPLEMENTATION='rmw_cyclonedds_cpp', CYCLONEDDS_URI=REMOTE_CYCLONEDDS_URI,
@@ -38,7 +38,6 @@ def run(a):
     robots = [r['name'] for r in fleet['robots'][:None if count == 'auto' else count]]
     env['EDGEAI_RVIZ_FPS'] = '15'
     env['EDGEAI_TASK2B_INTERACTIVE'] = str(a.task2b_interactive).lower()
-    (directory/'monitor-routes.json').write_text(json.dumps(routes(robots,'local',images=a.images,costmaps=a.costmaps)))
     children=[]
     stopping=[False]
     signal.signal(signal.SIGTERM,lambda *_:stopping.__setitem__(0,True))
@@ -52,11 +51,6 @@ def run(a):
                                     session=a.session,domain=a.domain,robots=robots,
                                     images=a.images,costmaps=a.costmaps,task2b_interactive=a.task2b_interactive)))
     try:
-        start(['bash','scripts/ros/ros-command.sh','python3','scripts/remote/log_service.py','serve',
-               '--directory',str(directory),'--session-root',str(directory/'edge'),
-               '--inference-url','http://130.237.11.123:18080',
-               '--token-file',str(RESULTS/'monitor.key'),'--host','0.0.0.0','--port','18999'],'monitor-logs.log',
-               dict(env,ROS_DOMAIN_ID='196'))
         mission=start(['bash','scripts/ros/with-ros-env.sh','bash','scripts/simulation/run-autonomous-mission.sh',
                        str(a.duration),str(directory/'map'),'rpp',a.arena,'rectangle'],'launch.log')
         failed_monitors=set()
@@ -68,11 +62,12 @@ def run(a):
                     failed_monitors.add(child.pid)
             # Generate the normal per-fleet RViz configuration once runtime config exists.
             nav=directory/'nav2-runtime.yaml'
-            if nav.exists() and not (directory/'remote-monitor.rviz').exists():
-                subprocess.run(['python3','scripts/ros/prepare_session_rviz.py',
-                    'src/edgeai_exploration/rviz/exploration.rviz',str(directory/'remote-monitor.rviz'),
-                    'false','rpp',str(nav)],cwd=ROOT,env=dict(env,EDGEAI_ROBOT_NAMES=','.join(robots),EDGEAI_JOINT_MAPPING='true'),check=True)
-                from simulation_monitor import prepare_monitor_rviz
+            if nav.exists() and (directory/'mission-runtime.json').exists() and not (directory/'remote-monitor.rviz').exists():
+                arguments=['--images'] if a.images else []
+                arguments+=['--costmaps'] if a.costmaps else []
+                subprocess.run(['bash','scripts/ros/ros-command.sh','python3','scripts/deployment/prepare_monitor.py',
+                    '--directory',str(directory),*arguments],cwd=ROOT,env=env,check=True)
+                from fleet_monitor import prepare_monitor_rviz
                 prepare_monitor_rviz(directory/'remote-monitor.rviz', images=a.images, costmaps=a.costmaps)
             time.sleep(.5)
     finally:

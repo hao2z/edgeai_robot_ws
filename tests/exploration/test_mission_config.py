@@ -172,7 +172,9 @@ class MissionConfig(unittest.TestCase):
             self.assertGreaterEqual(search['search_clearance_m'],radius+.05-1e-8)
             self.assertNotIn('initial_relative_pose',c)
             self.assertEqual(c['required_targets'],[dict(id=1,type='single'),dict(id=2,type='cooperative')])
-            self.assertEqual(c['mapping'],yaml.safe_load((ROOT/'src/edgeai_mapping/config/mapping.yaml').read_text()))
+            # 建图门槛由场地配置提供，其余建图参数来自公共mapping.yaml。
+            mapping=dict(c['mapping']);mapping.pop('min_known_area_m2')
+            self.assertEqual(mapping,yaml.safe_load((ROOT/'src/edgeai_mapping/config/mapping.yaml').read_text()))
             self.assertGreater(c['mapping']['min_known_area_m2'],0.)
             self.assertIn('find_targets',c['task_trees'])
             self.assertTrue(c['cooperative']);self.assertTrue(c['rescue_enabled'])

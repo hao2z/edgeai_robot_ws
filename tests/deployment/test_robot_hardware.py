@@ -49,6 +49,18 @@ class HardwareStartupTest(unittest.TestCase):
         self.assertEqual(deployments, ['status', 'deploy', 'status'])
         self.assertEqual(commands, ['status', 'status', 'stop', 'start', 'check', 'status'])
 
+    def test_unchanged_hardware_sources_keep_running_stack_during_redeploy(self):
+        old = {'robot': 'robot2', 'name': 'grumpy', 'ok': True,
+               'output': json.dumps({'phase': 'ready', 'source_sha256': 'old', 'hardware_sha256': 'hw'})}
+        with patch.object(deploy_robots, 'hardware_digest', return_value='hw'):
+            result, deployments, commands, _ = self.run_start(
+                [old, self.deployment('building'), self.deployment()],
+                [{'ok': True}, {'ok': True, 'processes': [{'pid': 1}]},
+                 {'ok': True, 'operation': 'already_running'}, {'ok': True}])
+        self.assertTrue(result['ok'])
+        self.assertEqual(deployments, ['status', 'deploy', 'status'])
+        self.assertEqual(commands, ['status', 'status', 'start', 'check', 'status'])
+
     def test_earlier_build_finishes_before_new_sources_are_deployed(self):
         result, deployments, _, _ = self.run_start(
             [self.deployment('building', 'old'), self.deployment(digest='old'),

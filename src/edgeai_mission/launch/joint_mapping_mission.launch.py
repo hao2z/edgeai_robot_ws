@@ -8,7 +8,7 @@ from launch.actions import DeclareLaunchArgument, OpaqueFunction, IncludeLaunchD
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from ament_index_python.packages import get_package_share_directory
-from edgeai_nav.fleet_config import namespaced_config, configure_peer_costmaps, frontier_endpoint_geometry
+from edgeai_nav.fleet_config import namespaced_config, configure_peer_costmaps
 from edgeai_runtime.deployment import distributed, profile_process
 
 
@@ -42,6 +42,10 @@ def setup(context):
             '--ros-args','-p',ros_time_argument(runtime),'-p','robots:='+json.dumps(mappers)],output='screen')]
     frontier=yaml.safe_load((exploration/'config/frontier_exploration.yaml').read_text())
     template=frontier['frontier_explorer']['ros__parameters']
+    # Geometry was derived alongside Nav2 config on the deployment preparer.
+    # R1 does not install robot planner binaries or read their primitive files.
+    prepared=yaml.safe_load((directory/'robot1-frontier-runtime.yaml').read_text())['/**']['ros__parameters']
+    geometry={key:prepared[key] for key in ('frontier_footprint','frontier_heading_angles')}
     for robot in mappers:
         prefix='/'+robot
         folder=directory/robot;folder.mkdir(exist_ok=True)
@@ -54,7 +58,7 @@ def setup(context):
             params_file=nav_folder/'nav2-runtime.yaml'
             if robot!='robot1':params_file.write_text(yaml.safe_dump(config,sort_keys=False))
             actions.append(profile_process(runtime,directory,robot,'navigation'))
-        settings=dict(template,**frontier_endpoint_geometry(config))
+        settings=dict(template,**geometry)
         settings.update(use_sim_time=runtime.get('use_sim_time',True),autostart=False,map_topic='/map',robot_base_frame=robot+'/base_footprint',
             costmap_topic=prefix+'/global_costmap/costmap',local_costmap_topic=prefix+'/local_costmap/costmap',
             navigate_to_pose_action_name=prefix+'/navigation/assigned_frontier_to_pose',

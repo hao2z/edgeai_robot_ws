@@ -135,30 +135,7 @@ class StageRuntime(ProcessOwner):
                     (self.directory/'ready').unlink(missing_ok=True)
                     self.mapping=self.launch(['ros2','launch','edgeai_mission','mapping_runtime.launch.py',
                         'directory:='+str(self.directory)],'joint-mapping.log')
-                if self.perception is None or self.perception.poll() is not None:
-                    from edgeai_runtime.deployment import distributed
-                    root=Path(self.config['project_root'])
-                    parameters=root/'src/edgeai_perception/config'
-                    camera=self.config['perception']
-                    targets=','.join(str(t['id'])+':'+t['type'] for t in self.config['required_targets'])
-                    perception_command=['python3','-u',str(root/'src/edgeai_perception/scripts/aruco_targets.py'),
-                        '--suspect-config',str(parameters/'suspect_targets.yaml'),
-                        '--suspect-navigation-config',str(self.directory/'nav2-runtime.yaml'),
-                        '--suspect-panel-size',str(camera['panel_size_m']),
-                        '--ros-args','--params-file',str(parameters/'aruco_targets.yaml'),
-                        '-p',ros_time_argument(self.config),'-p','camera_robots:='+','.join(self.config['fleet']['mapping_robots']),
-                        '-p','dictionary:='+camera['dictionary'],'-p','marker_size_m:='+str(camera['marker_size_m']),
-                        '-p','target_types:='+targets,'-p','output_directory:='+str(self.directory)]
-                    if distributed(self.config):
-                        perception_command += ['-p','observation_role:=registry']
-                    self.perception=self.launch(perception_command,'perception.log')
-                    if distributed(self.config):
-                        for robot in self.config['fleet']['robots']:
-                            self.detectors.append(self.launch(['python3','-u',
-                                str(root/'src/edgeai_runtime/scripts/robot_profile_client.py'),
-                                '--robot',robot,'--profile','perception','--session',self.directory.name,
-                                '--use-sim-time',str(self.config.get('use_sim_time',True)).lower()],
-                                robot+'-detector-client.log'))
+                self.start_perception()
                 if not (self.directory/'ready').exists():
                     self.worker=self.launch(['python3','-u',str(Path(self.config['project_root'])/'scripts/ros/wait_mapping_runtime.py'),
                         str(self.directory)],'mapping-startup.log')
@@ -192,6 +169,10 @@ class StageRuntime(ProcessOwner):
                         result = state
                     else:
                         if self.localizer is None or self.localizer.poll() is not None or state.get('phase')=='FAILED':
+                            if self.config.get('resumed_from'):
+                                # Mapping (which starts perception) is skipped; robot activation
+                                # still enables each detector and RViz shows the copied targets.
+                                self.start_perception(frozen=True)
                             self.stop_localization()
                             (self.directory/'localization-state.json').unlink(missing_ok=True)
                             self.localizer = self.launch(['python3', '-u', self.config['localization_worker_script'],
@@ -246,6 +227,38 @@ class StageRuntime(ProcessOwner):
         finally:
             self.stop_process(self.worker)
             self.worker = None
+
+    def start_perception(self, frozen=False):
+        """ArUco registry plus per-robot detectors (own /<robot>/perception/set_enabled)."""
+        if self.perception is not None and self.perception.poll() is None:
+            return
+        self.stop_detectors()
+        from edgeai_runtime.deployment import distributed
+        root=Path(self.config['project_root'])
+        parameters=root/'src/edgeai_perception/config'
+        camera=self.config['perception']
+        targets=','.join(str(t['id'])+':'+t['type'] for t in self.config['required_targets'])
+        perception_command=['python3','-u',str(root/'src/edgeai_perception/scripts/aruco_targets.py'),
+            '--suspect-config',str(parameters/'suspect_targets.yaml'),
+            '--suspect-navigation-config',str(self.directory/'nav2-runtime.yaml'),
+            '--suspect-panel-size',str(camera['panel_size_m']),
+            '--ros-args','--params-file',str(parameters/'aruco_targets.yaml'),
+            '-p',ros_time_argument(self.config),'-p','camera_robots:='+','.join(self.config['fleet']['mapping_robots']),
+            '-p','dictionary:='+camera['dictionary'],'-p','marker_size_m:='+str(camera['marker_size_m']),
+            '-p','target_types:='+targets,'-p','output_directory:='+str(self.directory)]
+        if frozen:
+            # Resumed session: serve the copied registry without rewriting targets.json.
+            perception_command += ['-p','frozen_registry:='+str(self.directory/'targets.json')]
+        if distributed(self.config):
+            perception_command += ['-p','observation_role:=registry']
+        self.perception=self.launch(perception_command,'perception.log')
+        if distributed(self.config):
+            for robot in self.config['fleet']['robots']:
+                self.detectors.append(self.launch(['python3','-u',
+                    str(root/'src/edgeai_runtime/scripts/robot_profile_client.py'),
+                    '--robot',robot,'--profile','perception','--session',self.directory.name,
+                    '--use-sim-time',str(self.config.get('use_sim_time',True)).lower()],
+                    robot+'-detector-client.log'))
 
     @staticmethod
     def check(canceled, deadline, clock=time.monotonic):

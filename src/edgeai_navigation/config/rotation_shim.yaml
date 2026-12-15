@@ -1,12 +1,19 @@
 # RPP 外层的 Rotation Shim。任务可用 shim: {...} 覆盖对齐参数。
-plugin: nav2_rotation_shim_controller::RotationShimController
-# 普通到点和前沿的起步开关，各任务可覆盖。
+# 自研分支：转向用最新TF，不再在当前时刻TF上阻塞0.1s（实机每分钟12-44次失败）。
+plugin: edgeai_navigation::LatestTfRotationShim
+# 普通到点和前沿：起步时路径方向偏离>45°先原地对齐再交给RPP，各任务可覆盖。
+# false时RPP直接追偏后方的路径：前视点在车后会倒车弧行，长车尾易扫墙；
+# 不可靠RPP自转（use_rotate_to_heading与倒车互斥）。
 align_start_with_shim: true
 angular_dist_threshold: 0.785  # rad，约 45°
 angular_disengage_threshold: 0.5
 forward_sampling_distance: 0.3  # m
-simulate_ahead_time: 1.0  # s
+# s；原地转向前沿转向弧做碰撞前瞻。1.0s时贴墙/靠近对方车常误判"collision ahead"
+# （实机单次运行robot3 249次），转向被反复中断；0.5s按0.7 rad/s仍前瞻约0.35rad。
+simulate_ahead_time: 0.5
 rotate_to_heading_once: false
 rotate_to_goal_heading: true
 use_path_orientations: false
-closed_loop: true
+# false：转向指令从上一条指令积分而非从odom实测速度出发。实车电机死区约0.05 m/s，
+# 静止时按实测速度加速只得到死区内的小指令，表现为原地转向一顿一顿。与平滑器OPEN_LOOP一致。
+closed_loop: false

@@ -169,7 +169,7 @@ python3 -u "$PROJECT_ROOT/scripts/ros/stream_session_logs.py" "$temp_dir" 2>"$te
 tail_pid=$!
 sim_pid='' nav_pid='' explore_pid='' rviz_pid='' monitor_pid='' diagnostic_pid='' authority_pid='' command_probe_pid='' perception_pid='' scan_pid='' joint_pid=''
 mission_pid=''
-stage_manager_pid=''
+monitor_launcher_pid=''
 robot_agent_pids=()
 cleanup() {
     result=$?
@@ -194,8 +194,6 @@ cleanup() {
     # its supervisor keeps the bridges alive during that cancellation.
     [[ -z $mission_pid ]] || kill -TERM "$mission_pid" 2>/dev/null || true
     [[ -z $mission_pid ]] || wait "$mission_pid" 2>/dev/null || true
-    [[ -z $stage_manager_pid ]] || kill -TERM "$stage_manager_pid" 2>/dev/null || true
-    [[ -z $stage_manager_pid ]] || wait "$stage_manager_pid" 2>/dev/null || true
     for agent in "${robot_agent_pids[@]}"; do kill -TERM "$agent" 2>/dev/null || true; done
     for agent in "${robot_agent_pids[@]}"; do wait "$agent" 2>/dev/null || true; done
     [[ -z $monitor_pid ]] || kill -INT "$monitor_pid" 2>/dev/null || true
@@ -207,6 +205,12 @@ cleanup() {
     [[ -z $perception_pid ]] || wait "$perception_pid" 2>/dev/null || true
     [[ -z $authority_pid ]] || kill -INT "$authority_pid" 2>/dev/null || true
     [[ -z $rviz_pid ]] || kill -TERM -- "-$rviz_pid" 2>/dev/null || true
+    # The shared monitor is detached; stop only the worker this session recorded.
+    [[ -z $monitor_launcher_pid ]] || kill -TERM "$monitor_launcher_pid" 2>/dev/null || true
+    if [[ -f $temp_dir/monitor-ready.json ]]; then
+        python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from simulation_process import signal_record; signal_record(sys.argv[2])' \
+            "$PROJECT_ROOT/scripts/remote" "$temp_dir/monitor-ready.json" 2>/dev/null || true
+    fi
     # Stop the Gazebo update loop through transport before delivering signals.
     # Calling Stop() from a signal handler can race rendering sensor teardown.
     if [[ -n $sim_pid ]] && kill -0 "$sim_pid" 2>/dev/null; then
@@ -308,10 +312,9 @@ if [[ $mission_enabled == true ]]; then
     # Sensor adapters and agents must use the same per-robot DDS ownership.
     EDGEAI_ROBOT_DOMAINS=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["deployment"]["robot_domains"]))' "$temp_dir/mission-runtime.json")
     export EDGEAI_ROBOT_DOMAINS
-    ROS_DOMAIN_ID=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["deployment"]; print(d["robot_domains"][d["session_host"]])' "$temp_dir/mission-runtime.json")
+    ROS_DOMAIN_ID=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["deployment"]; print(next(iter(d["robot_domains"].values())))' "$temp_dir/mission-runtime.json")
     export ROS_DOMAIN_ID
     perception_args+=(-p "target_types:=$target_types")
-    mission_executable="$(ros2 pkg prefix edgeai_mission)/lib/edgeai_mission/mission_coordinator"
     if [[ ${EDGEAI_DEPLOYMENT_MODE:-centralized} == distributed ]]; then
         for robot in ${EDGEAI_ROBOT_NAMES//,/ }; do
             python3 -u "$PROJECT_ROOT/scripts/deployment/runtime.py" robot \
@@ -321,21 +324,10 @@ if [[ $mission_enabled == true ]]; then
             robot_agent_pids+=("$!")
         done
     fi
-    python3 -u "$PROJECT_ROOT/src/edgeai_mission/scripts/stage_manager.py" \
-        --config "$temp_dir/mission-runtime.json" --ros-args -p use_sim_time:=true \
-        >"$temp_dir/stage-manager.log" 2>&1 9>&- &
-    stage_manager_pid=$!
-    if [[ ${EDGEAI_EMBEDDED_COORDINATOR:-false} == true ]]; then
-        python3 -u "$PROJECT_ROOT/scripts/deployment/simulation_coordinator.py" \
-            --config "$temp_dir/mission-runtime.json" >"$temp_dir/edge-session.log" 2>&1 9>&- &
-    elif [[ ${EDGEAI_COORDINATOR_HOST:-r1} == r1 ]]; then
-        python3 -u "$PROJECT_ROOT/scripts/remote/session_client.py" \
-            --config "$temp_dir/mission-runtime.json" --domain "$ROS_DOMAIN_ID" \
-            >"$temp_dir/edge-session.log" 2>&1 9>&- &
-    else
-        "$mission_executable" --ros-args -p use_sim_time:=true -p "config:=$temp_dir/mission-runtime.json" \
-            >"$temp_dir/mission.log" 2>&1 9>&- &
-    fi
+    python3 -u "$PROJECT_ROOT/scripts/remote/session_client.py" \
+        --config "$temp_dir/mission-runtime.json" --domain "$ROS_DOMAIN_ID" \
+        --remote-domain "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["deployment"]["coordinator_domain"])' "$temp_dir/mission-runtime.json")" \
+        >"$temp_dir/edge-session.log" 2>&1 9>&- &
     mission_pid=$!
     event '固定规则任务树已启动；阶段调度与结果见 mission.log / mission-result.json'
 fi
@@ -385,6 +377,22 @@ if [[ ${EDGEAI_TARGET_SEARCH:-true} == true ]]; then
 fi
 fi
 if [[ $rviz == true ]]; then
+    if [[ $mission_enabled == true ]]; then
+        python3 "$PROJECT_ROOT/scripts/deployment/prepare_monitor.py" --directory "$temp_dir"
+        # Same detached monitor entry as remote simulation and physical missions:
+        # it waits for monitor-ready.json and reports failure instead of hiding it.
+        powershell=$(command -v powershell.exe || echo /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe)
+        (
+            if "$powershell" -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PROJECT_ROOT/Start-Mission-Monitor.ps1")" \
+                -SessionDirectory "$(wslpath -w "$temp_dir")" -Distro "${WSL_DISTRO_NAME:-Ubuntu-24.04}" \
+                -R1Address "${EDGEAI_R1_HOST:-130.237.11.123}" -Prepared; then
+                event '监控界面已打开：RViz、任务日志与指令窗口'
+            else
+                event '监控界面未能打开，任务继续运行；详见 monitor.log 与 monitor-worker-error.log'
+            fi
+        ) >"$temp_dir/monitor.log" 2>&1 9>&- &
+        monitor_launcher_pid=$!
+    else
     rviz_config="$exploration_dir/rviz/exploration.rviz"
     # Generate all modes so the depth display follows the actual runtime switch.
     if [[ -f $nav_config ]]; then
@@ -394,10 +402,11 @@ if [[ $rviz == true ]]; then
     setsid ros2 run rviz2 rviz2 -d "$rviz_config" \
         --ros-args -p use_sim_time:=true >"$temp_dir/rviz.log" 2>&1 9>&- &
     rviz_pid=$!
+    fi
 fi
 ready=false
 for _ in {1..150}; do
-    if ! kill -0 "$sim_pid" 2>/dev/null || ! kill -0 "${nav_pid:-$stage_manager_pid}" 2>/dev/null; then break; fi
+    if ! kill -0 "$sim_pid" 2>/dev/null || ! kill -0 "${nav_pid:-$mission_pid}" 2>/dev/null; then break; fi
     if [[ $mission_enabled == true ]]; then
         if [[ -f $temp_dir/ready ]]; then ready=true; break; fi
         sleep 1
@@ -474,11 +483,11 @@ if [[ $mission_enabled != true ]]; then explore_pid=$!; fi
 # Only OS process supervision remains here. The coordinator selects all mission stages.
 rescue_status=0
 if [[ $mission_enabled == true ]]; then
-    python3 - "$temp_dir/mission-processes.json" "$sim_pid" "$nav_pid" "$authority_pid" "$explore_pid" "$joint_pid" "$stage_manager_pid" <<'PROCESS_IDENTITIES'
+    python3 - "$temp_dir/mission-processes.json" "$sim_pid" "$nav_pid" "$authority_pid" "$explore_pid" "$joint_pid" <<'PROCESS_IDENTITIES'
 import json,sys
 from pathlib import Path
 record={}
-for name,pid in zip(('simulator','navigation','authority','explorer','joint_mapping','stage_manager'),sys.argv[2:]):
+for name,pid in zip(('simulator','navigation','authority','explorer','joint_mapping'),sys.argv[2:]):
     if not pid:continue
     record[name]=dict(pid=int(pid),start_ticks=Path('/proc/'+pid+'/stat').read_text().split()[21])
 p=Path(sys.argv[1]);tmp=p.with_suffix('.tmp');tmp.write_text(json.dumps(record));tmp.replace(p)

@@ -130,14 +130,17 @@ bash scripts/ros/ros-command.sh python3 scripts/deployment/hardware_adapter.py -
 
 配置入口是 `config/deployment.yaml`。默认 distributed 启用每车独立进程管理；
 原仿真入口在同一台主机模拟四个独立管理器。独立SLAM流程要求 distributed，单车也使用同一模式；
-旧 centralized 模式不再支持建图，启动时会明确报错，避免缺少R1地图中枢却一直等待。
+本地仿真、远端仿真与真机任务均只使用 distributed；StageManager 始终通过
+RobotRuntimeClient 调用各车 robot_agent，不再保留同机直接管理 Nav2 的分支。
+各车串行处理自身启停请求，已完成的相同请求直接确认；阶段切换复用已确认状态，
+不会重复启停。服务响应丢失时，可由请求之后发布的完成状态确认，仍保留操作总超时。
 不要在真实车上运行仿真入口。
 远端仿真与真机采用同一通信拓扑：每台机器人独立 DDS 域，各自唯一桥连接 R1 router。
 Gazebo 共享物理世界，但各车的传感器桥、状态发布器、agent 及其导航/SLAM/感知子进程
 均在所属机器人域运行；车间数据经 R1 转发，不共享 DDS 图。
 `deployment.robot_domains` 可显式指定每车域号；空表时从 `application_domain` 开始，
-`session_host` 使用该域，其余按配置顺序每次增加 2。默认远端四车为 198/200/202/204，
-协调器域 196，本机监控域 194。`session_host` 的域还承载阶段资源管理和仿真时钟入口。
+各车按配置顺序每次增加 2。默认远端四车为 198/200/202/204，
+协调器域 196，本机监控域 194。所有阶段与会话资源在 R1 的协调器域管理。
 同一容器内的 TCP 回环仍不同于真实无线网络；该模式验证跨域接口，不模拟无线丢包。
 RViz 与真机监控统一订阅原生 `/tf`、`/tf_static`，保留原发布端帧名和时间戳；
 不再增加监控专用 TF 汇总及重映射。
@@ -149,8 +152,7 @@ R1 遥测接收器每 2 秒发布完整的原生静态 TF 样本，供晚加入�
 | 所在主机 | 所有者与职责 |
 |---|---|
 | 每台机器人 | 本车驱动适配、感知、独立SLAM/定位、Nav2/恢复、前沿提取、runtime管理与遥测 |
-| `session_host` 指定的机器人 | 会话引导、目标记录和阶段交接资源；不再承担自定义公共SLAM |
-| R1 | 定位扫描中转、公共参考地图及图对齐、同伴状态分发、任务树与LLM |
+| R1 | 显式安装会话资源、阶段编排、目标记录、地图保存、公共参考图及图对齐、同伴状态分发、任务树与LLM |
 | 监控电脑 | 可直接加入应用 DDS 域看 RViz；不作为机器人控制网关 |
 
 各机器人不依赖相互DDS发现。每车本地驱动仍保留组织者的硬件域，应用域通过本机适配器
@@ -163,8 +165,11 @@ R1从首个建图车选择公共参考图，按共有扫描身份对齐各图，
 各车根据下发对齐变换发布本地TF；不桥接整棵TF树，也不让同伴SLAM覆盖本车base TF。
 各车起始相对位姿仍需测量/配置，上游不能消除这一前提。
 
-图像在本车处理，紧凑观测逐车送往单一目标记录器；后者仍由会话引导主机管理。
-R1从各车遥测派生同伴位姿并向各车分发。资源通过ROS服务同步并重写本机路径。
+图像在本车处理，紧凑观测逐车送往 R1 的单一目标记录器。
+启动入口先将准备好的资源包交给 R1，不依赖任何机器人提供初始化配置。
+R1直接提供 `/mission/stages/manage` 与 `/mapping/runtime/robot_snapshot`，各车 agent 只管理本车。
+R1从各车遥测派生同伴位姿并向各车分发。资源通过ROS服务同步，JSON及YAML均重写本机路径；
+规划器运动基元在接收车的 ROS 安装中解析，不能沿用监控电脑的安装路径。
 分布式建图与定位的雷达过滤均使用该同伴位姿和本车TF，不依赖其他机器人的TF或协方差话题。
 只过滤时间有效的同伴，数据缺失时转发原扫描；定位参数仍在 `fleet_scan_filter.yaml` 的 `localization` 节中，
 分布式模式使用其中的 `enabled`、`margin_m` 和 `max_age_s`。
@@ -192,12 +197,12 @@ R1从各车遥测派生同伴位姿并向各车分发。资源通过ROS服务同
 ## 桥接选择
 
 真实四主机采用 `bridge_mode: per_robot`，每车一个桥接到同一个 R1 router。
-每个桥只导出所属 `/robotN/...` 接口；公共地图/目标/阶段接口和公共指令由
-`session_host` 的桥唯一转发。不要再开一个覆盖全部接口的本地桥，避免重复转发。
-独立机器人掉线不会断开其他三台到 R1 的桥，但公共 SLAM 主机掉线仍会影响建图。
+每台机器人通过自己的桥接入 R1，公共地图/目标/阶段接口由 R1 域产生。
+不要再开一个覆盖相同 DDS 域的重复本地桥。独立机器人掉线不会断开其他三台到 R1 的桥，
+也不会移除公共阶段或资源服务；R1本身仍是明确的协调服务依赖。
 
 分布式仿真同样采用四车四桥；`session_client.py` 在 R1 启动会话时按配置创建它们。
-`bridge_mode: gateway` 保留为显式性能对照选项，整个 DDS 图只开一个桥。
+集成任务只接受 `bridge_mode: per_robot`，不再保留单桥回退。
 
 应用域默认值为86，可在不同主机使用相同或不同域；每车桥按其本地应用域启动。监控主机若不能直接发现各车，使用监控桥。RMW、`CYCLONEDDS_URI`、`ROS_DISCOVERY_SERVER`、
 `ROS_STATIC_PEERS` 和发现范围沿用现场配置；启动器不再覆盖显式设置。
@@ -207,6 +212,28 @@ R1从各车遥测派生同伴位姿并向各车分发。资源通过ROS服务同
 ## 启动各角色
 
 Windows 真机入口职责分开：
+
+完整任务用 `Start-Physical-Mission.ps1`。它先部署机器人和同一份 R1 协调器，
+再启动硬件、各车通信/管理服务和任务监控。首次使用本轮改动时不要加 `-NoDeploy`。
+确认版本未变的重复测试可加 `-NoDeploy`，仍会准备新会话并启动各车服务。
+三种场景的阶段管理接口完全相同；现场只修改 `real_test.yaml` 的摆放和参与名单。
+
+```powershell
+.\Start-Physical-Mission.ps1
+# 当前任务阶段及切换结果；下面的 Session 使用启动时打印的会话名。
+.\R1-Coordinator.ps1 Stage -Session physical-... -Stage status
+.\R1-Coordinator.ps1 Stage -Session physical-... -Stage target_search
+.\R1-Coordinator.ps1 Stage -Session physical-... -Stage rescue
+.\R1-Coordinator.ps1 Stage -Session physical-... -Stage task2b
+.\R1-Coordinator.ps1 Runtime -Session physical-... -RuntimeOperation enable -Robots robot4
+.\R1-Coordinator.ps1 Runtime -Session physical-... -RuntimeOperation disable -Robots robot4
+.\Stop-Physical-Mission.ps1
+```
+
+阶段请求的 `accepted` 只表示已接受；随后用 `Stage ... -Stage status` 确认
+`switching=false`、所需 `stage` 和对应运行 `phase`，或查看日志中的完成事件。
+救援阶段要求搜寻已有结果；Task2B 要求定位已就绪且该会话已启用 Task2B。
+停用单车不停止其他车辆的任务；车辆启用完成与定位质量核验是分别报告的状态。
 
 - `Start-Robots.ps1`：源码部署、环境构建、底层驱动启动和传感器检查。
 - `Start-Robot-Services.ps1`：部署本机桥程序及认证，启动各车桥、硬件话题/TF适配器和机器人管理节点。
@@ -244,8 +271,7 @@ python3 scripts/deployment/runtime.py robot --config /path/mission-runtime.json 
 python3 scripts/deployment/runtime.py bridge --config /path/mission-runtime.json \
   --robot robot2 --token-file /path/bridge.key
 
-# 仅指定的 session_host：公共阶段接口。
-python3 scripts/deployment/runtime.py shared --config /path/mission-runtime.json --robot robot1
+# 不在任何机器人上启动公共阶段管理；由 R1 集成入口启动。
 
 # 硬件适配器默认只有传感器输入，不发布实体速度。
 bash scripts/ros/ros-command.sh python3 scripts/deployment/hardware_adapter.py --robot bashful
@@ -253,8 +279,8 @@ bash scripts/ros/ros-command.sh python3 scripts/deployment/hardware_adapter.py -
 
 所有角色前台运行，可由各机服务管理器托管；退出管理器会关闭其拥有的 profile。
 实体速度转发必须显式增加 `--enable-motion`，本机自动验证不使用该选项连接实际硬件。
-R1 仍由现有 `session_client.py` / coordinator 管理入口启动；per_robot 模式下它不会再创建
-重复的应用域桥。推理服务依旧单独启动。
+R1 由共享协调器管理入口启动。两种仿真由 `session_client.py` 管理每车唯一桥；
+真机由 `Start-Robot-Services.ps1` 管理每车唯一桥，不再叠加本机代理桥。推理服务依旧单独启动。
 
 ### 独立只读监控，经 R1 中转
 
@@ -280,13 +306,13 @@ monitor 不接受 `--robot`，通过 R1 发现可用接口；域必须区别于�
 取消白名单不等于转发所有话题的全部数据，但自动订阅和发现信息仍可能增加通信量。
 每车独立 DDS 图各用一个桥连接 R1，监控从 R1 转发获取信息。同一个 DDS 图不能
 重复启动多个不受限的机器人桥；仿真同样使用各车独立 DDS 域和各车唯一桥。
-远端仿真的 18998 入口由协调器域的同一个 router 提供，监控不再另建机器人域
+真机和远端仿真共用 18988 入口，由独立协调器域的同一个 router 提供，监控不再另建机器人域
 router。控制权状态是每秒重发的实时心跳，订阅端使用 VOLATILE，兼容两种发布端
 durability；仍按新鲜度和请求返回的 command_sequence 确认控制权。
 原始 TF、里程计、相机内参和定位消息直接跨桥，R1 遥测接收器默认只生成同伴位姿、
 质量和核验快照，不再次重发这些原始消息，避免重复发布和旧 TF 回流。
 连接地址取 `deployment.r1_endpoint`，不需要直接发现机器人。此入口与远端仿真专用
-`simulation_monitor.py` 一样：使用原生 `/tf`、`/tf_static`，不再生成监控专用 TF 快照。
+`fleet_monitor.py` 一样：使用原生 `/tf`、`/tf_static`，不再生成监控专用 TF 快照。
 全局 TF 是否齐全取决于现有发布路径；独立部署下不能仅凭原始话题到达就认定 RViz TF 完整。
 
 Zenoh ROS2DDS 桥本身使用 Cyclone DDS，不由 `RMW_IMPLEMENTATION` 切换；该变量控制
@@ -296,7 +322,7 @@ RViz/ROS 客户端。桥与监控客户端需保持兼容的 DDS 发现与安全
 桥 JSON 含凭据，保存在本地 `runtime/robot-bridges/monitor-194/`，权限为 0600。
 
 `/robotN/runtime/set_enabled`、`restart_navigation` 保持原接口，每台管理器只提供本车服务；
-`/robotN/runtime/run_profile` 是公共阶段主机使用的可取消 action，四车同名 profile 互不取消。
+`/robotN/runtime/run_profile` 是 R1 阶段管理器使用的可取消 action，四车同名 profile 互不取消。
 公共管理器不再在本机替其他机器人直接创建 Nav2 进程。丢失的状态明确报告 UNAVAILABLE。
 
 ## 验证范围
@@ -305,13 +331,20 @@ RViz/ROS 客户端。桥与监控客户端需保持兼容的 DDS 发现与安全
 四个桥的互斥路由、跨主机资源路径、四管理器和单车 profile 取消，以及目标观测与关键帧修正。
 这些检查不能替代现场网络/驱动/时钟、四台实体机器人的导航验收。
 
+2026-12-13 远端隔离仿真 `remote-20261213-003259` 使用每车独立 DDS 域与桥、R1 独立协调域，
+通过建图、保存地图、静态地图定位接管、搜寻、单目标及协作救援，完成目标 1、2、3、4 后进入 Task 2B。
+本轮定位交接首次成功；待机 robot4 通过本车服务启用成功。
+主动关闭 robot1 的通信桥后，robot2/3/4 状态继续更新，robot4 停用请求成功，R1 与其余桥保持运行。
+同轮 RViz 已实际检查地图、四车显示和仿真倍率；未连接实体机器人。
+R1 管理资源由启动端显式上传，不再从某台机器人取得；单车缺失不应关闭其他车的通信或管理进程。
+
 ## 上游和旧版兼容
 
 `edgeai_mapping/src/upstream/README.md`记录固定上游提交和本地差异。
 不替换机器人共享SLAM Toolbox库；独立`edgeai_mapping_msgs`生成传输消息，构建本项目回移节点。
 已在native Jazzy / Toolbox 2.8.5编译并通过三独立机器人DDS域和R1域的扫描、地图、冻结及图读回测试。
 真机Pixi版本尚未取得；不宣称Humble/其他旧版本二进制兼容，须在目标环境重新编译。
-当前完整图形仿真仍共享机器人应用域；它验证生命周期和导航，独立域ROS测试验证桥接隔离。
+完整图形仿真也使用每车独立应用域和桥，采用与真机相同的管理接口和资源传输。
 
 ## 交接与运行文件
 
@@ -356,7 +389,7 @@ ROS 服务 `/mission/control/runtime_status` 和 `/mission/control/restart`
 由常驻监督器提供，任务协调器退出期间仍可使用；重启客户端先核对会话 ID。
 明确停止整个实验仍通过原停止入口，届时关闭桥接及机器人进程。
 远端监控桥或日志服务异常退出只报告告警，不结束仿真任务。
-`simulation_monitor.py` 的本地 RViz/日志窗口关闭仅断开监控。
+`fleet_monitor.py` 的本地 RViz/日志窗口关闭仅断开监控。
 旧 `session_client.py` 仍是本地实验启动器的任务与传输所有者，不作为独立监控入口。
 
 导航与恢复代价图各自保留原生 Nav2 生命周期管理器，由本车 TF 就绪门控启动。
@@ -367,3 +400,17 @@ ROS 服务 `/mission/control/runtime_status` 和 `/mission/control/restart`
 本车启动助手在管理器明确返回失败后，全组 INACTIVE 时 RESUME；混合状态按节点执行合法的停用/清理后重新 STARTUP，避免原生 RESET 对 UNCONFIGURED 节点发出非法停用；
 在途管理命令不会重复发送。启动预算使用 `navigation_launch.lifecycle_startup_timeout_s`，
 重试间隔使用 `lifecycle_retry_interval_s`，启动成功后助手退出。
+
+### 统一协调器部署
+
+真机 `Start-Physical-Mission.ps1`、远端仿真 `R1-Simulation.ps1 Start` 和本地仿真 `Start-Autonomous-Mission.ps1`（R1 集成任务）均通过 `scripts/remote/deploy-coordinator.ps1` 检查并部署同一份 R1 协调器。源码摘要一致时跳过构建；活动任务期间禁止覆盖部署。`-NoDeploy` 显式复用已有部署。本地入口的 `-CheckOnly` 只检查，不部署；专项运动测试不触发协调器部署。
+
+仿真入口的 `Sync`、`Build` 同样检查并更新独立协调器，避免只更新模拟机器人而留下旧版调度服务。路由域号读取 `config/deployment.yaml` 的 `coordinator_domain`。推理凭据仅由协调器侧管理，不再复制进仿真容器。
+
+仿真容器只运行模拟器、每车独立算法和通信桥，不再内嵌协调器。两种入口共用 R1 路由端口 18988、日志和指令端口 18989，一次只运行一个集成任务。仿真容器通过 Docker 内网认证管理转发连接现有 supervisor；本机入口通过 SSH 管理同一 supervisor。停止时先取消该会话，再停机器人端，保留路由和独立推理服务。
+
+三个集成任务入口均使用 `scripts/remote/fleet_monitor.py`：独立监控域 194 经 R1 桥订阅，实时日志取自协调器 HTTP 服务，指令窗口由该服务确认 Task2B 就绪后使用。本地集成仿真不再在机器人域直接启动 RViz，也不单独启动第二个指令窗口。真机只在时钟（`use_sim_time=false`）和隐藏仿真真值显示方面不同，专项导航测试仍保留直接 RViz 调试入口。
+
+监控资源均由 `scripts/deployment/prepare_monitor.py` 生成。Windows 通用入口为 `Start-Mission-Monitor.ps1`，真机快捷入口只负责寻找最近会话；远端仿真下载生成的配置后复用同一入口。手动启动协调器使用 `R1-Coordinator.ps1 Start -Session ID -SessionDirectory PATH`，只上传准备好的 `session-bootstrap.json`，不上传日志、凭据和 PID；本地及远端仿真也传输这一资源包。
+
+本地集成任务预检查会导入已安装的机器人管理依赖，防止新增 Python 模块尚未安装时四车管理进程全部崩溃。失败时按提示执行 `bash scripts/setup/build-workspace.sh --packages-select edgeai_runtime`；仅检查 ROS 包路径存在不足以确认其内容是最新版本。

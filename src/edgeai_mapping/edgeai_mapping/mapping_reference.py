@@ -21,6 +21,7 @@ class MappingReference:
         self.node, self.config = node, config
         self.initial = {}
         self.reference = None
+        self.saved_initial_count = 0
         self.seeding = config.get('initial_pose_seed', True)
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, node)
@@ -42,12 +43,12 @@ class MappingReference:
 
     def tick(self):
         fleet = self.config['fleet']
-        if not all(r in self.initial for r in fleet['localization_robots']):
+        primary = fleet['mapping_robots'][0]
+        if primary not in self.initial:
             return
         if not self.node.get_clock().now().nanoseconds:
             return
         if self.reference is None:
-            primary = fleet['mapping_robots'][0]
             try:
                 tf = self.buffer.lookup_transform('map', primary+'/odom', Time()).transform
             except TransformException:
@@ -65,10 +66,22 @@ class MappingReference:
             temporary = target.with_suffix('.tmp')
             temporary.write_text(json.dumps(self.reference))
             temporary.replace(target)
+            self.saved_initial_count = len(self.initial)
             self.static.sendTransform(self.transform('map', 'arena', compass))
+        if self.reference is not None and len(self.initial) != self.saved_initial_count:
+            # Late/standby robots must not block origin creation, but their first
+            # odometry still belongs to the persisted reference used at handover.
+            from pathlib import Path
+            target = Path(self.config['directory'])/'mission-reference.json'
+            temporary = target.with_suffix('.tmp')
+            temporary.write_text(json.dumps(self.reference))
+            temporary.replace(target)
+            self.saved_initial_count = len(self.initial)
         if not self.seeding:
             return
         for robot in fleet['localization_robots']:
+            if robot not in self.initial:
+                continue
             from edgeai_runtime.mission_fleet import slam_robots
             if robot in slam_robots(self.config):
                 continue

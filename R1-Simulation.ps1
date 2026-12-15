@@ -50,26 +50,21 @@ if ($Action -in @('Deploy','Sync') -or ($Action -eq 'Start' -and -not $NoDeploy)
     & wsl -d $Distro -- python3 "$rootWsl/scripts/remote/simulation_archive.py" (WslPath $archive)
     Check 'Source archive'
     Upload $archive "$remote/source.tar.gz"
-    if ($Action -eq 'Sync') { Control 'sync' "--archive $remote/source.tar.gz" }
 }
-if ($Action -eq 'Deploy' -or ($Action -eq 'Start' -and -not $NoDeploy)) {
-    # Dedicated monitor credential; never reuse the live coordinator credential.
-    $key = Join-Path $local 'monitor.key'
-    if (-not (Test-Path -LiteralPath $key)) {
-        $bytes = New-Object byte[] 32
-        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-        try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
-        [IO.File]::WriteAllText($key, [Convert]::ToBase64String($bytes))
-    }
+if ($Action -in @('Deploy','Sync','Build') -or ($Action -eq 'Start' -and -not $NoDeploy)) {
+    & "$PSScriptRoot/scripts/remote/deploy-coordinator.ps1" -Distro $Distro
+    $key=Join-Path $local 'monitor.key'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'runtime/r1-bridge.key') -Destination $key -Force
     Upload $key "$remote/monitor.key"
     Remote "chmod 600 $remote/monitor.key"
     if ($Action -eq 'Deploy') { Control 'deploy' "--archive $remote/source.tar.gz" }
 }
+if ($Action -eq 'Sync') { Control 'sync' "--archive $remote/source.tar.gz" }
 if ($Action -eq 'Build') { Control 'build' }
 if ($Action -eq 'InstallMonitor') { Control 'install-monitor' }
 if ($Action -eq 'Status') { Control 'status' }
 if ($Action -eq 'Stop') {
-    & wsl -d $Distro -- python3 "$rootWsl/scripts/remote/simulation_monitor.py" --stop
+    & wsl -d $Distro -- python3 "$rootWsl/scripts/remote/fleet_monitor.py" --stop
     Check 'Local remote monitor cleanup'
     Control 'stop'
 }
@@ -114,7 +109,7 @@ if ($Action -in @('Monitor','Probe','Logs','Gui') -or ($Action -eq 'Start' -and 
     Copy-Item -LiteralPath (Join-Path $local 'monitor.key') -Destination $destination -Force
     if ($Action -eq 'Gui' -or ($Action -eq 'Start' -and $Gui)) {
         if ($Action -eq 'Gui') { Control 'gui' }
-        & wsl -d $Distro -- python3 "$rootWsl/scripts/remote/simulation_monitor.py" --gui --directory (WslPath $destination) --host $R1Address
+        & wsl -d $Distro -- python3 "$rootWsl/scripts/remote/fleet_monitor.py" --gui --directory (WslPath $destination) --host $R1Address
         Check 'Remote browser desktop'
         if ($Action -eq 'Gui' -or (-not $Monitor -and -not $ActivityMonitor)) { return }
     }
@@ -126,7 +121,6 @@ if ($Action -in @('Monitor','Probe','Logs','Gui') -or ($Action -eq 'Start' -and 
             Start-Sleep -Seconds 2
         }
         if (-not $ready) { throw 'Remote RViz configuration not ready; inspect results/session-worker.log.' }
-        & scp @options "r1:$remote/results/$Session/monitor-routes.json" $destination; Check 'Monitor routes'
     }
     $arguments = @('--directory', (WslPath $destination), '--host', $R1Address)
     if ($Action -eq 'Gui') { $arguments += '--gui' }
@@ -134,29 +128,11 @@ if ($Action -in @('Monitor','Probe','Logs','Gui') -or ($Action -eq 'Start' -and 
     if ($Action -eq 'Probe') { $arguments += '--probe' }
     if (-not $ActivityMonitor) { $arguments += '--no-activity-window' }
     if ($Action -eq 'Start' -and -not $Wait) {
-        $readyFile = Join-Path $destination 'monitor-startup.json'
-        if (Test-Path -LiteralPath $readyFile) { Remove-Item -LiteralPath $readyFile }
-        $arguments += @('--ready-file',(WslPath $readyFile))
-        $workerArgs = @('-d',$Distro,'--','python3',"$rootWsl/scripts/remote/simulation_monitor.py") + $arguments
-        $quoted = $workerArgs | ForEach-Object {
-            if ($_ -match '\s|"') { '"'+($_ -replace '"','\"')+'"' } else { $_ }
-        }
-        $worker = Start-Process -FilePath (Get-Command wsl.exe).Source -WindowStyle Hidden -PassThru `
-            -WorkingDirectory $PSScriptRoot -ArgumentList $quoted `
-            -RedirectStandardOutput (Join-Path $destination 'monitor-worker.log') `
-            -RedirectStandardError (Join-Path $destination 'monitor-worker-error.log')
-        $deadline = (Get-Date).AddSeconds(60)
-        while (-not (Test-Path -LiteralPath $readyFile)) {
-            if ($worker.HasExited -or (Get-Date) -ge $deadline) {
-                throw "Remote simulation is running, but local monitor startup was not confirmed. Inspect $destination/monitor-worker-error.log."
-            }
-            Start-Sleep -Milliseconds 200
-        }
-        $ready = Get-Content -LiteralPath $readyFile -Raw | ConvertFrom-Json
-        if ($ready.status -ne 'ready') { throw "Local monitor startup failed: $($ready.error)" }
+        & "$PSScriptRoot/Start-Mission-Monitor.ps1" -SessionDirectory $destination -Distro $Distro `
+            -R1Address $R1Address -Prepared -LogsOnly:(!$Monitor) -NoActivityWindow:(!$ActivityMonitor)
         Write-Output "Monitoring started independently. This terminal is free; stop with .\Stop-Remote-Simulation.ps1"
     } else {
-        & wsl -d $Distro -- python3 "$rootWsl/scripts/remote/simulation_monitor.py" @arguments
+        & wsl -d $Distro -- python3 "$rootWsl/scripts/remote/fleet_monitor.py" @arguments
         Check 'Local remote monitor'
     }
 }
