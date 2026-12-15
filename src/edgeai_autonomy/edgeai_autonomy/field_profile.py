@@ -28,7 +28,7 @@ def validate_profile(profile):
     if (not codes or any(type(i) != int or not 0 <= i < int(dictionary.split('_')[-1]) for i in codes)
             or len(set(codes)) != len(codes)):
         raise ValueError('Enter unique marker IDs in the selected dictionary.')
-    speeds = {key: [number(v, .05, .25), number(w, .12, .85)]
+    speeds = {key: [number(v, .05, .30), number(w, .12, .90)]
               for key in ('mapping', 'rescue') for v,w in [profile[key]]}
     return dict(starts=poses, normal=normal, coop=coop, dictionary=dictionary,
                 size=number(profile['size'], .01, 1.), **speeds)

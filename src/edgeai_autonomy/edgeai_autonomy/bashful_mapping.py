@@ -398,7 +398,7 @@ def main():
     parser.add_argument('--field-profile', type=Path)
     args = parser.parse_args()
     profile = validate_profile(json.loads(args.field_profile.read_text())) if args.field_profile else None
-    linear_speed = .25
+    linear_speed = .30
     if profile:
         linear_speed, args.turn_speed = profile['mapping']
     if args.survey_only and not args.rgb_samples:

@@ -5,7 +5,7 @@ import math
 
 # Values from Bashful's public wheel odometry and velocity adapter.
 HALF_TRACK = .31 / 2
-MAX_DUTY = .28
+MAX_DUTY = .45
 
 
 @dataclass
@@ -55,9 +55,9 @@ class DriveLoop:
         actual_v, actual_w = measured
         if not all(math.isfinite(x) for x in (v, w, actual_v, actual_w)):
             return self.reset()
-        if abs(actual_v) > .38 or abs(actual_w) > 1.25 or not .001 <= dt <= .12:
+        if abs(actual_v) > .45 or abs(actual_w) > 1.40 or not .001 <= dt <= .12:
             return self.reset()
-        v, w = max(-.26, min(.26, v)), max(-.85, min(.85, w))
+        v, w = max(-.31, min(.31, v)), max(-.91, min(.91, w))
         left = self.left.step(v - HALF_TRACK*w, actual_v - HALF_TRACK*actual_w, dt)
         right = self.right.step(v + HALF_TRACK*w, actual_v + HALF_TRACK*actual_w, dt)
         if abs(v) < .035 or abs(w) > .02 or left*right <= 0.:

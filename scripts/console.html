@@ -127,17 +127,17 @@ for(const n of [4,5,6,7])for(const count of [50,100,250,1000]){
  const name=n+'X'+n+'_'+count
  $('dictionary').add(new Option(name,'DICT_'+name))
 }
-for(const [id,title,value,max] of [['mv','Map · m/s',.25,.25],['mw','Map · rad/s',.8,.85],['rv','Rescue · m/s',.2,.25],['rw','Rescue · rad/s',.6,.85]]){
+for(const [id,title,value,max] of [['mv','Map · m/s',.3,.3],['mw','Map · rad/s',.9,.9],['rv','Rescue · m/s',.3,.3],['rw','Rescue · rad/s',.9,.9]]){
  const label=document.createElement('label'),input=document.createElement('input')
  label.textContent=title
- Object.assign(input,{id,type:'number',step:'any',min:max===.25?.05:.12,max,value,required:true})
+ Object.assign(input,{id,type:'number',step:'any',min:max===.3?.05:.12,max,value,required:true})
  label.append(input);$('limits').append(label)
 }
-const PROFILE_KEY='rescue-field-profile-v1'
+const PROFILE_KEY='rescue-field-profile-v2'
 function applyDefaultProfile(){
  for(let n=1;n<=4;n++)['x','y','yaw'].forEach((k,idx)=>$(k+n).value=defaultStarts[n-1][idx])
  $('normal').value='1, 8';$('coop').value='2, 10';$('dictionary').value='DICT_4X4_50';$('size').value='.16'
- $('mv').value='.25';$('mw').value='.8';$('rv').value='.2';$('rw').value='.6'
+ $('mv').value='.3';$('mw').value='.9';$('rv').value='.3';$('rw').value='.9'
 }
 function saveFieldForm(){
  const raw={}

@@ -300,7 +300,7 @@ def rescue_standoff_pose(grid, resolution, origin, start_xy, target, clearance=0
 
 
 def configure_stage2_nav(nav_yaml_path: Path, map_yaml_path: Path, turn_speed: float,
-                         footprint, initial_pose, linear_speed=.25):
+                         footprint, initial_pose, linear_speed=.30):
     cfg = configure_nav(nav_yaml_path, turn_speed, footprint, linear_speed)
     # velocity_guard already enforces the full 0.05 m live LiDAR margin at 20 Hz;
     # keep local_costmap padding tight (0.01 m) so RPP does not freeze when
@@ -641,7 +641,7 @@ def main():
                         help='Locally refine --initial-pose against live /lidar/scan before AMCL startup')
     parser.add_argument('--linear-speed', type=float, default=.25)
     args = parser.parse_args()
-    if not (.05 <= args.linear_speed <= .25 and .12 <= args.turn_speed <= .85):
+    if not (.05 <= args.linear_speed <= .30 and .12 <= args.turn_speed <= .90):
         parser.error('Invalid hardware speed limits')
     if args.field_link and (args.initial_pose is None or args.edge_url):
         parser.error('Field link requires a verified initial pose and owns the R1 connection')
