@@ -52,8 +52,8 @@ cd /home/yishu/Projects/RobChallenge/edgeai_robot_ws
 - **`--save` 记忆地址**：保存后下次只需执行 `./scripts/connect_fleet.py --drivers --restart-drivers`。
 - 观察网页右侧 **Physical fleet**：当四行均显示 `R01..R04 · <host> (D<domain>) · Ready`（`4 / 4 connected`）时，说明里程计、雷达、R01 相机、`/cmd_vel` 闭环独占及静止状态全部通过预检。
 
-### 第三步：在网页填写现场起点、ArUco 参数与速度上限
-展开右侧 **New arena · start poses and limits**（所有输入会自动保存在浏览器本地，刷新页面不会丢失，点击 `Reset defaults` 可恢复默认模板）：
+### 第三步：在网页填写 ArUco 参数与速度上限
+展开右侧 **New arena · markers and speed limits**（所有输入会自动保存在浏览器本地，刷新页面不会丢失，点击 `Reset defaults` 可恢复默认模板）：
 
 1. **不需要填任何起点**：官方不会提供起点数值，也不允许自己量。R01 建图时，R02–R04 在原地静止（要在场内、能看到墙）。R01 建图结束后，R1 把刚建好的地图发给 R02–R04，三台车各自用自己的 360° 激光扫描匹配这张地图，自动得出自己的位置（连续两帧结果一致且残差 `≤ 0.12 m` 才接受），随后写入 `robots.csv` 并签名冻结。全程没有人工输入位姿。
    - 网页在这段时间显示 *R02–R04 are localising themselves on it…*，通常几秒；超过 25 秒没有结果的车会被标为未定位。
