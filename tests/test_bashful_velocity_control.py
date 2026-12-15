@@ -14,8 +14,8 @@ class BashfulFeedbackTests(unittest.TestCase):
     def test_straight_yaw_trim_can_reduce_duty_at_saturation(self):
         for direction in (1., -1.):
             drive = DriveLoop()
-            for _ in range(35):
-                left, right = drive.step((direction*.26, 0.), (direction*.18, direction*.09), .02)
+            for _ in range(70):
+                left, right = drive.step((direction*.31, 0.), (direction*.10, direction*.30), .02)
             self.assertAlmostEqual(abs(left), MAX_DUTY)
             self.assertLess(abs(right), MAX_DUTY-.01)
             self.assertEqual(drive.step((0., 0.), (0., 0.), .02), (0., 0.))
@@ -31,7 +31,7 @@ class BashfulFeedbackTests(unittest.TestCase):
 
     def test_overspeed_and_long_timer_gap_zero_both_wheels(self):
         drive = DriveLoop()
-        self.assertEqual(drive.step((.25, 0.), (.40, 0.), .02), (0., 0.))
+        self.assertEqual(drive.step((.25, 0.), (.50, 0.), .02), (0., 0.))
         self.assertEqual(drive.step((.25, 0.), (0., 0.), .15), (0., 0.))
 
     def test_thin_cable_filter_removes_cable_but_keeps_box(self):

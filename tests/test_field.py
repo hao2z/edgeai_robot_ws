@@ -36,7 +36,7 @@ def test_nonzero_rotated_field_and_axle_roundtrip():
 
 
 @pytest.mark.parametrize('bad',[dict(normal=[10]),dict(normal=[50]),dict(size=float('nan')),
-                                dict(rescue=[.26,.5]),dict(starts={r:[0,0,0] for r in IDS})])
+                                dict(rescue=[.31,.5]),dict(starts={r:[0,0,0] for r in IDS})])
 def test_bad_profiles(bad):
     with pytest.raises(ValueError):
         validate_profile({**profile(),**bad})
@@ -109,7 +109,7 @@ def test_real_bundle_and_stage_isolation(tmp_path):
     assert not c.field.commands and not c.field.trails
     for i,r in enumerate(IDS):
         cmd = c.action('robot',peer(r))
-        assert cmd['initial'] == [1.,1.+i,0.] and cmd['bundle']==payload
+        assert cmd['initial'] == [1.,1.+i,0.] and cmd['bundle']==c.field.package
     c.field.peers[IDS[0]]['at'] -= 3
     c.action('robot',dict(peer(IDS[0]),session='replacement'))
     assert c.field.closing and c.action('robot',dict(peer(IDS[1]),run=c.field.run))['stop']
