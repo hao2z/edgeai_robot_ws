@@ -10,6 +10,7 @@ from scipy.sparse.csgraph import dijkstra
 
 from .midterm_policy import footprint_clear
 from .motion_safety import (
+    FRONT, REAR, HALF_WIDTH,
     PEER_FRONT,
     PEER_REAR,
     PEER_HALF_WIDTH,
@@ -317,7 +318,29 @@ class ParkingPlanner:
         return [p for _, _, p in sorted(plans, key=lambda item: (item[0], item[1]))]
 
 
-def turn_exit(grid, resolution, origin, pose, goal, peers=()):
+def departure_peer_clear(pose, peers):
+    """Test two padded chassis rectangles on their four separating axes."""
+    def rectangle(x, y, yaw):
+        forward = np.array([math.cos(yaw), math.sin(yaw)])
+        side = np.array([-forward[1], forward[0]])
+        center = np.array([x, y]) + (FRONT-REAR)/2 * forward
+        return center, forward, side
+
+    center, forward, side = rectangle(*pose)
+    for peer in peers:
+        other, peer_forward, peer_side = rectangle(*peer)
+        delta = other-center
+        if not any(
+            abs(delta @ axis) >= ((FRONT+REAR)/2+.025) *
+            (abs(forward @ axis)+abs(peer_forward @ axis)) +
+            (HALF_WIDTH+.025)*(abs(side @ axis)+abs(peer_side @ axis))
+            for axis in (forward, side, peer_forward, peer_side)
+        ):
+            return False
+    return True
+
+
+def turn_exit(grid, resolution, origin, pose, goal, peers=(), *, prefer_reverse=False):
     """Choose a bounded straight move to make room for a turn."""
     free = distance_transform_edt(grid==0)*resolution
     def room(p):
@@ -347,16 +370,18 @@ def turn_exit(grid, resolution, origin, pose, goal, peers=()):
     for direction in (1.,-1.):
         for d in np.arange(.025,1.601,.025):
             p = (x+direction*d*math.cos(a), y+direction*d*math.sin(a), a)
-            if not footprint_clear(grid,resolution,origin,p,margin=.03):
+            if not (footprint_clear(grid,resolution,origin,p,margin=.03) and departure_peer_clear(p, peers)):
                 break
             if room(p):
-                candidates.append((math.dist(p[:2],goal[:2])+d*(1.4 if direction<0 else 1.),float(direction*d)))
+                candidates.append((prefer_reverse and direction > 0,
+                                   math.dist(p[:2],goal[:2])+d*(1.4 if direction<0 else 1.),
+                                   float(direction*d)))
                 break
             cl = clearance_at_pose(p)
             if cl >= max(.40, start_clearance + .05):
                 fallback.append((-cl, d, float(direction*d)))
     if candidates:
-        return min(candidates)[1]
+        return min(candidates)[2]
     return min(fallback)[2] if fallback else 0.
 
 

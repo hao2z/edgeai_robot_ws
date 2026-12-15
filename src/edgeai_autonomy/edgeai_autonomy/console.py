@@ -282,7 +282,7 @@ class Console:
             stage = self.stage
             data = dict(self.frozen)
             ready = False
-            done, tasks = [], []
+            done, tasks, instructions = [], [], []
             if running and stage == 1:
                 path = self.output/'part1/view.json'
                 if path.exists():
@@ -295,6 +295,7 @@ class Console:
                     data.update(robots=state['robots'], elapsed=self.edge.latest_now_s)
                     done = state[f'stage{stage}_completed']
                     if stage == 3 and self.edge.stage3:
+                        instructions = list(self.edge.stage3.instructions)
                         tasks = [dict(id=k, status=v['status'] if v['status'] != 'queued' else
                                       'Queued · waiting for ' + (v.get('after') or 'available robots and a feasible route'))
                                  for k,v in self.edge.stage3.tasks.items()]
@@ -319,7 +320,7 @@ class Console:
                         stage=stage, running=running, fresh=fresh, ready=ready,
                         closing=self.closing, busy=self.busy, can_finish=self.can_finish(),
                         available=[1]+([2] if self.handover else [])+([3] if self.stage2 else []),
-                        exports=sorted(self.exports), result=self.result, completed=done, tasks=tasks,
+                        exports=sorted(self.exports), result=self.result, completed=done, tasks=tasks, instructions=instructions,
                         run=self.output.parent.name if self.output else None)
             return data
 

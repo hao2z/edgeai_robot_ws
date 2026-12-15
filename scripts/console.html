@@ -47,6 +47,8 @@ select{background:#162739;color:#eef6ff;border:1px solid #42556a;border-radius:8
 #field input:invalid{border-color:#8b6345}
 #poses,.pairs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;align-items:center}
 #poses{grid-template-columns:40px repeat(3,minmax(0,1fr))}
+#instructions{max-height:160px;overflow:auto;margin:0;padding-left:22px}
+#instructions li{white-space:pre-wrap;overflow-wrap:anywhere;padding:4px 0}
 </style>
 <main>
 <header>
@@ -94,6 +96,10 @@ select{background:#162739;color:#eef6ff;border:1px solid #42556a;border-radius:8
    <textarea id="english" lang="en" placeholder="Paste the original English instruction here…" aria-label="English instruction" maxlength="4000" disabled></textarea>
    <div class="row"><button id="finish" disabled>Finish & export</button><button class="primary" id="send" disabled>Send ↗</button></div>
    <small>Enter sends and starts Stage 3 if needed. Shift + Enter adds a line.</small>
+   <div id="instructionHistory" hidden>
+    <h2>Submitted instructions</h2>
+    <ol id="instructions"></ol>
+   </div>
    <div id="feedback" role="status"></div>
   </div>
  </section>
@@ -279,6 +285,18 @@ function controls(){
  $('finish').disabled=$('english').disabled||!d.can_finish||sending
 }
 function render(d){
+ const records=d.stage===3?(d.instructions||[]):[]
+ const list=$('instructions'), key=JSON.stringify(records)
+ $('instructionHistory').hidden=!records.length
+ if(list.dataset.key!==key){
+   list.dataset.key=key
+   list.replaceChildren(...records.map(({english})=>{
+     const row=document.createElement('li')
+     row.textContent=english
+     return row
+   }))
+   list.scrollTop=list.scrollHeight
+ }
  $('simHint').hidden=!!d.hardware
  $('field').hidden=!d.hardware
  if(d.hardware){

@@ -224,3 +224,17 @@ class StaggeredRescueTests(TestCase):
         e = self.schedule(fail=True)
         self.assertEqual(e['stop',1],e['stop',3])
         self.assertNotIn(('dock',3),e)
+
+
+def test_cooperative_departure_backs_away_from_parked_peer():
+    from edgeai_autonomy.stage2_policy import departure_peer_clear, turn_exit
+
+    grid = np.zeros((90, 90), dtype=int)
+    start = (2., 2., 0.)
+    peer = (2.54, 2., 0.)
+    assert departure_peer_clear(start, [peer])
+    assert not departure_peer_clear((2.1, 2., 0.), [peer])
+    distance = turn_exit(grid, .05, [0., 0.], start, (3.4, 2., 0.), [peer],
+                         prefer_reverse=True)
+    assert -.65 <= distance < 0.
+    assert departure_peer_clear((start[0]+distance, 2., 0.), [peer])

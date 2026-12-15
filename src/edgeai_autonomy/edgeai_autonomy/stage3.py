@@ -229,9 +229,23 @@ class Mission:
                 dict(test_only=not any_live, llm_inference=any_live, records=rows), indent=2) + '\n')
 
 
+def _leading_robot_pair(english: str | None) -> set[str]:
+    """Recognize a bare pair only when it is the subject of a rescue command."""
+    match = re.match(r'^\s*(\d+)\s*(?:&|and)\s*(\d+)\s+(?:go|rescue|perform|navigate)\b',
+                     english or '', re.I)
+    if not match:
+        return set()
+    pair = {f'robot_{int(n)}' for n in match.groups()}
+    if len(pair) != 2:
+        raise ValueError('A cooperative rescue requires two distinct robots.')
+    return pair
+
+
 def _mentioned_robots(english: str | None) -> set[str]:
     groups = re.findall(r'\brobots?[\s_#-]*(\d+\b(?:\s*(?:&|and|,\s*(?:and)?)\s*\d+\b)*)', english or '', re.I)
-    return {f'robot_{int(n)}' for group in groups for n in re.findall(r'\d+', group)}
+    return _leading_robot_pair(english) | {
+        f'robot_{int(n)}' for group in groups for n in re.findall(r'\d+', group)
+    }
 
 
 def validate_references(english, markers):
@@ -385,6 +399,10 @@ class DynamicStage3Engine:
 
         ids = validate_references(english, [t.marker_id for t in self.target_by_id.values()])
         mentioned = _mentioned_robots(english)
+        named_pair = _leading_robot_pair(english)
+        if named_pair and (len(raw_ops) != 1 or not isinstance(raw_ops[0], dict)
+                           or raw_ops[0].get('op') != 'create'):
+            raise ValueError('Expected one rescue task for the named pair.')
         sim_disabled = set(self.disabled_robots)
         sim_tasks = deepcopy(self.tasks)
         sim_locations = dict(self.locations)
@@ -532,6 +550,9 @@ class DynamicStage3Engine:
                 else:
                     robots = []
 
+            if named_pair:
+                if count != 2 or set(robots) != named_pair:
+                    raise ValueError('The rescue must use both robots named in the instruction.')
             if (not isinstance(robots, list) or len(set(robots)) != len(robots)
                     or len(robots) > count or any(r not in ALL_ROBOT_IDS for r in robots)):
                 raise ValueError(f'Invalid robot list {robots!r} for count={count}')

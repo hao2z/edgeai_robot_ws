@@ -354,8 +354,11 @@ class FieldConsole:
 
     def view(self):
         peers = self.connected()
+        instructions = []
         if self.stage == 3 and getattr(self, 'edge', None) and self.edge.stage3:
-            tasks = [dict(id=k, status=v['status']) for k, v in self.edge.stage3.tasks.items()]
+            with self.edge.lock:
+                tasks = [dict(id=k, status=v['status']) for k, v in self.edge.stage3.tasks.items()]
+                instructions = list(self.edge.stage3.instructions)
         elif self.stage == 2:
             tasks = [dict(id=f"{j['target']['target_id']} → {','.join(j['robots'])}", status='active')
                      for j in self.tick.get('active', [])]
@@ -367,4 +370,4 @@ class FieldConsole:
                     ready=bool(self.snapshot) if self.stage==1 else len(getattr(self,'states',{}))==4,
                     fresh=self.running and len(peers)==4 and bool(self.snapshot.get('robots')),
                     links=peers, completed=self.tick.get('completed', []), trails=self.trails,
-                    tasks=tasks, can_finish=self.can_finish())
+                    tasks=tasks, instructions=instructions, can_finish=self.can_finish())

@@ -22,7 +22,7 @@ from .midterm_policy import footprint_clear
 from .stage2_benchmark import load_assignments, validate_assignments
 from .stage3 import FixtureInterpreter, Mission, RescueRequest
 from .stage_contract import RobotState, StageClock, Target
-from .stage2_policy import ParkingPlanner, Plan, RADIUS, SharedHold, Slot, DWELL, turn_exit, dock_entry_clear
+from .stage2_policy import ParkingPlanner, Plan, RADIUS, SharedHold, Slot, DWELL, turn_exit, dock_entry_clear, departure_peer_clear
 from .task2a_rescue import Task2ARescue, TaskBudgetExpired
 
 
@@ -152,7 +152,7 @@ class Stage2Rescue(Task2ARescue):
         finally:
             gen.close()
 
-    def clear_turn_space(self, index, goal):
+    def clear_turn_space(self, index, goal, *, prefer_reverse=False):
         robot = self.robots[index]
         wait_start = self.now()
         sample = robot.sample()
@@ -162,9 +162,12 @@ class Stage2Rescue(Task2ARescue):
         if not sample or not sample['valid']:
             return False
         pose = sample['x'],sample['y'],sample['yaw']
-        peers = [(s['x'],s['y'],s['yaw']) for j, other in enumerate(self.robots)
-                 if j != index and (s := other.sample()) and s['valid']]
-        distance = turn_exit(self.map_data,self.bundle['resolution'],self.map_origin,pose,goal,peers)
+        def peer_poses():
+            return [(s['x'], s['y'], s['yaw']) for j, other in enumerate(self.robots)
+                    if j != index and (s := other.sample()) and s['valid']]
+        peers = peer_poses()
+        distance = turn_exit(self.map_data, self.bundle['resolution'], self.map_origin,
+                             pose, goal, peers, prefer_reverse=prefer_reverse)
         if not distance:
             return True
         self.parked.discard(index)
@@ -187,7 +190,8 @@ class Stage2Rescue(Task2ARescue):
                 if progress/distance >= 1.:
                     return True
                 preview = x+velocity*math.cos(a),y+velocity*math.sin(a),a
-                if not footprint_clear(self.map_data,self.bundle['resolution'],self.map_origin,preview):
+                if not (footprint_clear(self.map_data,self.bundle['resolution'],self.map_origin,preview)
+                        and departure_peer_clear(preview, peer_poses())):
                     return False
                 command = Twist()
                 command.linear.x = velocity
@@ -773,6 +777,37 @@ class EdgeStage3Rescue(_EdgeMotionMixin, Stage2Rescue):
         self.interactive_only = not bool(self.prompt_queue)
         self.attempts = {}
 
+    def leave_cooperative_parking(self, plan, rank, release, docked, waypoints,
+                                  assignment_id, events, departure):
+        # Keep the second robot parked until both straight exits have been assessed.
+        if rank == 0:
+            remaining_headway = max(0., release - self.now())
+            try:
+                for index, slot in zip(plan.robots, plan.slots):
+                    goal = waypoints[0] if waypoints else slot.approach
+                    if not (yield from self.clear_turn_space(index, goal, prefer_reverse=True)):
+                        departure['ready'] = False
+                        return False
+                    deadline = self.now() + 2.
+                    while self.now() < deadline:
+                        sample = self.robots[index].sample()
+                        if sample and sample['valid'] and sample['stationary']:
+                            break
+                        yield
+                    else:
+                        departure['ready'] = False
+                        return False
+                departure.update(ready=True, release=self.now() + remaining_headway)
+            finally:
+                departure.setdefault('ready', False)
+        else:
+            while 'ready' not in departure:
+                yield
+            if not departure['ready']:
+                return False
+        return (yield from self.reach_waypoints_and_slot(
+            plan, rank, departure['release'], docked, waypoints, assignment_id, events))
+
     def dispatch(self):
         edge_url = self.config['edge_url'].rstrip('/')
         client = PersistentEdgeClient(edge_url, timeout=45.0)
@@ -882,9 +917,14 @@ class EdgeStage3Rescue(_EdgeMotionMixin, Stage2Rescue):
                             gens = {}
                             self.event('fresh_hold_in_place', assignment=aid, robots=job_data['robots'])
                         else:
-                            gens = {rank: self.reach_waypoints_and_slot(
-                                        plan, rank, release, docked, wps, aid, pending_events)
-                                    for rank in range(len(plan.robots))}
+                            departure = {}
+                            if len(plan.robots) == 2:
+                                gens = {rank: self.leave_cooperative_parking(
+                                            plan, rank, release, docked, wps, aid, pending_events, departure)
+                                        for rank in range(2)}
+                            else:
+                                gens = {0: self.reach_waypoints_and_slot(
+                                    plan, 0, release, docked, wps, aid, pending_events)}
                         local_jobs[aid] = dict(plan=plan, gens=gens)
                         self.attempts[job_data['task']] = self.attempts.get(job_data['task'], 0) + 1
                         self.event('edge_stage3_assigned', assignment=aid,
