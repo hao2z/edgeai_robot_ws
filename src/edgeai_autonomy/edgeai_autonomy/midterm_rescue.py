@@ -12,6 +12,7 @@ from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from nav_msgs.msg import Odometry, OccupancyGrid
 from nav2_msgs.action import NavigateToPose
+from nav2_msgs.srv import ClearEntireCostmap
 from lifecycle_msgs.srv import GetState
 from rclpy.action import ActionClient
 from std_msgs.msg import Empty, String
@@ -43,6 +44,7 @@ class RobotState(Node):
         self.heartbeat=self.create_publisher(Empty,'autonomy/heartbeat',10)
         self.stop=self.create_publisher(Twist,'cmd_vel_nav',10)
         self.nav=ActionClient(self,NavigateToPose,'navigate_to_pose')
+        self.clear_costmap=self.create_client(ClearEntireCostmap,'global_costmap/clear_entirely_global_costmap')
         self.relocalize=self.create_client(EmptyService,'request_nomotion_update')
         self.relocalize_at=0.;self.relocalize_pending=None
 
@@ -110,8 +112,12 @@ class Rescue(Node):
                     robot.relocalize_pending=robot.relocalize.call_async(EmptyService.Request())
                     robot.relocalize_at=time.monotonic()
             if all(s and s['valid'] for s in samples):
-                for i,publisher in enumerate(self.peer_publishers):publisher.publish(fleet_scan(samples,i,self.get_clock().now().to_msg()))
+                self.publish_peers(samples, self.get_clock().now().to_msg())
             self.peer_at=time.monotonic()
+
+    def publish_peers(self, samples, stamp):
+        for i, publisher in enumerate(self.peer_publishers):
+            publisher.publish(fleet_scan(samples, i, stamp, rays=1080))
 
     def now(self):
         return self.get_clock().now().nanoseconds/1e9
@@ -225,6 +231,8 @@ class Rescue(Node):
 
     def wait_route_task(self,index,pose):
         robot=self.robots[index];start=self.now();deadline=time.monotonic()+120
+        if hasattr(robot,'clear_costmap') and robot.clear_costmap.service_is_ready():
+            robot.clear_costmap.call_async(ClearEntireCostmap.Request())
         next_check=-math.inf;announced=False
         while self.now()-start<(8. if len(self.robots)>2 else 90.) and time.monotonic()<deadline:
             if self.now()>=next_check:

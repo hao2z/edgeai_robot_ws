@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KTH EdgeAI · Rescue control</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#e5edf5;background:#0a101a;font:14px/1.5 system-ui,sans-serif;--line:#283646;--muted:#9aafc3;--mint:#66e6c1}
+main{width:min(1480px,96%);margin:0 auto 30px}
+header,.row,.title,.tools,.stat{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{height:82px}h1{font-size:20px;letter-spacing:.4px;margin:0}h2{font-size:15px;margin:0}
+small,.small{font-size:12px;color:var(--muted)}b,output,.mono{font-family:ui-monospace,monospace;font-variant-numeric:tabular-nums}
+.logo{color:var(--mint);width:38px;height:38px}.pill{border:1px solid var(--line);border-radius:20px;padding:5px 12px;color:var(--muted)}
+.live{color:var(--mint)}.warn{color:#ffb970}button,textarea{font:inherit;color:inherit}
+button,a{cursor:pointer;transition:background .15s;border:1px solid #35485c;border-radius:8px;padding:10px 15px;background:#1a293a;font-weight:600}
+button:enabled:hover,a:hover{background:#30465a}button:disabled{opacity:.42;cursor:default}
+.primary{color:#063128;background:var(--mint);border-color:transparent}.primary:enabled:hover{background:#a0f4dc}
+#stop{background:#45232d;color:#ff9999;border-color:#873d4e;white-space:nowrap}#stop:enabled:hover{background:#702e3c}
+.layout{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(340px,1fr);gap:16px}
+section{border:1px solid var(--line);border-radius:14px;background:#111b28;overflow:hidden}
+.title{padding:16px 19px;border-bottom:1px solid var(--line)}
+#map{display:block;width:100%;height:clamp(390px,56vh,720px);background:#0d1621}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding:14px}
+.card{background:#182536;border-radius:9px;padding:12px;min-width:0}.card b{font-size:15px}.card small{display:block;margin-top:8px;white-space:nowrap}
+aside{display:flex;flex-direction:column;gap:14px}.pad{padding:16px 18px}.stack{display:grid;gap:10px}
+.stage{display:flex;text-align:left;align-items:center;gap:14px;width:100%;padding:12px 14px}
+.stage b{font-size:18px;color:var(--mint)}.stage small{margin-left:auto;font-weight:400}.stage.active{opacity:1;border-color:var(--mint);background:#13332f}
+output{font-size:26px;letter-spacing:1px}progress{width:100%;height:6px;accent-color:var(--mint);margin:8px 0}
+textarea{width:100%;resize:vertical;min-height:84px;border-radius:8px;border:1px solid #35485c;background:#0c1420;padding:12px}textarea:focus{outline:2px solid var(--mint)}
+#feedback,#result,#tasks{white-space:pre-wrap;overflow-wrap:anywhere;max-height:120px;overflow:auto}
+a{font-size:12px;text-decoration:none;color:var(--mint);padding:6px 10px}.tools{flex-wrap:wrap;justify-content:flex-start}
+#tasks:empty,#result:empty,#feedback:empty{display:none}.stat{padding:12px 18px;background:#142131;flex-wrap:wrap}
+@media(max-width:980px){.layout{grid-template-columns:1fr}header{height:auto;flex-wrap:wrap;padding:16px 0}.cards{grid-template-columns:1fr 1fr}.row{flex-wrap:wrap}#map{height:48vh}}
+.stage.verified small{color:var(--mint);font:600 14px ui-monospace,monospace}
+.stage.verified:disabled{opacity:.85}
+.stage.next:enabled{border-color:var(--mint);background:#143631}
+#transition{color:var(--mint)}
+#transition:empty{display:none}
+select{background:#162739;color:#eef6ff;border:1px solid #42556a;border-radius:8px;padding:8px;font:inherit}
+#monitor{margin-top:16px}#logs{height:210px;overflow:auto;background:#09121d;color:#bed3e5;padding:16px;margin:0;font:13px/1.65 monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+#resources{grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}
+#resources progress{display:block}#feedback.warn{padding:10px;background:#392527;border-radius:8px}
+#field{padding:14px 18px}#links{white-space:pre-line;font:12px/1.7 monospace;overflow-wrap:anywhere}
+#field summary{cursor:pointer;color:var(--mint);margin:8px 0}
+#field fieldset{margin:0;padding:0;border:0;min-width:0}
+#field label{font-size:12px;color:var(--muted)}
+#field input,#field select{background:#0d1621;color:inherit;width:100%;min-width:0;border:1px solid #35485c;border-radius:6px;padding:7px}
+#field input:invalid{border-color:#8b6345}
+#poses,.pairs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;align-items:center}
+#poses{grid-template-columns:40px repeat(3,minmax(0,1fr))}
+</style>
+<main>
+<header>
+ <div class="row"><svg viewBox="0 0 40 40" class="logo" fill="none" stroke="currentColor" stroke-width="2"><circle cx="20" cy="20" r="17"/><circle cx="20" cy="20" r="10"/><path d="M20 20L33 7M20 3v5M3 20h5M20 32v5M32 20h5"/><circle cx="15" cy="15" r="2" fill="currentColor"/></svg>
+ <div><h1>Rescue control</h1><small>KTH EDGEAI &nbsp; / &nbsp; R1 &nbsp; / &nbsp; <select id="mode" aria-label="Operating mode"><option value="simulation">Simulation</option><option value="hardware">Real robots</option></select></small></div></div>
+ <div class="row"><span id="link" class="pill">Connecting to R1</span><button id="stop" disabled>■ Stop & freeze</button></div>
+</header>
+<div class="layout">
+<section>
+ <div class="title"><h2>Fleet map <small> metres</small></h2><div class="row"><label><input id="paths" type="checkbox" checked> Paths</label><span id="live" class="small"></span></div></div>
+ <canvas id="map" aria-label="Occupancy grid, robot headings and estimated paths"></canvas>
+ <div class="stat"><span id="count"></span><span id="targets"></span><span id="rescues"></span></div>
+ <div id="fleet" class="cards"></div>
+ <div class="pad stack"><h2>Mission log</h2><div id="tasks"></div><div id="result" class="small"></div><div id="export" class="tools"></div><small id="run"></small></div>
+</section>
+<aside>
+ <section id="field" hidden>
+  <div class="row"><h2>Physical fleet</h2><small id="linkCount"></small></div>
+  <div id="links"></div>
+  <small class="mono" id="connectHint" style="display:block;margin:6px 0;word-break:break-all"></small>
+  <details id="setup" open><summary>New arena · start poses and limits</summary>
+   <form id="profile"><fieldset class="stack" id="settings">
+    <small>Body centres in one field frame (tip: set R01 = 0, 0, 0° and measure R02–04 relative to R01; Heading CCW from +X). R01 maps first; keep R02–04 parked until rescue.</small>
+    <div id="poses"><b>ID</b><small>X (m)</small><small>Y (m)</small><small>Yaw (°)</small></div>
+    <div class="pairs">
+     <label>Normal IDs<input id="normal" placeholder="e.g. 1, 8" value="1, 8"></label>
+     <label>Co-op IDs<input id="coop" placeholder="e.g. 2, 10" value="2, 10"></label>
+     <label>ArUco dictionary<select id="dictionary"></select></label>
+     <label>Marker side (m)<input id="size" type="number" step="any" min=".01" max="1" value=".16" required></label>
+    </div>
+    <div class="pairs" id="limits"></div>
+    <div class="row"><small>Saved automatically in browser. Confirm IDs, size &amp; poses on site.</small><button type="button" id="resetProfile" style="padding:5px 10px;font-size:12px">Reset defaults</button></div>
+   </fieldset></form>
+  </details>
+ </section>
+ <section class="pad stack">
+  <div class="row"><h2 id="phase">Ready</h2><output id="clock">00:00</output></div><progress id="time" value="0" max="360"></progress>
+  <button class="stage" data-stage="1" disabled><b>01</b>Map & search<small>6 min</small></button>
+  <button class="stage" data-stage="2" disabled><b>02</b>Start rescue<small>8 min</small></button>
+  <button class="stage" data-stage="3" disabled><b>03</b>Start dynamic dispatch<small>8 min</small></button>
+  <div id="transition" role="status"></div><small id="simHint">R01 maps the arena. Rescue uses the latest verified map.</small><small class="mono" id="source"></small>
+ </section>
+ <section>
+  <div class="title"><h2>LLM dispatch</h2><small>R1 · Qwen3</small></div>
+  <div class="pad stack">
+   <textarea id="english" lang="en" placeholder="Paste the original English instruction here…" aria-label="English instruction" maxlength="4000" disabled></textarea>
+   <div class="row"><button id="finish" disabled>Finish & export</button><button class="primary" id="send" disabled>Send ↗</button></div>
+   <small>Enter sends and starts Stage 3 if needed. Shift + Enter adds a line.</small>
+   <div id="feedback" role="status"></div>
+  </div>
+ </section>
+</aside>
+</div>
+<section id="monitor">
+ <div class="title"><h2>R1 resources</h2><small>Shared host · GPU 0 · 2 s samples</small></div>
+ <div id="resources" class="cards"></div>
+ <div class="title"><h2>R1 mission log</h2><label><input id="follow" type="checkbox" checked> Auto-scroll</label></div>
+ <pre id="logs" role="log"></pre>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id),colors=['#ff705d','#53adff','#54d993','#ffbd43']
+const statuses={executing:'Moving',idle:'Idle',holding:'Holding',offline:'Offline',unlocalized:'Localizing',fault:'Fault'}
+const names=['Ready','Mapping','Rescue','Dynamic dispatch']
+const buttons=[...document.querySelectorAll('.stage')]
+const defaultStarts=[[0,0,0],[0,-.55,0],[0,-1.1,0],[0,-1.65,0]]
+for(let n=1;n<=4;n++){
+ const row=document.createElement('b');row.textContent='R0'+n;row.style.color=colors[n-1];$('poses').append(row)
+ for(const [idx,axis] of ['x','y','yaw'].entries()){
+  const input=document.createElement('input')
+  input.type='number'; input.step='any'; input.required=true; input.id=axis+n
+  input.value=defaultStarts[n-1][idx]
+  input.setAttribute('aria-label','R0'+n+' '+axis)
+  $('poses').append(input)
+ }
+}
+for(const n of [4,5,6,7])for(const count of [50,100,250,1000]){
+ const name=n+'X'+n+'_'+count
+ $('dictionary').add(new Option(name,'DICT_'+name))
+}
+for(const [id,title,value,max] of [['mv','Map · m/s',.25,.25],['mw','Map · rad/s',.8,.85],['rv','Rescue · m/s',.2,.25],['rw','Rescue · rad/s',.6,.85]]){
+ const label=document.createElement('label'),input=document.createElement('input')
+ label.textContent=title
+ Object.assign(input,{id,type:'number',step:'any',min:max===.25?.05:.12,max,value,required:true})
+ label.append(input);$('limits').append(label)
+}
+const PROFILE_KEY='rescue-field-profile-v1'
+function applyDefaultProfile(){
+ for(let n=1;n<=4;n++)['x','y','yaw'].forEach((k,idx)=>$(k+n).value=defaultStarts[n-1][idx])
+ $('normal').value='1, 8';$('coop').value='2, 10';$('dictionary').value='DICT_4X4_50';$('size').value='.16'
+ $('mv').value='.25';$('mw').value='.8';$('rv').value='.2';$('rw').value='.6'
+}
+function saveFieldForm(){
+ const raw={}
+ for(const el of $('profile').querySelectorAll('input,select'))if(el.id)raw[el.id]=el.value
+ try{localStorage.setItem(PROFILE_KEY,JSON.stringify(raw))}catch{}
+}
+try{
+ const saved=JSON.parse(localStorage.getItem(PROFILE_KEY)||'null')
+ if(saved)for(const [k,v] of Object.entries(saved))if($(k)&&v!==''&&v!=null)$(k).value=v
+}catch{}
+$('profile').addEventListener('input',saveFieldForm)
+$('resetProfile').onclick=()=>{applyDefaultProfile();saveFieldForm()}
+function fieldProfile(){
+ const ids=id=>$(id).value.trim()?$(id).value.trim().split(/[,\s]+/).map(Number):[]
+ const starts={}
+ for(let n=1;n<=4;n++)starts['robot_'+n]=['x','y','yaw'].map(k=>$(k+n).valueAsNumber)
+ return {starts,normal:ids('normal'),coop:ids('coop'),dictionary:$('dictionary').value,size:$('size').valueAsNumber,
+    mapping:[$('mv').valueAsNumber,$('mw').valueAsNumber],rescue:[$('rv').valueAsNumber,$('rw').valueAsNumber]}
+}
+let sending=false,online=false,state={}
+let lastPreview=null
+function previewFrame(d){
+ if(d.hardware){
+   lastPreview=null
+   return d
+ }
+ const localized=d.robots?.filter(r=>r.localized).length||0
+ const ready=d.map && localized>=(d.stage===1?1:4)
+ if(d.running && lastPreview && lastPreview.run!==d.run && !(d.fresh && ready)){
+   const {map,robots,targets}=lastPreview
+   return {...d,map,robots,targets,trails:{},previewStage:lastPreview.stage}
+ }
+ if(ready && (d.fresh||!d.running))lastPreview=d
+ return d
+}
+function draw(d){
+ const c=$('map'),g=c.getContext('2d'),w=c.clientWidth,h=c.clientHeight,k=window.devicePixelRatio||1
+ c.width=w*k;c.height=h*k;g.scale(k,k);g.font='12px system-ui';g.fillStyle='#849ab0'
+ const m=d.map,rs=d.robots||[],ts=d.targets||[]
+ if(d.hardware&&!m){
+   g.textAlign='center'
+   g.fillText(d.running?'Waiting for the first SLAM map…':'Connect four robots and enter the field setup',w/2,h/2)
+   return
+ }
+ if(!m){g.textAlign='center';g.fillText(d.running?'Waiting for the map and robot positions…':'Start mapping to see the fleet and its paths',w/2,h/2);return}
+ const s=Math.min((w-52)/m.width,(h-52)/m.height),l=(w-s*m.width)/2,t=(h-s*m.height)/2,ppm=s/m.resolution
+ const X=x=>l+(x-m.origin[0])*ppm,Y=y=>h-t-(y-m.origin[1])*ppm
+ const tile=document.createElement('canvas');tile.width=m.width;tile.height=m.height
+ const ctx=tile.getContext('2d'),pix=ctx.createImageData(m.width,m.height)
+ m.data.forEach((v,i)=>{const a=((m.height-1-Math.floor(i/m.width))*m.width+i%m.width)*4
+ pix.data.set(v<0?[27,42,58,255]:v>25?[171,191,211,255]:[54,75,93,255],a)})
+ ctx.putImageData(pix,0,0);g.imageSmoothingEnabled=false;g.drawImage(tile,l,t,s*m.width,s*m.height)
+ g.strokeStyle='#92b3ca2e';g.beginPath();g.textAlign='center'
+ for(let i=Math.ceil(m.origin[0]);X(i)<=w-l;i++){g.moveTo(X(i),t);g.lineTo(X(i),h-t);g.fillText(i,X(i),h-t+17)}
+ for(let i=Math.ceil(m.origin[1]);Y(i)>=t;i++){g.moveTo(l,Y(i));g.lineTo(w-l,Y(i));g.fillText(i,l-13,Y(i)+4)}g.stroke()
+ if($('paths').checked){
+   g.lineWidth=2.5
+   g.lineJoin='round'
+   colors.forEach((color,i)=>{
+     const line=d.trails?.['robot_'+(i+1)]
+     if(!line?.length)return
+     g.strokeStyle=color
+     g.beginPath()
+     for(const [x,y] of line)g.lineTo(X(x),Y(y))
+     g.stroke()
+     g.fillStyle=color
+     g.beginPath()
+     g.arc(X(line[0][0]),Y(line[0][1]),3,0,Math.PI*2)
+     g.fill()
+   })
+ }
+ ts.forEach(p=>{const [x,y]=p.position;g.fillStyle='#fff';g.fillRect(X(x)-4,Y(y)-4,8,8);g.fillText((p.type==='normal'?'Single':'Co-op')+' · ID '+p.id,X(x),Y(y)-11)})
+ rs.forEach(r=>{
+   if(!r.localized)return
+   const n=Number(r.robot_id.split('_')[1])
+   g.save()
+   g.translate(X(r.x_m),Y(r.y_m))
+   g.save()
+   g.rotate(-r.yaw_rad)
+   g.scale(ppm,ppm)
+   if(d.hardware)g.scale(.42/.375,.34/.32)
+   // Dimensions in metres, relative to base_link in the simulation URDF.
+   g.lineWidth=1.3/ppm
+   g.strokeStyle='#07111c'
+   g.fillStyle='#07111c'
+   for(const side of [-1,1]){
+     g.fillRect(-.2175,side*.1125-.01,.05,.02)
+     g.fillRect(.0385,side*.15-.01,.098,.02)
+   }
+   g.fillStyle=colors[n-1]
+   g.fillRect(-.1875,-.1325,.375,.265)
+   g.strokeRect(-.1875,-.1325,.375,.265)
+   g.fillStyle='#0a1525'
+   g.fillRect(.16,-.045,.03,.09)
+   g.beginPath()
+   g.arc(.10,-.08,.035,0,2*Math.PI)
+   g.fill()
+   g.fillStyle='#fff'
+   g.beginPath()
+   g.moveTo(.27,0)
+   g.lineTo(.205,-.045)
+   g.lineTo(.205,.045)
+   g.fill()
+   g.restore()
+   g.font='bold '+Math.max(9,Math.min(14,ppm*.18))+'px monospace'
+   g.fillStyle='#08111a'
+   g.fillText(n,0,3)
+   g.restore()
+ })
+}
+function elapsedLabel(seconds){
+ const ticks=Math.round(seconds*100)
+ const two=n=>String(n).padStart(2,'0')
+ return two(Math.floor(ticks/6000))+':'+two(Math.floor(ticks/100)%60)+'.'+two(ticks%100)
+}
+function stageProgress(d){
+ // A running console may still serve the previous API until its next restart.
+ const history=d.history||{}
+ if(!d.history && d.map_run){
+   const key='rescue-stage1-'+d.map_run
+   if(d.stage===1 && !d.running && d.result?.status){
+     localStorage.setItem(key,JSON.stringify({status:d.result.status,seconds:d.elapsed}))
+   }
+   history[1]=JSON.parse(localStorage.getItem(key)||'null')
+ }
+ if(!d.running && d.result?.status){
+   history[d.stage]={status:d.result.status,seconds:d.result.task_sim_seconds??d.result.task_seconds??d.elapsed}
+ }
+ buttons.forEach((button,index)=>{
+   const stage=index+1,record=history[stage],passed=record?.status==='passed'
+   const time=Number.isFinite(record?.seconds)?elapsedLabel(record.seconds):''
+   button.classList.toggle('verified',passed)
+   button.classList.toggle('next',!d.running && d.stage+1===stage && d.available.includes(stage))
+   button.querySelector('small').textContent=record?(passed?'✓ ':record.status+' ')+time:(stage===1?'6 min':'8 min')
+ })
+ let note=''
+ if(d.stage===1){
+   if(d.closing||d.finalizing)note='Saving the map and checking the handover…'
+   else if(d.running && d.ready && !d.fresh)note='Waiting for the final map or fresh telemetry…'
+   else if(!d.running)note=d.available.includes(2)?'Map verified. Start rescue is ready.':'Rescue needs a verified map and at least one target.'
+ }
+ $('transition').textContent=note
+}
+function controls(){
+ const d=state
+ $('mode').disabled=!online||sending||d.running||d.busy
+ $('mode').value=d.hardware?'hardware':'simulation'
+ buttons.forEach((b,i)=>{b.disabled=!online||sending||d.running||d.busy||!d.available?.includes(i+1);b.classList.toggle('active',!!d.running&&d.stage===i+1)})
+ $('stop').disabled=!online||!d.running||d.closing||d.finalizing
+ $('english').disabled=!online||d.closing||(d.running?d.stage!==3:!d.available?.includes(3))
+ $('english').readOnly=sending||!!d.busy
+ $('send').disabled=$('english').disabled||sending||d.busy||!$('english').value.trim()
+ $('finish').disabled=$('english').disabled||!d.can_finish||sending
+}
+function render(d){
+ $('simHint').hidden=!!d.hardware
+ $('field').hidden=!d.hardware
+ if(d.hardware){
+  $('settings').disabled=!!d.running
+  const connectedCount=Object.keys(d.links||{}).length
+  $('linkCount').textContent=connectedCount+' / 4 connected'
+  $('links').textContent=colors.map((_,i)=>{
+   const p=d.links?.['robot_'+(i+1)]
+   const dom=p&&p.domain!=null?' (D'+p.domain+')':''
+   return 'R0'+(i+1)+' · '+(p?p.host+dom+' · '+(p.issues.join(', ')||(d.running?'Connected':'Ready')):'Offline')
+  }).join('\n')
+  $('connectHint').textContent=connectedCount<4?'Connect: ./scripts/connect_fleet.py --drivers --restart-drivers bashful@IP1 grumpy@IP2 happy-wheels@IP3 dopey@IP4':''
+  if(d.running)$('setup').open=false
+ }
+ const rs=colors.map((_,i)=>d.robots?.find(r=>r.robot_id==='robot_'+(i+1))),ts=d.targets||[],done=d.completed||[],sec=Math.floor(d.elapsed||0)
+ stageProgress(d)
+ $('phase').textContent=d.finalizing?'Finalizing map':d.closing?'Stopping & freezing':d.running?names[d.stage]:d.result?.status?'Stage '+d.stage+' · '+d.result.status:'Ready'
+ $('clock').textContent=[Math.floor(sec/60),sec%60].map(n=>String(n).padStart(2,'0')).join(':')
+ $('time').max=d.stage>1?480:360;$('time').value=sec
+ $('live').textContent=d.fresh?'● Live':d.running?(d.finalizing?'Saving':d.ready?'Awaiting update':'Starting'):d.map?'Frozen':'No data'
+ $('live').className=d.fresh?'live':'warn'
+ if(d.previewStage){
+   $('live').textContent='Stage '+d.previewStage+' snapshot · Starting Stage '+d.stage
+   $('live').className='warn'
+ }
+ if(d.hardware){
+   if(!d.running && !d.available.length)$('transition').textContent='Run connect_fleet.py and check each robot before starting.'
+   if(d.running && d.stage>1 && !d.ready)$('transition').textContent='Waiting for all four live AMCL poses.'
+ }
+ $('count').textContent=(d.previewStage?'Snapshot positions ':'Localized ')+rs.filter(r=>r?.localized).length+' / 4'
+ $('targets').textContent='Targets '+ts.length+''
+ $('rescues').textContent='Completed '+done.length+''
+ $('fleet').replaceChildren(...colors.map((color,i)=>{const el=document.createElement('div'),r=rs[i];el.className='card'
+ const id=document.createElement('b'),pos=document.createElement('small'),status=document.createElement('small')
+ id.style.color=color;id.textContent='● R0'+(i+1)
+ status.textContent=!r?'Waiting':!d.running?'Frozen':!d.fresh?'Last known':(statuses[r.status]||r.status)
+ if(d.previewStage)status.textContent='Snapshot'
+ else if(d.hardware)status.textContent=r?.source==='standby_pose'?'Surveyed start':r?.localized&&d.fresh?r.status+' · '+r.linear_mps.toFixed(2)+' m/s · '+r.angular_radps.toFixed(2)+' rad/s':r?.localized?'Last known':'Unlocalized'
+ else if(r?.source==='standby_odom')status.textContent='Start + odometry'
+ pos.textContent=r?.localized?r.x_m.toFixed(2)+' , '+r.y_m.toFixed(2):'— , —'
+ el.append(id,status,pos);return el}))
+ $('tasks').textContent=[...(d.tasks||[]).map(t=>t.id+' '+t.status),...done.map(r=>'✓ '+r.target_id+' '+r.robots)].join('\n')
+ $('result').textContent=d.result?.status?[d.result.status,d.result.error||d.result.end_reason,Object.entries(d.result.checks||{}).filter(x=>!x[1]).map(x=>x[0]).join(' ')].filter(Boolean).join(' · '):''
+ $('source').textContent=d.map_run?'Map  /  '+d.map_run:''
+ $('run').textContent=d.run?'R1  /  '+d.run:''
+ const ex=d.exports||[]
+ if($('export').dataset.keys!==ex.join()){ $('export').dataset.keys=ex.join();$('export').replaceChildren(...ex.map(i=>{const a=document.createElement('a');a.textContent='↓ Stage '+i+' ZIP';a.href='/stage'+i+'.zip';return a}))}
+ draw(d);controls()
+}
+async function post(name,data={}){
+ $('feedback').className=''
+ if(name!=='stop')sending=true
+ controls();$('feedback').textContent=name==='instruct'?'Waiting for R1 dispatch…':'Sending…'
+ try{const res=await fetch('/api/'+name,{method:'POST',headers:{'Content-Type':'application/json','X-Console':'1'},body:JSON.stringify({...data,hardware:!!state.hardware})})
+ const r=await res.json();if(!res.ok||r.ok===false)throw Error(r.error||r.reason||'Instruction rejected')
+ if(name==='mode'){$('feedback').textContent='';state={hardware:r.mode==='hardware',available:[],stage:0};render(state)}
+ else if(name==='instruct'){$('english').value='';$('feedback').textContent='Accepted · '+r.event_id+'\n'+JSON.stringify(r.applied)}
+ else $('feedback').textContent=r.run?'Started '+r.run:'Stopping and saving results…'}
+ catch(e){
+   $('feedback').className='warn'
+   $('feedback').textContent=name==='instruct'?'Invalid instruction · '+e.message+' Edit and resend.':e.message
+ }finally{if(name!=='stop')sending=false;controls()}
+}
+async function refresh(){
+ try{const res=await fetch('/api/view',{signal:AbortSignal.timeout(2500)});if(!res.ok)throw Error()
+ state=previewFrame(await res.json());online=true;$('link').textContent='● R1 connected';$('link').className='pill live';render(state)}
+ catch{online=false;$('link').textContent='R1 offline · stop unconfirmed';$('link').className='pill warn';$('live').textContent='Signal lost';controls()}
+ setTimeout(refresh,online&&state.running?250:1000)
+}
+buttons.forEach((b,i)=>b.onclick=()=>{
+ const data={stage:i+1}
+ if(state.hardware && i===0){
+   $('setup').open=true
+   if(!$('profile').reportValidity())return
+   data.profile=fieldProfile()
+ }
+ post('start',data)
+})
+$('stop').onclick=()=>post('stop');$('finish').onclick=()=>post('finish')
+$('english').oninput=controls;$('send').onclick=()=>post('instruct',{english:$('english').value})
+$('english').onkeydown=e=>{
+ if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){
+   e.preventDefault()
+   if(!$('send').disabled)$('send').click()
+ }
+}
+$('paths').onchange=()=>draw(state)
+window.onresize=()=>draw(state)
+$('mode').onchange=()=>post('mode',{mode:$('mode').value})
+async function monitor(){
+ try{
+   const res=await fetch('/api/monitor',{signal:AbortSignal.timeout(3500)})
+   if(!res.ok)throw Error()
+   const data=await res.json()
+
+   $('resources').replaceChildren(...['cpu','ram','gpu','vram'].map(key=>{
+     const card=document.createElement('div'),bar=document.createElement('progress')
+     card.className='card'
+     const v=data.resources[key],mem=Array.isArray(v)
+     card.textContent=key.toUpperCase()+'   '+(v==null?'N/A':mem?v.map(n=>n.toFixed(1)).join(' / ')+' GiB':v+'%')
+     if(v!=null){bar.max=mem?v[1]:100;bar.value=mem?v[0]:v;card.append(bar)}
+     return card
+   }))
+   const log=$('logs')
+   const text=data.logs.join('\n')||'Waiting for R1 mission events…'
+   if(log.textContent!==text)log.textContent=text
+   if($('follow').checked)log.scrollTop=log.scrollHeight
+ }catch{
+   $('resources').textContent='Monitoring unavailable'
+   $('logs').textContent='Waiting for the R1 monitor…'
+ }
+ setTimeout(monitor,2000)
+}
+monitor()
+refresh()
+</script>
+</html>

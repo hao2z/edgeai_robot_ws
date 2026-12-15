@@ -6,10 +6,40 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import numpy as np
-from edgeai_autonomy.mission import Mission
+from edgeai_autonomy.mission import Mission, catalogue_complete
 
 
 class Task1CompletionTests(unittest.TestCase):
+    def test_practice_needs_every_id_and_no_unconfirmed_hint(self):
+        node = SimpleNamespace(config={}, targets=[{'id': 7}], hints=[], now=lambda: 15.)
+        self.assertFalse(catalogue_complete(node))
+        node.config['practice_catalogue'] = [7, 9]
+        self.assertFalse(catalogue_complete(node))
+        node.targets.append({'id': 9})
+        self.assertTrue(catalogue_complete(node))
+        node.hints.append({'id': 10, 'last_seen_sim_time': 14.})
+        self.assertFalse(catalogue_complete(node))
+
+    def test_practice_rechecks_frontiers_without_repeating_camera_sweep(self):
+        node = SimpleNamespace(config={'practice_catalogue': [7]}, targets=[{'id': 7}], hints=[])
+        grid = np.zeros((60,60), dtype=int)
+        grid[:,45:] = 100
+        grid[20:27,45:] = -1
+        inputs = (grid,.05,(0.,0.),(.5,1.2,0.),[])
+        with patch('edgeai_autonomy.mission.coverage_goals') as survey:
+            goals, _, pending = Mission.select_exploration_goal(node, inputs, [], {}, True, {'x':1.})
+            self.assertFalse(goals)
+            self.assertIsNone(pending)
+            grid[20:36,45:] = -1
+            goals, purpose, _ = Mission.select_exploration_goal(node, inputs, [], {}, True, None)
+            self.assertTrue(goals)
+            self.assertEqual(purpose, 'exploration_frontier')
+            survey.assert_not_called()
+        node.targets = []
+        grid[27:36,45:] = 100
+        goals, _, _ = Mission.select_exploration_goal(node, inputs, [], {}, True, None)
+        self.assertTrue(goals)
+
     def run_mission(self, candidates, budget=3, targets=None, coverage=None, committed=None, failed_goals=None, initial_frontiers=1,
                     recheck_seconds=0., fresh_map=True):
         with TemporaryDirectory() as directory:

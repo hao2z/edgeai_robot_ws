@@ -22,6 +22,7 @@ from std_msgs.msg import Empty, String
 from tf2_ros import Buffer, TransformListener, TransformException
 import yaml
 from .drive_odometry import AXLE_OFFSET_X
+from .motion_safety import HALF_WIDTH, SAFETY_MARGIN
 from .geometry import planning_position
 from .diagnostics import feedback_logger
 from .geometry import planning_escape, prefer_turn_space, committed_goal, frontier_goals, observation_goals, coverage_goals, clearance_at, rescue_goal, yaw, matrix, mask_peers
@@ -30,10 +31,20 @@ from .stage1 import StageOne, StageEnded, stamp
 from .viewpoints import camera_observation_goals, marker_framing
 
 
+def catalogue_complete(node):
+    ids = node.config.get('practice_catalogue')
+    return bool(ids) and set(ids).issubset(t['id'] for t in node.targets) and not fresh_hints(node)
+
+
 def fresh_hints(node):
     confirmed = {t['id'] for t in node.targets}
     return [h for h in node.hints if h['id'] not in confirmed and
             0 <= node.now()-h['last_seen_sim_time'] < 120]
+
+
+def parked_poses(node):
+    cfg = getattr(node, 'config', {})
+    return cfg.get('parked_poses', cfg.get('bench_peer_starts'))
 
 
 class Mission(Node):
@@ -98,6 +109,8 @@ class Mission(Node):
                 self.stage.record_progress()
             if self.grid is not None and stamp(msg) < stamp(self.grid):
                 return
+            if self.config.get('console_telemetry'):
+                self.stage.exclude_parked_returns(msg)
         self.grid = msg
 
     def on_targets(self, msg):
@@ -200,13 +213,14 @@ class Mission(Node):
             nav_stall_limit = self.config.get('nav_stall_sim_seconds', 0.) if isinstance(goal, NavigateToPose.Goal) else 0.
             guard_stalled = bool(stall_limit and stalled_since is not None and self.now()-stalled_since >= stall_limit)
             nav_stalled = bool(nav_stall_limit and self.now()-progress_since >= nav_stall_limit)
-            if guard_stalled or nav_stalled or self.now()-start > timeout_sim or time.monotonic() > deadline:
+            reassigned = getattr(self, 'assignment_cancelled', False)
+            if reassigned or guard_stalled or nav_stalled or self.now()-start > timeout_sim or time.monotonic() > deadline:
                 self.cancel_request = cancel = self.goal_handle.cancel_goal_async()
                 self.wait(cancel.done, 10, 'goal cancellation')
                 self.wait(result.done, 15, 'cancelled goal result')
                 self.goal_handle = None
                 self.stop.publish(Twist())
-                reason = 'guard_stalled' if guard_stalled else 'nav_stalled' if nav_stalled else 'timeout'
+                reason = 'reassigned' if reassigned else 'guard_stalled' if guard_stalled else 'nav_stalled' if nav_stalled else 'timeout'
                 self.last_action_result = {'reason': reason, 'accepted': True,
                                            'elapsed_sim_seconds': self.now()-start,
                                            'cancelled_status': result.result().status,
@@ -230,7 +244,7 @@ class Mission(Node):
         grid_data = mask_peers(np.array(grid.data).reshape(grid.info.height, grid.info.width),
                                grid.info.resolution,
                                (grid.info.origin.position.x, grid.info.origin.position.y),
-                               getattr(self, 'config', {}).get('bench_peer_starts'))
+                               parked_poses(self))
         clearance = clearance_at(grid_data,
                                  grid.info.resolution,
                                  (grid.info.origin.position.x, grid.info.origin.position.y), spin_center)
@@ -307,7 +321,7 @@ class Mission(Node):
         if pose is None or grid is None or time.monotonic()-self.guard_received>1.5:
             return False
         target=self.config.get('exploration_clearance_m',self.config['global_planner_radius_m']+.01)
-        peers = getattr(self, 'config', {}).get('bench_peer_starts')
+        peers = parked_poses(self)
         grid_data = mask_peers(np.asarray(grid.data).reshape(grid.info.height,grid.info.width),
                                grid.info.resolution,(grid.info.origin.position.x,grid.info.origin.position.y), peers)
         plan=planning_escape(grid_data,
@@ -445,6 +459,9 @@ class Mission(Node):
     def select_exploration_goal(self, inputs, hints, options, exhaustive, pending_surface):
         """Keep routing and viewpoint priority separate from task execution."""
         candidates=[]
+        mapped_targets = catalogue_complete(self)
+        if mapped_targets:
+            pending_surface = None
         if pending_surface is not None:
             candidates = committed_goal(*inputs[:4], pending_surface, **options)
             if not candidates:
@@ -465,6 +482,8 @@ class Mission(Node):
         purpose = ('surface_observation' if pending_surface is not None else 'marker_observation') if candidates else 'exploration_frontier'
         if not candidates:
             frontier_opts = dict(options)
+            if mapped_targets:
+                frontier_opts['min_opening_m'] = 2*(HALF_WIDTH+SAFETY_MARGIN)
             if self.config.get('min_frontier_cells'):
                 frontier_opts['min_frontier_cells'] = int(self.config['min_frontier_cells'])
             if self.config.get('frontier_distance_power'):
@@ -475,7 +494,7 @@ class Mission(Node):
         min_targets = int(self.config.get('expected_target_count', 0))
         skip_surface = bool(self.config.get('skip_surface_observation', False)) and (
             min_targets <= 0 or len(self.targets) >= min_targets)
-        if not candidates and not skip_surface and (exhaustive or not self.targets_ready()):
+        if not candidates and not mapped_targets and not skip_surface and (exhaustive or not self.targets_ready()):
             visibility_range = self.config.get('surface_visibility_range_m') if exhaustive else None
             surveys = self.surveyed_axle if visibility_range is not None else self.surveyed
             survey_inputs = (*inputs[:4], surveys) if exhaustive else inputs
@@ -518,13 +537,14 @@ class Mission(Node):
             self.scan(required=self.config.get('initial_observation_required', True))
             exhaustive = self.config.get('exploration_completion') == 'reachable_viewpoints_exhausted'
             exhausted = False
+            completion_basis = 'reachable_viewpoints_exhausted'
             pending_surface = None
             completion_pending = False
             for _ in range(self.config['exploration_max_goals']):
                 grid = self.grid
                 grid_origin = (grid.info.origin.position.x, grid.info.origin.position.y)
                 grid_data = mask_peers(np.array(grid.data).reshape(grid.info.height, grid.info.width),
-                                       grid.info.resolution, grid_origin, self.config.get('bench_peer_starts'))
+                                       grid.info.resolution, grid_origin, parked_poses(self))
                 inputs = (grid_data, grid.info.resolution,
                           grid_origin, self.position(), self.visited)
                 hints = fresh_hints(self)
@@ -571,7 +591,9 @@ class Mission(Node):
                         completion_pending = True
                         continue
                     exhausted = True
-                    self.transition('exploration_exhausted', completion_basis='reachable_unvisited_viewpoints',
+                    if catalogue_complete(self):
+                        completion_basis = 'practice_catalogue_and_frontiers_complete'
+                    self.transition('exploration_exhausted', completion_basis=completion_basis,
                                     confirmed_targets=len(self.targets))
                     break
                 completion_pending = False
@@ -600,6 +622,10 @@ class Mission(Node):
                     else:
                         self.observation_successes += 1
                     # Observe from the newly reached frontier, not a prerecorded waypoint.
+                    if exhaustive and catalogue_complete(self):
+                        pending_surface = None
+                        self.transition('survey_skipped', reason='all_practice_markers_confirmed')
+                        continue
                     transit = (exhaustive and (
                                    purpose == 'surface_observation'
                                    or (purpose == 'exploration_frontier' and self.config.get('skip_frontier_transit_scan', False)))
@@ -647,7 +673,7 @@ class Mission(Node):
                 self.wait(self.targets_ready, 20, 'all required ArUco targets')
             if stage:
                 stage.check()
-                raise StageEnded('reachable_viewpoints_exhausted')
+                raise StageEnded(completion_basis)
             # Freeze Task 1 outputs; new detections cannot silently add rescue targets.
             frozen = json.loads(json.dumps(self.targets))
             self.transition('handover', targets=frozen, completed_frontier_goals=self.nav_successes)

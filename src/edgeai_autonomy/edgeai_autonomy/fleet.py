@@ -4,7 +4,7 @@ import numpy as np
 from sensor_msgs.msg import LaserScan
 from visualization_msgs.msg import Marker, MarkerArray
 
-PEER_FRONT, PEER_REAR, PEER_HALF_WIDTH = .295, .305, .25
+from .motion_safety import PEER_FRONT, PEER_REAR, PEER_HALF_WIDTH
 
 
 def robot_markers(samples, stamp):
@@ -31,17 +31,17 @@ def robot_markers(samples, stamp):
     return result
 
 
-def peer_scan(own, peer, stamp):
+def peer_scan(own, peer, stamp, *, rays=360):
     scan=LaserScan();scan.header.frame_id='base_footprint';scan.header.stamp=stamp
-    scan.angle_min=-math.pi;scan.angle_increment=2*math.pi/360;scan.angle_max=scan.angle_min+359*scan.angle_increment
+    scan.angle_min=-math.pi;scan.angle_increment=2*math.pi/rays;scan.angle_max=scan.angle_min+(rays-1)*scan.angle_increment
     scan.range_min=.02;scan.range_max=10.;scan.scan_time=.1
     # Ray/box intersection in the peer's coordinates. Inflate for localization.
     heading=peer['yaw'];c,s=math.cos(heading),math.sin(heading)
     dx,dy=own['x']-peer['x'],own['y']-peer['y']
     origin=np.array([c*dx+s*dy,-s*dx+c*dy])
-    angles=scan.angle_min+np.arange(360)*scan.angle_increment+own['yaw']-heading
+    angles=scan.angle_min+np.arange(rays)*scan.angle_increment+own['yaw']-heading
     directions=np.c_[np.cos(angles),np.sin(angles)]
-    near=np.full(360,-np.inf);far=np.full(360,np.inf)
+    near=np.full(rays,-np.inf);far=np.full(rays,np.inf)
     for axis,bounds in enumerate([(-PEER_REAR,PEER_FRONT),(-PEER_HALF_WIDTH,PEER_HALF_WIDTH)]):
         parallel=abs(directions[:,axis])<1e-9
         denominator=np.where(parallel,1.,directions[:,axis])
@@ -54,9 +54,9 @@ def peer_scan(own, peer, stamp):
     return scan
 
 
-def fleet_scan(samples, index, stamp):
+def fleet_scan(samples, index, stamp, *, rays=360):
     """Nearest peer envelope on each ray, in this robot's local frame."""
-    scans = [peer_scan(samples[index], other, stamp)
+    scans = [peer_scan(samples[index], other, stamp, rays=rays)
              for i, other in enumerate(samples) if i != index]
     if len(scans) > 1:
         scans[0].ranges = np.minimum.reduce([s.ranges for s in scans]).tolist()

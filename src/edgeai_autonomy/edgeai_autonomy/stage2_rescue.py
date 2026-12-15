@@ -5,20 +5,24 @@ from dataclasses import asdict, fields
 import json
 import math
 from pathlib import Path
+import threading
 import time
 
 import rclpy
 from geometry_msgs.msg import Twist
+from sensor_msgs.msg import LaserScan
+from .fleet import fleet_scan
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from std_msgs.msg import Empty, Float64, String
 import yaml
 
+from .edge_io import PersistentEdgeClient, http_json, pack_stage1_bundle
 from .midterm_rescue import Rescue
 from .midterm_policy import footprint_clear
 from .stage2_benchmark import load_assignments, validate_assignments
 from .stage3 import FixtureInterpreter, Mission, RescueRequest
-from .stage_contract import RobotState, StageClock
-from .stage2_policy import ParkingPlanner, RADIUS, SharedHold, DWELL, turn_exit, dock_entry_clear
+from .stage_contract import RobotState, StageClock, Target
+from .stage2_policy import ParkingPlanner, Plan, RADIUS, SharedHold, Slot, DWELL, turn_exit, dock_entry_clear
 from .task2a_rescue import Task2ARescue, TaskBudgetExpired
 
 
@@ -79,12 +83,13 @@ class Stage2Rescue(Task2ARescue):
         started = self.clock.start is not None
         if self.end_requested or (started and self.clock.elapsed() >= self.clock.budget):
             self.safe_mode = True
-            raise TaskBudgetExpired('referee_stop' if self.end_requested else 'time_limit')
+            self.halt_pub.publish(Empty())
+            raise TaskBudgetExpired('time_limit' if started and self.clock.elapsed() >= self.clock.budget else 'referee_stop')
         if started and time.monotonic()-self.wall_started >= self.config['task_timeout_wall_seconds']:
             self.safe_mode = True
             raise RuntimeError('Stage 2 wall watchdog expired')
 
-    def states(self, indices=range(4), task=None):
+    def states(self, indices=range(4), task=None, holding_tasks=None):
         states = []
         for i in indices:
             robot = self.robots[i]
@@ -99,9 +104,11 @@ class Stage2Rescue(Task2ARescue):
                 states.append(RobotState(name, 'ros_amcl', 'unlocalized', elapsed))
                 continue
             v = robot.odom.twist.twist
-            status = 'holding' if task else 'idle' if sample['stationary'] else 'executing'
+            r_task = task if task is not None else (holding_tasks.get(i) if holding_tasks else None)
+            status = ('holding' if (r_task and sample['stationary'])
+                      else 'idle' if sample['stationary'] else 'executing')
             states.append(RobotState(name, 'ros_amcl', status, t, True, sample['x'], sample['y'],
-                                     sample['yaw'], math.hypot(v.linear.x,v.linear.y), v.angular.z, task))
+                                     sample['yaw'], math.hypot(v.linear.x,v.linear.y), v.angular.z, r_task))
         return states
 
     def stopped(self):
@@ -386,6 +393,7 @@ class Stage2Rescue(Task2ARescue):
 
     def run(self):
         result = dict(status='failed')
+        self.create_timer(.1, self.check_console_stop)
         try:
             self.ready(task=self.label)
             if self.config.get('r1_assignment_topic'):
@@ -422,6 +430,10 @@ class Stage2Rescue(Task2ARescue):
             write_csv(self.output/'robots.csv',[f.name for f in fields(RobotState)],map(asdict,self.states()))
             (self.output/(self.label+'_rescue.json')).write_text(json.dumps(result, indent=2)+'\n')
         return result['status'] == 'completed'
+
+    def check_console_stop(self):
+        if (self.output/'stop.request').exists():
+            self.end_requested = True
 
 
 class ReplaceMotion(Exception):
@@ -514,6 +526,435 @@ class Stage3FixtureRescue(Stage2Rescue):
             self.mission.export(self.output)
 
 
+def _plan_from_edge_job(job: dict, *, stage: int) -> Plan:
+    t = job['target']
+    if stage == 2 and t.get('marker_id') is not None:
+        target_obj = Target(
+            t['target_id'], int(t['marker_id']), t['kind'],
+            float(t['x_m']), float(t['y_m']), int(t['required_robots']), 'map'
+        )
+    else:
+        target_obj = RescueRequest(
+            t['target_id'], float(t['x_m']), float(t['y_m']),
+            int(t['required_robots']), t.get('marker_id')
+        )
+    slots = tuple(Slot(tuple(s['pose']), tuple(s['approach'])) for s in job['slots'])
+    return Plan(target_obj, tuple(job['robot_indices']), slots, 0.0)
+
+
+class _EdgeMotionMixin:
+    """Shared ROS/Nav2 low-level actuator bridge driven by R1 Edge Node commands."""
+    def edge_rpc(self, client: PersistentEdgeClient, path: str, payload: dict | None = None) -> dict:
+        """Execute an R1 HTTP Keep-Alive RPC while continuously draining ROS callbacks."""
+        box: dict = {}
+
+        def _worker():
+            try:
+                box['res'] = client.request(path, payload)
+            except Exception as exc:
+                box['err'] = exc
+
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+        while th.is_alive():
+            self.tick()
+        th.join()
+        if 'err' in box:
+            raise box['err']
+        return box['res']
+
+    def reach_waypoints_and_slot(self, plan: Plan, rank: int, release: float, docked: list,
+                                 waypoints: list, assignment_id: str, pending_events: list):
+        i = plan.robots[rank]
+        robot_id = f'robot_{i+1}'
+        if waypoints:
+            while len(docked) < rank and self.now() < release:
+                yield
+            for wi, wp in enumerate(waypoints):
+                sample = self.robots[i].sample()
+                heading = (math.atan2(wp[1] - sample['y'], wp[0] - sample['x'])
+                           if sample and sample['valid'] else plan.slots[rank].approach[2])
+                wp_pose = (float(wp[0]), float(wp[1]), float(heading))
+                if not (yield from self.clear_turn_space(i, wp_pose)):
+                    return False
+                wp_region = dict(name=f'{assignment_id}/wp{wi}', type='normal',
+                                 precise_parking=False, center=[wp[0], wp[1]], radius=.24)
+                if not (yield from self.navigate_task(i, wp_pose, wp_region)):
+                    return False
+                pending_events.append(dict(
+                    assignment_id=assignment_id, robot_id=robot_id,
+                    event='waypoint_reached', waypoint_index=wi,
+                ))
+        ok = yield from self.reach_slot(plan, rank, release, docked)
+        if ok:
+            self.parked.add(i)
+            pending_events.append(dict(
+                assignment_id=assignment_id, robot_id=robot_id, event='arrived'
+            ))
+        return ok
+
+
+class EdgeStage2Rescue(_EdgeMotionMixin, Stage2Rescue):
+    """4-robot Gazebo Stage 2 execution driven 100% by the remote R1 Edge Node."""
+    def __init__(self, handover, config):
+        super().__init__(handover, config)
+        self.leader_slots = {}
+        self.planning_scans = [self.create_publisher(LaserScan, f'/robot{i+1}/planning_peers', 1)
+                               for i in range(len(self.robots))]
+
+    def publish_peers(self, samples, stamp):
+        # The velocity guards always receive every peer's measured pose.
+        super().publish_peers(samples, stamp)
+        for i, publisher in enumerate(self.planning_scans):
+            planning = samples
+            if i in self.leader_slots:
+                # The second path was allocated with the first car parked at
+                # its destination. Keep the same reservation in Nav2.
+                leader, (x, y, yaw) = self.leader_slots[i]
+                planning = samples.copy()
+                planning[leader] = dict(x=x, y=y, yaw=yaw)
+            publisher.publish(fleet_scan(planning, i, stamp, rays=1080))
+
+    def reach_slot(self, plan, rank, release, docked):
+        index = plan.robots[rank]
+        if rank:
+            self.leader_slots[index] = (plan.robots[0], plan.slots[0].pose)
+        try:
+            return (yield from super().reach_slot(plan, rank, release, docked))
+        finally:
+            self.leader_slots.pop(index, None)
+
+    def dispatch(self):
+        edge_url = self.config['edge_url'].rstrip('/')
+        client = PersistentEdgeClient(edge_url, timeout=45.0)
+        local_jobs: dict[str, dict] = {}
+        holding_by_index: dict[int, str] = {}
+        pending_events: list[dict] = []
+        next_step = 0.0
+        try:
+            self.edge_rpc(client, '/stage1/upload', pack_stage1_bundle(self.bundle['directory']))
+            self.wait(self.stopped, 10., 'stationary fleet before R1 Stage 2 start')
+            self.edge_rpc(client, '/stage2/start', dict(
+                global_planner_radius_m=self.config['global_planner_radius_m'],
+                cooperative_headway_s=self.headway,
+                max_target_attempts=self.config['max_target_attempts'],
+                comparison_robots=self.config.get('comparison_robots'),
+                hold_tolerances=self.config['hold_tolerances'],
+                initial_robots=[asdict(s) for s in self.states()],
+            ))
+            self.event('edge_stage2_started', edge_url=edge_url)
+
+            while True:
+                self.tick()
+                if not local_jobs:
+                    self.wait(self.stopped, 10., 'stationary localized fleet before R1 wave')
+                if self.now() < next_step:
+                    continue
+                next_step = self.now() + 0.05
+                now_s = self.clock.elapsed()
+                states = self.states(holding_tasks=holding_by_index)
+                resp = self.edge_rpc(client, '/stage2/step', dict(
+                    now_s=now_s,
+                    robots=[asdict(s) for s in states],
+                    events=pending_events,
+                ))
+                pending_events = []
+
+                active_ids = {j['assignment_id'] for j in resp.get('active', [])}
+                # Clean up jobs that R1 completed
+                for aid in list(local_jobs):
+                    if aid not in active_ids:
+                        job = local_jobs.pop(aid)
+                        for g in job['gens'].values():
+                            g.close()
+                        for idx in job['plan'].robots:
+                            holding_by_index.pop(idx, None)
+                            self.robots[idx].stop.publish(Twist())
+                            self.parked.add(idx)
+
+                if resp.get('dispatched'):
+                    for job_data in resp['dispatched']:
+                        aid = job_data['assignment_id']
+                        if aid in local_jobs or aid not in active_ids:
+                            continue
+                        plan = _plan_from_edge_job(job_data, stage=2)
+                        headway = float(job_data.get('release_headway_s', self.headway))
+                        release = self.now() + headway if headway < 1e8 else math.inf
+                        docked = []
+                        gens = {
+                            rank: self.reach_waypoints_and_slot(
+                                plan, rank, release, docked,
+                                job_data.get('waypoints') or [], aid, pending_events,
+                            )
+                            for rank in range(len(plan.robots))
+                        }
+                        local_jobs[aid] = dict(plan=plan, gens=gens)
+                        self.event('edge_assigned', assignment=aid,
+                                   target_id=plan.target.marker_id,
+                                   robots=[i+1 for i in plan.robots])
+
+                if resp.get('all_completed'):
+                    for rec in resp.get('completed', []):
+                        self.completed[rec['marker_id']] = rec
+                    break
+                if resp.get('unsolvable'):
+                    raise RuntimeError('R1 Edge Coordinator found no remaining reachable team')
+
+                # Step active local motion generators
+                for aid, job in list(local_jobs.items()):
+                    plan = job['plan']
+                    failed = False
+                    for rank, gen in list(job['gens'].items()):
+                        try:
+                            next(gen)
+                        except StopIteration as fin:
+                            del job['gens'][rank]
+                            idx = plan.robots[rank]
+                            if fin.value:
+                                holding_by_index[idx] = aid
+                                self.robots[idx].stop.publish(Twist())
+                                self.parked.add(idx)
+                            else:
+                                failed = True
+                                break
+                    if failed:
+                        for g in job['gens'].values():
+                            g.close()
+                        for idx in plan.robots:
+                            holding_by_index.pop(idx, None)
+                            self.robots[idx].stop.publish(Twist())
+                            self.parked.add(idx)
+                        del local_jobs[aid]
+                        pending_events.append(dict(assignment_id=aid, event='nav_failed'))
+        finally:
+            for job in local_jobs.values():
+                for g in job['gens'].values():
+                    g.close()
+            try:
+                self.wait(self.stopped, 10., 'stationary fleet at Stage 2 completion')
+                fin_resp = self.edge_rpc(client, '/stage2/finish', dict(
+                    elapsed_s=min(self.clock.budget, self.clock.elapsed()),
+                    robots=[asdict(s) for s in self.states()],
+                ))
+                summary = fin_resp['summary']
+                self.allocations = summary['allocations']
+                self.attempts = {int(k): v for k, v in summary['attempts'].items()}
+                self.completed = {rec['marker_id']: rec for rec in summary['completed']}
+                (self.output / 'edge_stage2_sync.json').write_text(
+                    json.dumps(fin_resp, indent=2) + '\n', encoding='utf-8'
+                )
+            finally:
+                client.close()
+
+
+class EdgeStage3Rescue(_EdgeMotionMixin, Stage2Rescue):
+    """4-robot Gazebo Stage 3 execution driven by live R1 Qwen3 LLM + R1 Edge Coordinator."""
+    label = 'stage3'
+
+    def already_in_region(self, plan, waypoints):
+        """A new assignment always gets a new SharedHold, even if nobody must move."""
+        if waypoints:
+            return False
+        target = plan.target
+        for i in plan.robots:
+            sample = self.robots[i].sample()
+            if not sample or not sample['valid'] or not sample['stationary']:
+                return False
+            margin = max(.05, 2*sample.get('position_sigma_m', 0.))
+            if math.hypot(sample['x']-target.x_m, sample['y']-target.y_m) > RADIUS[target.kind]-margin:
+                return False
+        return True
+
+    def __init__(self, handover, config):
+        super().__init__(handover, config)
+        s3_cfg = config['stage3_edge']
+        self.retained = s3_cfg['retained']
+        self.prompt_queue = list(s3_cfg.get('prompts') or [])
+        self.interactive_only = not bool(self.prompt_queue)
+        self.attempts = {}
+
+    def dispatch(self):
+        edge_url = self.config['edge_url'].rstrip('/')
+        client = PersistentEdgeClient(edge_url, timeout=45.0)
+        local_jobs: dict[str, dict] = {}
+        holding_by_index: dict[int, str] = {}
+        pending_events: list[dict] = []
+        inflight_lock = threading.Lock()
+        inflight_state = dict(busy=False, error=None)
+        next_step = 0.0
+
+        def _send_prompt_async(item: dict, now_val: float, snap_robots: list[dict]):
+            try:
+                res = http_json(edge_url + '/stage3/instruct', dict(
+                    event_id=item.get('id'),
+                    english=item['english'],
+                    now_s=now_val,
+                    robots=snap_robots,
+                ), timeout=90.0)
+                if not res.get('ok', False):
+                    with inflight_lock:
+                        inflight_state['error'] = f"R1 Stage 3 rejected prompt {item.get('id')}: {res.get('reason')}"
+            except Exception as exc:
+                with inflight_lock:
+                    inflight_state['error'] = str(exc)
+            finally:
+                with inflight_lock:
+                    inflight_state['busy'] = False
+
+        try:
+            self.edge_rpc(client, '/stage1/upload', pack_stage1_bundle(self.bundle['directory']))
+            self.wait(self.stopped, 10., 'stationary fleet before R1 Stage 3 start')
+            self.edge_rpc(client, '/stage3/start', dict(
+                global_planner_radius_m=self.config['global_planner_radius_m'],
+                cooperative_headway_s=self.headway,
+                max_target_attempts=self.config['max_target_attempts'],
+                hold_tolerances=self.config['hold_tolerances'],
+                retained=self.retained,
+                initial_robots=[asdict(s) for s in self.states()],
+            ))
+            self.event('edge_stage3_started', edge_url=edge_url)
+
+            while True:
+                self.tick()
+                with inflight_lock:
+                    if inflight_state['error']:
+                        raise RuntimeError(inflight_state['error'])
+                    busy_llm = inflight_state['busy']
+
+                now_s = self.clock.elapsed()
+                if self.prompt_queue and not busy_llm and now_s >= float(self.prompt_queue[0].get('at_s', 0.0)):
+                    prompt_item = self.prompt_queue.pop(0)
+                    with inflight_lock:
+                        inflight_state['busy'] = True
+                        busy_llm = True
+                    snap_robots = [asdict(s) for s in self.states(holding_tasks=holding_by_index)]
+                    self.event('stage3_prompt_sent', event_id=prompt_item.get('id'),
+                               english=prompt_item['english'], now_s=now_s)
+                    threading.Thread(
+                        target=_send_prompt_async,
+                        args=(prompt_item, now_s, snap_robots),
+                        daemon=True,
+                    ).start()
+
+                if self.now() < next_step:
+                    continue
+                next_step = self.now() + 0.05
+                now_s = self.clock.elapsed()
+                states = self.states(holding_tasks=holding_by_index)
+                resp = self.edge_rpc(client, '/stage3/step', dict(
+                    now_s=now_s,
+                    robots=[asdict(s) for s in states],
+                    events=pending_events,
+                ))
+                pending_events = []
+
+                cancel_set = set(resp.get('cancel_assignments') or [])
+                active_ids = {j['assignment_id'] for j in resp.get('active', [])}
+                for aid in list(local_jobs):
+                    if aid in cancel_set or aid not in active_ids:
+                        job = local_jobs.pop(aid)
+                        for g in job['gens'].values():
+                            g.close()
+                        for idx in job['plan'].robots:
+                            holding_by_index.pop(idx, None)
+                            self.robots[idx].stop.publish(Twist())
+                            self.parked.add(idx)
+                        if aid in cancel_set:
+                            self.event('edge_assignment_cancelling', assignment=aid)
+
+                if resp.get('dispatched'):
+                    for job_data in resp['dispatched']:
+                        aid = job_data['assignment_id']
+                        if aid in local_jobs or aid not in active_ids:
+                            continue
+                        plan = _plan_from_edge_job(job_data, stage=3)
+                        headway = float(job_data.get('release_headway_s', self.headway))
+                        release = self.now() + headway if headway < 1e8 else math.inf
+                        docked = []
+                        wps = job_data.get('waypoints') or []
+                        if self.already_in_region(plan, wps):
+                            for idx in plan.robots:
+                                self.robots[idx].stop.publish(Twist())
+                                self.parked.add(idx)
+                                holding_by_index[idx] = aid
+                                pending_events.append(dict(assignment_id=aid, event='arrived',
+                                                           robot_id=f'robot_{idx+1}'))
+                            gens = {}
+                            self.event('fresh_hold_in_place', assignment=aid, robots=job_data['robots'])
+                        else:
+                            gens = {rank: self.reach_waypoints_and_slot(
+                                        plan, rank, release, docked, wps, aid, pending_events)
+                                    for rank in range(len(plan.robots))}
+                        local_jobs[aid] = dict(plan=plan, gens=gens)
+                        self.attempts[job_data['task']] = self.attempts.get(job_data['task'], 0) + 1
+                        self.event('edge_stage3_assigned', assignment=aid,
+                                   task=job_data['task'], robots=job_data['robots'], waypoints=wps)
+
+                for aid, job in list(local_jobs.items()):
+                    plan = job['plan']
+                    failed = False
+                    for rank, gen in list(job['gens'].items()):
+                        try:
+                            next(gen)
+                        except StopIteration as fin:
+                            del job['gens'][rank]
+                            idx = plan.robots[rank]
+                            if fin.value:
+                                holding_by_index[idx] = aid
+                                self.robots[idx].stop.publish(Twist())
+                                self.parked.add(idx)
+                            else:
+                                failed = True
+                                break
+                    if failed:
+                        for g in job['gens'].values():
+                            g.close()
+                        for idx in plan.robots:
+                            holding_by_index.pop(idx, None)
+                            self.robots[idx].stop.publish(Twist())
+                            self.parked.add(idx)
+                        del local_jobs[aid]
+                        pending_events.append(dict(assignment_id=aid, event='nav_failed'))
+
+                with inflight_lock:
+                    busy_now = inflight_state['busy']
+                if (self.interactive_only and (self.output/'finish.request').exists()
+                        and resp.get('all_tasks_terminal')):
+                    break
+                if (not self.interactive_only and not self.prompt_queue
+                        and not busy_now and resp.get('all_tasks_terminal')):
+                    for rec in resp.get('completed', []):
+                        self.completed[rec['target_id']] = rec
+                    break
+        finally:
+            for job in local_jobs.values():
+                for g in job['gens'].values():
+                    g.close()
+            try:
+                self.wait(self.stopped, 10., 'stationary fleet at Stage 3 completion')
+                fin_resp = self.edge_rpc(client, '/stage3/finish', dict(
+                    robots=[asdict(s) for s in self.states()],
+                ))
+                for rec in fin_resp.get('completed', []):
+                    self.completed[rec['target_id']] = rec
+                history = fin_resp['task_updates']['records']
+                self.allocations = [
+                    dict(assignment_id=r['assignment'], target_id=r['task'], attempt=r['version'],
+                         assigned_s=r['assigned_s'], robots=','.join(r['assigned']),
+                         status=r['status'], ended_s=r['ended_s']) for r in history
+                    if r.get('assignment') and r.get('status') in ('completed','cancelled','failed')
+                    and 'assigned_s' in r and 'ended_s' in r]
+                for name in ('instructions', 'llm_outputs', 'task_updates'):
+                    (self.output / f'{name}.json').write_text(
+                        json.dumps(fin_resp[name], indent=2) + '\n', encoding='utf-8'
+                    )
+                (self.output / 'edge_stage3_sync.json').write_text(
+                    json.dumps(fin_resp['export'], indent=2) + '\n', encoding='utf-8'
+                )
+            finally:
+                client.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     for flag in ('handover','config','output'):
@@ -524,7 +965,14 @@ def main():
     node = None
     try:
         config = yaml.safe_load(args.config.read_text())
-        controller = Stage3FixtureRescue if 'stage3_test' in config else Stage2Rescue
+        if 'stage3_edge' in config:
+            controller = EdgeStage3Rescue
+        elif 'stage3_test' in config:
+            controller = Stage3FixtureRescue
+        elif config.get('edge_url'):
+            controller = EdgeStage2Rescue
+        else:
+            controller = Stage2Rescue
         node = controller(args.handover, config)
         success = node.run()
     finally:

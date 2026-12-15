@@ -8,10 +8,15 @@ from scipy.ndimage import distance_transform_edt
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
-from .drive_odometry import axle_goal
-from .fleet import PEER_FRONT, PEER_REAR, PEER_HALF_WIDTH
 from .midterm_policy import footprint_clear
-from .motion_safety import clearance
+from .motion_safety import (
+    PEER_FRONT,
+    PEER_REAR,
+    PEER_HALF_WIDTH,
+    axle_goal,
+    base_center_xy,
+    clearance,
+)
 from .stage_contract import Target
 
 
@@ -21,15 +26,20 @@ DWELL = 10.
 
 class SharedHold:
     """Only simultaneous, fresh observations of the same assigned group count."""
-    def __init__(self, target, *, max_age=.25, max_gap=.25, linear=.02, angular=.03):
+    def __init__(self, target, *, max_age=.25, max_gap=.25, linear=.02, angular=.03, center_offset_x=0.0):
         if target.required_robots != (2 if target.kind == 'cooperative' else 1):
             raise ValueError('Wrong Stage 2 team size')
         self.target, self.radius = target, RADIUS[target.kind]
         self.max_age, self.max_gap, self.linear, self.angular = max_age, max_gap, linear, angular
-        if not all(math.isfinite(x) and x > 0 for x in (max_age, max_gap, linear, angular)):
+        self.center_offset_x = float(center_offset_x)
+        if not all(math.isfinite(x) and x > 0 for x in (max_age, max_gap, linear, angular)) or not math.isfinite(self.center_offset_x):
             raise ValueError('Invalid dwell tolerances')
         self.since = self.last = self.key = None
         self.previous = {}
+
+    def _within_radius(self, s):
+        cx, cy = base_center_xy(s.x_m, s.y_m, s.yaw_rad, self.center_offset_x)
+        return math.hypot(cx - self.target.x_m, cy - self.target.y_m) <= self.radius
 
     def update(self, now, assignment, states):
         ids = tuple(sorted(s.robot_id for s in states))
@@ -38,7 +48,7 @@ class SharedHold:
                  and math.isfinite(now) and now >= 0 and all(
                      s.usable(now, self.max_age) and s.status == 'holding'
                      and abs(s.linear_mps) < self.linear and abs(s.angular_radps) < self.angular
-                     and math.hypot(s.x_m-self.target.x_m, s.y_m-self.target.y_m) <= self.radius
+                     and self._within_radius(s)
                      for s in states))
         if (not valid or key != self.key or self.last is None or not 0 <= now-self.last <= self.max_gap
                 or any(not 0 <= s.sample_s-self.previous[s.robot_id] <= self.max_gap for s in states)):
@@ -109,25 +119,28 @@ class ParkingPlanner:
         """Generate several approach directions and offsets, without splitting the rescue circle."""
         theta = math.atan2(normal[1], normal[0])
         cooperative = target.kind == 'cooperative'
-        def generate(radii, margin):
+        def generate(radii, margin, approach_dist=.55):
             found = []
+            steps = max(12, int(round(approach_dist / .025)) + 1)
             # Parallel entries work in corridors. Also allow oblique entry near corners.
             for offset in (0., round(theta/(math.pi/2))*(math.pi/2)-theta, -.20, .20, math.pi/4, -math.pi/4, math.pi/2, -math.pi/2, math.pi):
                 a = theta + offset
                 c, s = math.cos(a), math.sin(a)
                 for lateral in ((-.335, .335, -.30, .30, -.36, .36, -.265, .265, 0.) if cooperative else (0., -.12, .12)):
                     for radius in radii:
+                        if abs(lateral) >= radius:
+                            continue
                         along = math.sqrt(radius**2 - lateral**2)
                         x = target.x_m + c*along - s*lateral
                         y = target.y_m + s*along + c*lateral
                         heading = math.remainder(a+math.pi, math.tau)
                         pose = (x, y, heading)
-                        approach = (x+.55*c, y+.55*s, heading)
+                        approach = (x+approach_dist*c, y+approach_dist*s, heading)
                         cell = self.cell(axle_goal(*approach))
                         if cell is None or not self.free[cell]:
                             continue
                         if all(footprint_clear(self.grid, self.res, self.origin,
-                                (x+d*c, y+d*s, heading), margin=margin) for d in np.linspace(0., .55, 23)):
+                                (x+d*c, y+d*s, heading), margin=margin) for d in np.linspace(0., approach_dist, steps)):
                             found.append(Slot(pose, approach))
             if not found and not cooperative:
                 cn, sn = math.cos(theta), math.sin(theta)
@@ -137,17 +150,62 @@ class ParkingPlanner:
                         heading = math.remainder(theta + dh, math.tau)
                         ch, sh = math.cos(heading), math.sin(heading)
                         pose = (px, py, heading)
-                        approach = (px-.55*ch, py-.55*sh, heading)
+                        approach = (px-approach_dist*ch, py-approach_dist*sh, heading)
                         cell = self.cell(axle_goal(*approach))
                         if cell is None or not self.free[cell]:
                             continue
                         if all(footprint_clear(self.grid, self.res, self.origin,
-                                (px-d*ch, py-d*sh, heading), margin=margin) for d in np.linspace(0., .55, 23)):
+                                (px-d*ch, py-d*sh, heading), margin=margin) for d in np.linspace(0., approach_dist, steps)):
                             found.append(Slot(pose, approach))
             return found
         slots = generate((.565, .535) if cooperative else (.355, .325), .05)
         if not slots and not cooperative:
             slots = generate((.385, .370, .355), .025)
+        if not slots:
+            slots = generate((.54, .48) if cooperative else (.34, .24, .12), .025, approach_dist=.28)
+        has_coop_pair = (not cooperative or any(
+            math.dist(a.pose[:2], b.pose[:2]) >= .59
+            for i, a in enumerate(slots) for b in slots[i + 1:]))
+        if not slots or not has_coop_pair:
+            # Corner-aware fallback for rotated SLAM maps and markers placed tight in 90-deg corners.
+            extra = list(slots)
+            radii = (.63, .57, .50, .42) if cooperative else (.42, .36, .28)
+            laterals = (-.48, .48, -.40, .40, -.32, .32, -.20, .20, 0.) if cooperative else (0., -.14, .14, -.24, .24)
+            for approach_dist in (.28, .20):
+                steps = max(9, int(round(approach_dist / .025)) + 1)
+                for offset in np.linspace(-math.pi / 2, math.pi / 2, 13):
+                    a = theta + float(offset)
+                    c, s = math.cos(a), math.sin(a)
+                    for lateral in laterals:
+                        for radius in radii:
+                            if abs(lateral) >= radius:
+                                continue
+                            along = math.sqrt(radius ** 2 - lateral ** 2)
+                            x = target.x_m + c * along - s * lateral
+                            y = target.y_m + s * along + c * lateral
+                            if any(math.dist((x, y), prev.pose[:2]) < .09 for prev in extra):
+                                continue
+                            for h_off in (math.pi, math.pi + .35, math.pi - .35, math.pi / 2, -math.pi / 2):
+                                heading = math.remainder(a + h_off, math.tau)
+                                ch, sh = math.cos(heading), math.sin(heading)
+                                pose = (x, y, heading)
+                                approach = (x - approach_dist * ch, y - approach_dist * sh, heading)
+                                cell = self.cell(axle_goal(*approach))
+                                if cell is None or not self.free[cell]:
+                                    continue
+                                if all(footprint_clear(self.grid, self.res, self.origin,
+                                                       (x - d * ch, y - d * sh, heading), margin=.025)
+                                       for d in np.linspace(0., approach_dist, steps)):
+                                    extra.append(Slot(pose, approach))
+                                    break
+                        if len(extra) >= 32:
+                            break
+                    if len(extra) >= 32:
+                        break
+                if len(extra) >= 32:
+                    break
+            if extra:
+                slots = extra
         return slots
 
     def route_field(self, start, peers):
@@ -158,9 +216,33 @@ class ParkingPlanner:
             c, s = math.cos(heading), math.sin(heading)
             local = np.stack((c*dx+s*dy, -s*dx+c*dy), axis=-1)
             free &= clearance(local).reshape(free.shape) >= self.radius
-        cell = self.cell(axle_goal(*start))
-        if cell is None or not free[cell]:
+        start_axle = axle_goal(*start)
+        cell = self.cell(start_axle)
+        snap_cost = 0.
+        if cell is None:
             return np.full(free.shape, np.inf)
+        if not free[cell]:
+            if self.grid[cell] != 0:
+                return np.full(free.shape, np.inf)
+            r0, c0 = cell
+            rad_cells = max(1, int(math.ceil(.16 / self.res)))
+            r_lo, r_hi = max(0, r0 - rad_cells), min(free.shape[0] - 1, r0 + rad_cells)
+            c_lo, c_hi = max(0, c0 - rad_cells), min(free.shape[1] - 1, c0 + rad_cells)
+            best_cell, best_d = None, math.inf
+            for rr in range(r_lo, r_hi + 1):
+                for cc in range(c_lo, c_hi + 1):
+                    if not free[rr, cc]:
+                        continue
+                    d = math.hypot(self.x[rr, cc] - start_axle[0], self.y[rr, cc] - start_axle[1])
+                    if d <= .16 and d < best_d:
+                        steps = max(2, abs(rr - r0) + abs(cc - c0))
+                        if all(self.grid[int(round(r0 + (rr - r0) * k / steps)),
+                                         int(round(c0 + (cc - c0) * k / steps))] == 0
+                               for k in range(1, steps + 1)):
+                            best_d, best_cell = d, (rr, cc)
+            if best_cell is None:
+                return np.full(free.shape, np.inf)
+            cell, snap_cost = best_cell, best_d
         ids = np.arange(free.size).reshape(free.shape)
         rows, cols, costs = [], [], []
         for dr,dc in ((0,1),(1,0),(1,1),(1,-1)):
@@ -174,7 +256,7 @@ class ParkingPlanner:
             costs.append(np.full(rows[-1].shape, self.res*math.hypot(dr,dc)))
         graph = csr_matrix((np.concatenate(costs), (np.concatenate(rows),np.concatenate(cols))),
                            shape=(free.size,free.size))
-        return dijkstra(graph, directed=False, indices=ids[cell]).reshape(free.shape)
+        return dijkstra(graph, directed=False, indices=ids[cell]).reshape(free.shape) + snap_cost
 
     def plans(self, states, now, completed=(), excluded=(), max_age=.6, required=(), eligible=()):
         """Return the best feasible parking combination for each ordered team."""

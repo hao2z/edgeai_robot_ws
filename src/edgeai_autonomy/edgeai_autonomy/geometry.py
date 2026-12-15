@@ -74,7 +74,7 @@ def clearance_at(data, resolution, origin, position):
     return float(ndimage.distance_transform_edt(free)[row,col]*resolution)
 
 
-def frontier_goals(data, resolution, origin, robot, visited, clearance=0.40, blocked_goals=(), segment_length=.9, axle_offset=0., min_frontier_cells=3, distance_power=1.0, heading_weight=0.0):
+def frontier_goals(data, resolution, origin, robot, visited, clearance=0.40, blocked_goals=(), segment_length=.9, axle_offset=0., min_frontier_cells=3, distance_power=1.0, heading_weight=0.0, min_opening_m=0.):
     """Cluster free/unknown boundaries; choose reachable, cleared observation cells.
 
     All inputs are live occupancy-grid data. There are no arena coordinates or
@@ -99,6 +99,10 @@ def frontier_goals(data, resolution, origin, robot, visited, clearance=0.40, blo
     for label in range(1, count+1):
         fy, fx = np.where(labels == label)
         if len(fx) < max(4, min_frontier_cells):
+            continue
+        # Measure the entire connected boundary before splitting it into scoring
+        # patches. A diagonal opening can span more than its cell count suggests.
+        if min_opening_m and resolution*math.hypot(np.ptp(fx)+1, np.ptp(fy)+1) < min_opening_m:
             continue
         # A single frontier may wrap around a room: its centroid can be in
         # already explored space. Split it spatially before choosing viewpoints.

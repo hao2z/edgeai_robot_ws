@@ -1,0 +1,52 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Global Options:
+    Fixed Frame: map
+    Background Color: 13; 22; 33
+    Frame Rate: 25
+  Displays:
+    - Class: rviz_default_plugins/GridCells
+      Name: Free
+      Enabled: true
+      Value: true
+      Color: 54; 75; 93
+      Topic:
+        Value: /console/free
+        Depth: 1
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/GridCells
+      Name: Occupied
+      Enabled: true
+      Value: true
+      Color: 171; 191; 211
+      Topic:
+        Value: /console/walls
+        Depth: 1
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Four robots
+      Enabled: true
+      Value: true
+      Topic:
+        Value: /console/robots
+        Depth: 1
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Measure
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Target Frame: map
+      Scale: 95
+      X: 1.8
+      Y: -1.8
+      Angle: 0
+Window Geometry:
+  Width: 1024
+  Height: 800

@@ -25,10 +25,18 @@ from .bashful_mapping import (
     LIDAR_POSE,
     SERVERS,
     configure_nav,
+    verify_lidar_mount,
     planner_radius,
 )
+from .edge_io import http_json
 from .mission import Mission
+from .motion_safety import base_center_offset_x, base_center_xy, pose_from_base_center
 from .stage1 import StageEnded, stamp
+
+
+# On physical robots, base_link is the drive wheel axle (+0.13 m front, -0.29 m rear).
+# The geometric base center is therefore at x = (0.13 - 0.29)/2 = -0.08 m in base_link.
+BASHFUL_CENTER_OFFSET_X = base_center_offset_x(BASHFUL_BODY_M[0], BASHFUL_BODY_M[1])
 
 
 def load_stage1_map(map_yaml_path: Path):
@@ -124,12 +132,102 @@ def global_localize_scan(grid, resolution, origin, ranges, angle_min, angle_incr
     return fine_pose, fine_cost
 
 
-def rescue_standoff_pose(grid, resolution, origin, start_xy, target, clearance=0.26, slot='center'):
+def refine_pose_with_scan(grid, resolution, origin, approx_pose, ranges, angle_min,
+                          angle_increment, range_min, lidar_pose=(0., .09, 0.),
+                          clearance=0.16, xy_window=0.35, yaw_window_deg=25.0):
+    """Locally refine a surveyed/estimated initial pose against one live 360° LiDAR scan.
+
+    Corrects ±35 cm tape-measure / SLAM-drift offsets and ±25° heading errors without
+    risking 180° global flips in symmetric rooms.
+    """
+    h, w = grid.shape
+    ox, oy = origin
+    x0, y0, yaw0 = float(approx_pose[0]), float(approx_pose[1]), float(approx_pose[2])
+    wall_dist = distance_transform_edt(grid < 65) * resolution
+    free_dist = distance_transform_edt((grid >= 0) & (grid <= 25)) * resolution
+    valid_cells = free_dist >= clearance
+
+    arr = np.asarray(ranges, dtype=float)
+    angles = angle_min + np.arange(len(arr)) * angle_increment
+    ok = np.isfinite(arr) & (arr >= max(range_min, 0.12)) & (arr <= 6.0)
+    if int(ok.sum()) < 24:
+        return (x0, y0, yaw0), None, None
+    r_ok, a_ok = arr[ok], angles[ok]
+    step = max(1, len(r_ok) // 90)
+    r_sub, a_sub = r_ok[::step], a_ok[::step]
+    dx_l, dy_l, yaw_l = lidar_pose
+    lx = r_sub * np.cos(a_sub + yaw_l) + dx_l
+    ly = r_sub * np.sin(a_sub + yaw_l) + dy_l
+
+    def score_batch(xs, ys, yaws):
+        c = np.cos(yaws)[:, None]
+        s = np.sin(yaws)[:, None]
+        rx = c * lx[None, :] - s * ly[None, :]
+        ry = s * lx[None, :] + c * ly[None, :]
+        best_cost = np.inf
+        best_pose = None
+        for ki, yw in enumerate(yaws):
+            px = xs[:, None] + rx[ki][None, :]
+            py = ys[:, None] + ry[ki][None, :]
+            cols = np.floor((px - ox) / resolution).astype(int)
+            rows = np.floor((py - oy) / resolution).astype(int)
+            inside = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
+            d = np.full(px.shape, 0.35, dtype=float)
+            d[inside] = np.minimum(0.35, wall_dist[rows[inside], cols[inside]])
+            costs = d.mean(axis=1)
+            idx = int(np.argmin(costs))
+            if costs[idx] < best_cost:
+                best_cost = float(costs[idx])
+                best_pose = (float(xs[idx]), float(ys[idx]), float(yw))
+        return best_pose, best_cost
+
+    _, approx_cost = score_batch(np.array([x0]), np.array([y0]), np.array([yaw0]))
+
+    n_xy = max(5, int(round(2 * xy_window / 0.05)) + 1)
+    cx_vals = np.linspace(x0 - xy_window, x0 + xy_window, n_xy)
+    cy_vals = np.linspace(y0 - xy_window, y0 + xy_window, n_xy)
+    cxx, cyy = np.meshgrid(cx_vals, cy_vals)
+    cxs, cys = cxx.ravel(), cyy.ravel()
+    cc = np.floor((cxs - ox) / resolution).astype(int)
+    cr = np.floor((cys - oy) / resolution).astype(int)
+    ok_c = (cr >= 0) & (cr < h) & (cc >= 0) & (cc < w)
+    ok_c[ok_c] = valid_cells[cr[ok_c], cc[ok_c]]
+    if not ok_c.any():
+        return (x0, y0, yaw0), approx_cost, approx_cost
+    cxs, cys = cxs[ok_c], cys[ok_c]
+    n_yaw = max(5, int(round(2 * yaw_window_deg / 2.5)) + 1)
+    cyaws = yaw0 + np.radians(np.linspace(-yaw_window_deg, yaw_window_deg, n_yaw))
+    mid_pose, _ = score_batch(cxs, cys, cyaws)
+    if mid_pose is None:
+        return (x0, y0, yaw0), approx_cost, approx_cost
+
+    fx_vals = np.linspace(mid_pose[0] - 0.075, mid_pose[0] + 0.075, 11)
+    fy_vals = np.linspace(mid_pose[1] - 0.075, mid_pose[1] + 0.075, 11)
+    fxx, fyy = np.meshgrid(fx_vals, fy_vals)
+    fxs, fys = fxx.ravel(), fyy.ravel()
+    fc = np.floor((fxs - ox) / resolution).astype(int)
+    fr = np.floor((fys - oy) / resolution).astype(int)
+    ok_f = (fr >= 0) & (fr < h) & (fc >= 0) & (fc < w)
+    ok_f[ok_f] = valid_cells[fr[ok_f], fc[ok_f]]
+    if ok_f.any():
+        fxs, fys = fxs[ok_f], fys[ok_f]
+    fyaws = mid_pose[2] + np.radians(np.linspace(-4., 4., 11))
+    fine_pose, fine_cost = score_batch(fxs, fys, fyaws)
+    if fine_pose is None or not (fine_cost <= 0.12 and fine_cost <= approx_cost - 0.004):
+        return (x0, y0, yaw0), approx_cost, approx_cost
+    refined = (fine_pose[0], fine_pose[1],
+               math.atan2(math.sin(fine_pose[2]), math.cos(fine_pose[2])))
+    return refined, fine_cost, approx_cost
+
+
+def rescue_standoff_pose(grid, resolution, origin, start_xy, target, clearance=0.23,
+                         slot='center', center_offset_x=BASHFUL_CENTER_OFFSET_X):
     """Find a reachable, collision-free stand-off pose facing the target marker.
 
-    slot='center' (default): Single Rescue (S5), tries 0.44..0.48 m (<= 0.5 m).
-    slot='left' / 'right': Dual-robot Cooperative Rescue (C4, <= 0.7 m), offsets
-    the two robots symmetrically by ±30° at ~0.56 m so they park side-by-side.
+    Rulebook Stage 2 §4.4 & Stage 3 §4.5 measure distance from the **robot base
+    center** to the target reference position (<= 0.50 m Normal, <= 0.70 m Cooperative).
+    `standoff` here is the exact base-center distance; the returned (gx, gy, yaw)
+    is the corresponding `base_link` Nav2 goal verified for map clearance.
     """
     free = (grid >= 0) & (grid <= 25)
     dist_m = distance_transform_edt(free) * resolution
@@ -170,7 +268,8 @@ def rescue_standoff_pose(grid, resolution, origin, start_xy, target, clearance=0
         angles_deg = (-44, -38, -50, -32, -24, -56, -18)
         pref_r, pref_a = 0.54, -44.0
     else:
-        standoffs = (0.38, 0.42, 0.35, 0.45, 0.50, 0.58)
+        # Base-center distances strictly within <= 0.50 m for Normal Rescue
+        standoffs = (0.38, 0.41, 0.35, 0.44, 0.47)
         angles_deg = (0, 15, -15, 30, -30, 45, -45, 60, -60)
         pref_r, pref_a = 0.38, 0.0
 
@@ -178,38 +277,40 @@ def rescue_standoff_pose(grid, resolution, origin, start_xy, target, clearance=0
     for standoff in standoffs:
         for angle_deg in angles_deg:
             ang = base_angle + math.radians(angle_deg)
-            cx = tx + standoff * math.cos(ang)
-            cy = ty + standoff * math.sin(ang)
-            r, c = to_rc(cx, cy)
+            # Base-center coordinates at exact horizontal distance `standoff`
+            bc_x = tx + standoff * math.cos(ang)
+            bc_y = ty + standoff * math.sin(ang)
+            yaw = math.atan2(ty - bc_y, tx - bc_x)
+            # Corresponding base_link goal for Nav2
+            gx, gy, yaw = pose_from_base_center(bc_x, bc_y, yaw, center_offset_x)
+            r, c = to_rc(gx, gy)
             if not (0 <= r < h and 0 <= c < w):
                 continue
             if not safe[r, c]:
                 continue
             if start_lbl and int(lbl[r, c]) != start_lbl:
                 continue
-            yaw = math.atan2(ty - cy, tx - cx)
             score = dist_m[r, c] - 0.25 * abs(standoff - pref_r) - 0.005 * abs(angle_deg - pref_a)
             if best is None or score > best[0]:
-                best = (score, (cx, cy, yaw, float(dist_m[r, c]), standoff))
-        max_ok = 0.56 if slot != 'center' else 0.44
-        if best is not None and best[1][3] >= clearance + 0.04 and standoff <= max_ok:
+                best = (score, (gx, gy, yaw, float(dist_m[r, c]), standoff))
+        max_ok = 0.58 if slot != 'center' else 0.44
+        if best is not None and best[1][3] >= clearance + 0.03 and standoff <= max_ok:
             break
     return None if best is None else best[1]
 
 
 def configure_stage2_nav(nav_yaml_path: Path, map_yaml_path: Path, turn_speed: float,
-                         footprint, initial_pose):
-    cfg = configure_nav(nav_yaml_path, turn_speed, footprint)
+                         footprint, initial_pose, linear_speed=.25):
+    cfg = configure_nav(nav_yaml_path, turn_speed, footprint, linear_speed)
     # velocity_guard already enforces the full 0.05 m live LiDAR margin at 20 Hz;
     # keep local_costmap padding tight (0.01 m) so RPP does not freeze when
     # rotating out of normal 0.35 m corners.
     cfg['local_costmap']['local_costmap']['ros__parameters']['footprint_padding'] = 0.01
     cfg['controller_server']['ros__parameters']['FollowPath'].update(
-        desired_linear_vel=.25, lookahead_dist=.35,
+        lookahead_dist=.35,
         rotate_to_heading_min_angle=1.2,
         max_allowed_time_to_collision_up_to_carrot=0.5,
-        min_approach_linear_velocity=.12, regulated_linear_scaling_min_speed=.12)
-    cfg['velocity_guard']['ros__parameters']['max_linear'] = .25
+    )
     cfg['controller_server']['ros__parameters']['general_goal_checker'].update(
         xy_goal_tolerance=.06, yaw_goal_tolerance=.25)
     cfg['map_server'] = {'ros__parameters': dict(
@@ -249,13 +350,18 @@ def configure_stage2_nav(nav_yaml_path: Path, map_yaml_path: Path, turn_speed: f
 
 
 class BashfulStage2Mission(Mission):
-    def __init__(self, handover_dir: Path, targets, map_bundle, dwell_s: float, slot: str = 'center'):
+    def __init__(self, handover_dir: Path, targets, map_bundle, dwell_s: float,
+                 slot: str = 'center', center_offset_x: float = BASHFUL_CENTER_OFFSET_X,
+                 edge_url: str | None = None, robot_id: str = 'robot_1'):
         super().__init__()
         self.handover_dir = handover_dir
         self.rescue_targets = list(targets)
         self.map_grid, self.map_res, self.map_origin = map_bundle
         self.dwell_s = float(dwell_s)
         self.slot = slot
+        self.center_offset_x = float(center_offset_x)
+        self.edge_url = edge_url.rstrip('/') if edge_url else None
+        self.robot_id = robot_id
         self.latest_rgb = None
         self.create_subscription(
             CompressedImage, '/realsense/color/image_raw/compressed',
@@ -279,6 +385,8 @@ class BashfulStage2Mission(Mission):
         def readiness():
             odom = self.odom
             return dict(
+                exclusive_velocity=self.count_publishers('/cmd_vel') == 1 and self.count_subscribers('/cmd_vel') == 1,
+                stationary=odom is not None and abs(odom.twist.twist.linear.x) < .02 and abs(odom.twist.twist.angular.z) < .03,
                 map_pose=self.position() is not None,
                 odom_fresh=odom is not None and -.05 <= self.now() - stamp(odom) <= .30,
                 guard_fresh=time.monotonic() - self.guard_received < 1.5,
@@ -291,6 +399,7 @@ class BashfulStage2Mission(Mission):
         except RuntimeError as error:
             failed = [k for k, ok in readiness().items() if not ok]
             raise RuntimeError(f'{error}. Failed: {failed}. Guard: {self.guard_detail}') from error
+        verify_lidar_mount(self)
         self.transition('stage2_ready', pose=list(self.position()), guard=self.guard_detail)
 
     def run_rescue(self):
@@ -314,7 +423,7 @@ class BashfulStage2Mission(Mission):
                 standoff = rescue_standoff_pose(
                     self.map_grid, self.map_res, self.map_origin,
                     pose[:2], target, clearance=self.config['global_planner_radius_m'],
-                    slot=self.slot)
+                    slot=self.slot, center_offset_x=self.center_offset_x)
                 if standoff is None:
                     self.transition('rescue_unreachable', target_id=tid)
                     failed.append(dict(id=tid, reason='no_standoff_pose'))
@@ -346,20 +455,27 @@ class BashfulStage2Mission(Mission):
                     self.tick()
                 photo = self.save_rescue_photo(tid)
                 final_pose = self.position()
-                dist_err = (math.hypot(final_pose[0] - target['position'][0],
-                                       final_pose[1] - target['position'][1])
-                            if final_pose else None)
+                bc_xy = (list(base_center_xy(*final_pose, self.center_offset_x))
+                         if final_pose else None)
+                dist_err = (math.hypot(bc_xy[0] - target['position'][0],
+                                       bc_xy[1] - target['position'][1])
+                            if bc_xy else None)
+                link_dist = (math.hypot(final_pose[0] - target['position'][0],
+                                        final_pose[1] - target['position'][1])
+                             if final_pose else None)
                 rescued.append(dict(
                     id=tid,
                     completed_stage_s=self.stage.clock.elapsed(),
                     robot_pose_map=list(final_pose) if final_pose else None,
+                    base_center_map=bc_xy,
                     target_position_map=target['position'],
                     standoff_actual_m=dist_err,
+                    base_link_distance_m=link_dist,
                     dwell_s=self.dwell_s,
                     photo=photo,
                 ))
                 self.transition('rescue_completed', target_id=tid,
-                                standoff_actual_m=dist_err, photo=photo)
+                                standoff_actual_m=dist_err, base_link_distance_m=link_dist, photo=photo)
         except StageEnded as ended:
             self.transition('stage2_ended_early', reason=ended.reason)
         finally:
@@ -387,6 +503,118 @@ class BashfulStage2Mission(Mission):
                             stop=stop_info)
         return len(rescued) == len(self.rescue_targets)
 
+    def _telemetry_dict(self, elapsed_s: float, status: str, task_id: str | None):
+        pose = self.position()
+        v = self.odom.twist.twist if self.odom is not None else None
+        if pose is None or v is None:
+            return dict(robot_id=self.robot_id, source='ros_amcl', status='unlocalized',
+                        sample_s=elapsed_s, localized=False, frame_id='map')
+        bc_x, bc_y = base_center_xy(*pose, self.center_offset_x)
+        return dict(
+            robot_id=self.robot_id, source='ros_amcl', status=status,
+            sample_s=elapsed_s, localized=True,
+            x_m=float(bc_x), y_m=float(bc_y), yaw_rad=float(pose[2]),
+            linear_mps=float(math.hypot(v.linear.x, v.linear.y)),
+            angular_radps=float(v.angular.z),
+            task_id=task_id, frame_id='map',
+        )
+
+    def run_edge_rescue(self):
+        """Drive physical robot under live R1 Edge Node Stage 2 / Stage 3 coordination."""
+        self.start_pub.publish(Float64(data=self.now()))
+        self.wait(lambda: self.stage.clock.start is not None, 5., 'stage2 start clock')
+        self.transition('edge_rescue_started', edge_url=self.edge_url, robot_id=self.robot_id)
+        active_assignment = None
+        holding_assignment = None
+        rescued = []
+        pending_events = []
+        try:
+            while True:
+                self.stage.check()
+                elapsed = self.stage.clock.elapsed()
+                v = self.odom.twist.twist if self.odom is not None else None
+                stationary = bool(v is not None and abs(v.linear.x) < .02 and abs(v.angular.z) < .03)
+                status = ('holding' if holding_assignment and stationary
+                          else 'idle' if stationary else 'executing')
+                resp = http_json(self.edge_url + '/robot/step', dict(
+                    now_s=elapsed,
+                    robot=self._telemetry_dict(elapsed, status, holding_assignment or active_assignment),
+                    events=pending_events,
+                ))
+                pending_events = []
+                if resp.get('stage_done'):
+                    self.transition('edge_stage_completed', completed=resp.get('completed', []))
+                    rescued = resp.get('completed', [])
+                    break
+                cmd = resp.get('command') or {}
+                action = cmd.get('action', 'idle')
+                assign_id = cmd.get('assignment_id')
+                if action == 'idle' or action == 'stop':
+                    active_assignment = None
+                    holding_assignment = None
+                    self.stop.publish(Twist())
+                    self.tick()
+                    time.sleep(0.08)
+                    continue
+                if action == 'hold' and assign_id:
+                    holding_assignment = assign_id
+                    active_assignment = assign_id
+                    self.stop.publish(Twist())
+                    self.tick()
+                    time.sleep(0.08)
+                    continue
+                if action == 'navigate' and assign_id:
+                    if holding_assignment == assign_id:
+                        self.stop.publish(Twist())
+                        self.tick()
+                        time.sleep(0.08)
+                        continue
+                    active_assignment = assign_id
+                    holding_assignment = None
+                    # Navigate mandatory waypoints first (if Stage 3 specified any)
+                    wps = cmd.get('waypoints') or []
+                    nav_ok = True
+                    for wi, wp in enumerate(wps):
+                        cur = self.position()
+                        wyaw = math.atan2(wp[1] - cur[1], wp[0] - cur[0]) if cur else 0.0
+                        wx, wy, wyaw = pose_from_base_center(wp[0], wp[1], wyaw, self.center_offset_x)
+                        if not self.navigate(wx, wy, wyaw, f'{assign_id}_wp{wi}'):
+                            nav_ok = False
+                            break
+                        pending_events.append(dict(assignment_id=assign_id, robot_id=self.robot_id,
+                                                   event='waypoint_reached', waypoint_index=wi))
+                    if nav_ok:
+                        bc_goal = cmd['goal_pose']  # [bc_x, bc_y, yaw] in map frame
+                        gx, gy, gyaw = pose_from_base_center(
+                            bc_goal[0], bc_goal[1], bc_goal[2], self.center_offset_x)
+                        nav_ok = self.navigate(gx, gy, gyaw, f'edge_{assign_id}')
+                    if nav_ok:
+                        self.stop.publish(Twist())
+                        holding_assignment = assign_id
+                        pending_events.append(dict(assignment_id=assign_id, robot_id=self.robot_id, event='arrived'))
+                    else:
+                        self.stop.publish(Twist())
+                        active_assignment = None
+                        pending_events.append(dict(assignment_id=assign_id, robot_id=self.robot_id, event='nav_failed'))
+        except StageEnded as ended:
+            self.transition('edge_ended_early', reason=ended.reason)
+        finally:
+            self.stop.publish(Twist())
+            still_start = time.monotonic()
+            while time.monotonic() - still_start < 0.9:
+                self.stop.publish(Twist())
+                self.tick()
+            summary = dict(
+                mode='edge_coordinated',
+                edge_url=self.edge_url,
+                robot_id=self.robot_id,
+                elapsed_s=self.stage.clock.elapsed(),
+                completed=rescued,
+                trajectory_map=self.trajectory,
+            )
+            (self.output / 'stage2_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+        return True
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -403,7 +631,20 @@ def main():
                         help='Target filter: normal (single), cooperative (dual), or all')
     parser.add_argument('--slot', choices=('center', 'left', 'right'), default='center',
                         help='Parking slot relative to marker normal (use left/right for dual rescue)')
+    parser.add_argument('--edge-url', default=None,
+                        help='Optional R1 Edge Coordinator URL (e.g. http://127.0.0.1:18995)')
+    parser.add_argument('--robot-id', default='robot_1',
+                        choices=('robot_1', 'robot_2', 'robot_3', 'robot_4'),
+                        help='Fleet robot ID when coordinated by R1 Edge Node')
+    parser.add_argument('--field-link', type=Path)
+    parser.add_argument('--refine-initial-pose', action='store_true',
+                        help='Locally refine --initial-pose against live /lidar/scan before AMCL startup')
+    parser.add_argument('--linear-speed', type=float, default=.25)
     args = parser.parse_args()
+    if not (.05 <= args.linear_speed <= .25 and .12 <= args.turn_speed <= .85):
+        parser.error('Invalid hardware speed limits')
+    if args.field_link and (args.initial_pose is None or args.edge_url):
+        parser.error('Field link requires a verified initial pose and owns the R1 connection')
 
     handover_path = args.handover.resolve()
     handover_dir = handover_path.parent
@@ -417,7 +658,7 @@ def main():
     elif args.mode == 'cooperative':
         coop_ids = {2, 10}
         targets = [t for t in targets if t.get('type') == 'cooperative' or t.get('id') in coop_ids]
-    if not targets:
+    if not targets and not args.edge_url:
         raise RuntimeError(f'No matching targets (mode={args.mode}) found in Stage 1 handover')
 
     initial_pose = args.initial_pose
@@ -468,7 +709,9 @@ def main():
         signal_handler_options=rclpy.signals.SignalHandlerOptions.NO)
     node = None
     try:
-        node = BashfulStage2Mission(handover_dir, targets, map_bundle, args.dwell, slot=args.slot)
+        node = BashfulStage2Mission(
+            handover_dir, targets, map_bundle, args.dwell, slot=args.slot,
+            edge_url=args.edge_url, robot_id=args.robot_id)
         # If --initial-pose was not explicitly forced, globally localize on the
         # frozen Stage 1 map from a live 360° LiDAR scan before starting AMCL.
         if args.initial_pose is None:
@@ -494,9 +737,27 @@ def main():
                 raise RuntimeError(
                     f'Global localization residual too high ({residual:.3f} m > 0.12 m); refusing to move')
             initial_pose = [lx, ly, lyaw]
+        elif args.refine_initial_pose:
+            scan_holder = []
+            sub = node.create_subscription(
+                LaserScan, '/lidar/scan', lambda m: scan_holder.append(m), qos_profile_sensor_data)
+            deadline = time.monotonic() + 5.0
+            while not scan_holder and time.monotonic() < deadline:
+                node.tick()
+            node.destroy_subscription(sub)
+            if scan_holder:
+                s = scan_holder[-1]
+                refined, after_res, before_res = refine_pose_with_scan(
+                    map_bundle[0], map_bundle[1], map_bundle[2], initial_pose,
+                    s.ranges, s.angle_min, s.angle_increment, s.range_min,
+                    lidar_pose=tuple(LIDAR_POSE))
+                node.transition('initial_pose_refined', before=list(initial_pose),
+                                after=list(refined), residual_before_m=before_res,
+                                residual_after_m=after_res)
+                initial_pose = list(refined)
 
         nav_cfg = configure_stage2_nav(
-            args.config_dir / 'nav2.yaml', map_yaml, args.turn_speed, footprint, initial_pose)
+            args.config_dir / 'nav2.yaml', map_yaml, args.turn_speed, footprint, initial_pose, args.linear_speed)
         nav_cfg['velocity_guard']['ros__parameters']['stage_budget'] = args.budget
         nav_yaml.write_text(yaml.safe_dump(nav_cfg))
         until = time.monotonic() + 1.
@@ -530,7 +791,11 @@ def main():
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: node.stage.end('referee_stop'))
-        raise SystemExit(0 if node.run_rescue() else 1)
+        if args.field_link:
+            from .field_navigation import run_field
+            raise SystemExit(0 if run_field(node, args.field_link) else 1)
+        runner = node.run_edge_rescue if args.edge_url else node.run_rescue
+        raise SystemExit(0 if runner() else 1)
     finally:
         for child in reversed(children):
             if child.poll() is None:

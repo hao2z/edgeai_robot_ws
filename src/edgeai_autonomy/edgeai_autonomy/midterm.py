@@ -241,6 +241,16 @@ class Session:
                 if stage1:
                     params=yaml.safe_load(cfg.read_text())
                     params.update(stage1=True, mission_timeout_sim_seconds=budget)
+                    if getattr(self.args, 'fleet', False):
+                        # Peer envelopes include a margin. Keep the larger spin and guard checks.
+                        params.update(bench_peer_starts=self.args.peer_starts, console_telemetry=True,
+                                      global_planner_radius_m=.32, exploration_clearance_m=.33)
+                        if not arena_targets:
+                            # The practice arena's marker catalogue is exhaustive. Do not
+                            # assume that for other arenas or for the physical robots.
+                            params.update(practice_catalogue=params['normal_marker_ids']+params['cooperative_marker_ids'],
+                                          cruise_speed_mps=.17, turn_speed_radps=.55,
+                                          nav_stall_sim_seconds=6.)
                     if arena_targets:
                         params.update(normal_marker_ids=[k for k,t in arena_targets.items() if t['type']=='single'],
                                       cooperative_marker_ids=[k for k,t in arena_targets.items() if t['type']=='cooperative'],

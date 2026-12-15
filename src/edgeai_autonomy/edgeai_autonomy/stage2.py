@@ -13,6 +13,7 @@ import traceback
 import numpy as np
 import rclpy
 import yaml
+from std_srvs.srv import Empty as NoMotion
 
 from .acceptance import collision_polygons, rectangle
 from .midterm import Session, TruthMonitor
@@ -201,6 +202,10 @@ def main():
     parser.add_argument('--gui',action=argparse.BooleanOptionalAction,default=True)
     parser.add_argument('--stage2-run', type=Path)
     parser.add_argument('--stage3-fixture', type=Path)
+    parser.add_argument('--stage3-prompts', type=Path,
+                        help='Raw English Stage 3 prompt schedule evaluated live by R1 Qwen3 LLM')
+    parser.add_argument('--edge-url', default=None,
+                        help='R1 Edge Coordinator base URL (e.g. http://127.0.0.1:18995)')
     parser.add_argument('--arena-world', type=Path)
     parser.add_argument('--arena-rules', type=Path)
     parser.add_argument('--world-from-map', type=float, nargs=3, metavar=('X','Y','YAW'))
@@ -210,8 +215,13 @@ def main():
     parser.add_argument('--r1-session')
     parser.add_argument('--local-dispatch', action='store_true', help='Time this controller on an external arena using local allocation')
     args = parser.parse_args()
-    if bool(args.stage2_run) != bool(args.stage3_fixture):
-        parser.error('Stage 3 needs both --stage2-run and --stage3-fixture')
+    if args.stage3_fixture and args.stage3_prompts:
+        parser.error('Use either --stage3-fixture or --stage3-prompts, not both')
+    is_stage3 = bool(args.stage3_fixture or args.stage3_prompts)
+    if bool(args.stage2_run) != is_stage3:
+        parser.error('Stage 3 needs --stage2-run and either --stage3-fixture or --stage3-prompts')
+    if args.stage3_prompts and not args.edge_url:
+        parser.error('--stage3-prompts requires --edge-url pointing to the R1 Edge Coordinator')
     comparison = (args.arena_world, args.arena_rules, args.world_from_map)
     live = args.r1_assignment_topic or args.r1_session
     if live and (not args.r1_assignment_topic or not args.r1_session or args.captured_assignments):
@@ -219,7 +229,7 @@ def main():
     if args.local_dispatch and (live or args.captured_assignments):
         parser.error('--local-dispatch is exclusive with R1 dispatch')
     plan_source = args.captured_assignments or live or args.local_dispatch
-    if (any(comparison) or plan_source) and (not all(comparison) or not plan_source or args.stage3_fixture):
+    if (any(comparison) or plan_source) and (not all(comparison) or not plan_source or is_stage3):
         parser.error('An external arena needs a world, rules, map transform and one plan source')
     if args.world_from_map and not all(map(math.isfinite,args.world_from_map)):
         parser.error('Nonfinite map transform')
@@ -234,9 +244,15 @@ def main():
     bundle = load_handover(handover,allow_partial=True)
     config = yaml.safe_load(args.config.read_text())
     digest = hashlib.sha256((bundle['directory']/'handover.json').read_bytes()).hexdigest()
-    stage = 3 if args.stage3_fixture else 2
+    stage = 3 if is_stage3 else 2
     label = f'stage{stage}'
+    if args.edge_url:
+        config['edge_url'] = args.edge_url
+        if stage == 2:
+            config.update(reserve_leader_slot=True, part2_cruise_speed_mps=.19,
+                          part2_turn_speed_radps=.55, approach_velocity_scaling_dist_m=.3)
     goals = marker_goals = None
+    prompts_doc = None
     comparison_meta = {}
     if args.arena_world:
         marker_goals = arena_oracle(args.arena_rules, bundle)
@@ -256,12 +272,16 @@ def main():
         if spawns:
             comparison_meta['spawn_record_sha256'] = input_digest(args.arena_spawns)
     if stage == 3:
-        fixture = json.loads(args.stage3_fixture.read_text())
-        if fixture.get('test_only') is not True:
-            parser.error('Only explicitly marked test fixtures are supported')
-        goals = expected_goals(fixture,bundle)
         poses,sources,retained = resume_stage2(args.stage2_run, bundle, digest)
-        config['stage3_test'] = dict(events=fixture['events'], retained=retained)
+        if args.stage3_fixture:
+            fixture = json.loads(args.stage3_fixture.read_text())
+            if fixture.get('test_only') is not True:
+                parser.error('Only explicitly marked test fixtures are supported')
+            goals = expected_goals(fixture,bundle)
+            config['stage3_test'] = dict(events=fixture['events'], retained=retained)
+        else:
+            prompts_doc = json.loads(args.stage3_prompts.read_text())
+            config['stage3_edge'] = dict(prompts=prompts_doc['prompts'], retained=retained)
     else:
         poses,sources = start_poses(bundle,config.get('fixture_poses_map',{}),
                                    exact_footprints=bool(args.arena_world))
@@ -272,7 +292,10 @@ def main():
     d = root/label
     d.mkdir()
     if stage == 3:
-        (root/'fixture.json').write_text(json.dumps(fixture,indent=2))
+        if args.stage3_fixture:
+            (root/'fixture.json').write_text(json.dumps(fixture,indent=2))
+        elif prompts_doc is not None:
+            (root/'prompts.json').write_text(json.dumps(prompts_doc,indent=2))
     cfg = d/'stage2.yaml'
     cfg.write_text(yaml.safe_dump(config))
     if args.arena_world:
@@ -315,11 +338,23 @@ def main():
                 'midterm_navigation.launch.py',f'robot_namespace:=robot{i}',f'map:={bundle["map_yaml"]}',
                 f'initial_pose_map:={json.dumps(pose)}',f'output:={d}',f'config:={cfg}',f'simulation_speed:={args.speed}'])
             # Avoid concurrent lifecycle bringup and service discovery bursts.
+            # A stationary AMCL can publish once before the diagnostics subscription
+            # connects. Request a lidar update without moving or resetting its pose.
             ready_by = time.monotonic()+25.
-            while f'/robot{i}/amcl_pose' not in monitor.recorder.latest:
-                monitor.tick()
-                if time.monotonic()>ready_by:
-                    raise RuntimeError(f'robot{i} failed to publish initial AMCL pose')
+            next_request = time.monotonic()+3.
+            refresh = monitor.create_client(NoMotion, f'/robot{i}/request_nomotion_update')
+            pending = None
+            try:
+                while f'/robot{i}/amcl_pose' not in monitor.recorder.latest:
+                    monitor.tick()
+                    if time.monotonic()>ready_by:
+                        raise RuntimeError(f'robot{i} failed to publish initial AMCL pose')
+                    if (time.monotonic() >= next_request and refresh.service_is_ready()
+                            and (pending is None or pending.done())):
+                        pending = refresh.call_async(NoMotion.Request())
+                        next_request = time.monotonic()+1.
+            finally:
+                monitor.destroy_client(refresh)
         print('Four localization streams ready',flush=True)
         mission = session.launch(d,'rescue',['python','-m','edgeai_autonomy.stage2_rescue',
             '--handover',str(handover),'--config',str(cfg),'--output',str(d)])
@@ -335,7 +370,41 @@ def main():
             if any(c.poll() is not None for c in session.children if c is not mission):
                 raise RuntimeError('Required process exited')
         report = json.loads((d/(label+'_rescue.json')).read_text())
+        if prompts_doc is not None:
+            # Build dynamic oracle goals from actual R1 Stage 3 task_updates + prompts_doc constraints
+            updates_doc = json.loads((d/'task_updates.json').read_text())
+            llm_doc = json.loads((d/'llm_outputs.json').read_text())
+            updates = updates_doc['records']
+            goals = {}
+            for ev in report['completed']:
+                tid = ev['target_id']
+                assigned_rec = next(
+                    (u for u in reversed(updates)
+                     if u.get('status') == 'assigned' and u.get('assignment') == ev['assignment_id']),
+                    None,
+                )
+                if assigned_rec is not None:
+                    pair = assigned_rec['count'] == 2
+                    marker = assigned_rec.get('marker')
+                    # Check physical rescues against the independent arena center.
+                    # Only virtual targets use the generated mission coordinates.
+                    center = (TARGETS[marker]['center'] if marker is not None
+                              else to_world((*assigned_rec['xy'], 0), world_from_map)[:2])
+                    goals[tid] = dict(
+                        center=center,
+                        radius=.7 if pair else .5,
+                        type='cooperative' if pair else 'normal',
+                        robots=assigned_rec['assigned'],
+                        assignment=ev['assignment_id'],
+                        waypoints=[to_world((*wp, 0), world_from_map)[:2]
+                                   for wp in (assigned_rec.get('waypoints') or [])],
+                    )
         result = evaluate(world,monitor.trace,bundle,config,report,goals,marker_goals=marker_goals)
+        if stage == 2 and not args.arena_world:
+            result['arena_targets'] = len(TARGETS)
+            result['arena_rescues_verified'] = len({r['marker_id'] for r in result['rescues'] if r['passed']})
+            result['checks']['all_arena_targets'] = result['arena_rescues_verified'] == len(TARGETS)
+            result['status'] = 'passed' if all(result['checks'].values()) else 'failed'
         if args.arena_world and not args.local_dispatch:
             if live:
                 packet_path = d/'r1_assignment_packet.json'
@@ -349,9 +418,51 @@ def main():
             updates = json.loads((d/'task_updates.json').read_text())['records']
             result['checks']['stopped_before_reassignment'] = confirmed_replacements(
                 monitor.trace, report['start_sim_s'], updates, goals, config['hold_tolerances'])
-            result.update(test_only=True, llm_inference=False,
-                          status='passed' if all(result['checks'].values()) else 'failed')
             result['checks']['expected_tasks'] = result['checks'].pop('unique_frozen_targets')
+            if prompts_doc is not None:
+                llm_doc = json.loads((d/'llm_outputs.json').read_text())
+                interactive = not prompts_doc['prompts']
+                instructions = json.loads((d/'instructions.json').read_text())['records']
+                outputs = llm_doc.get('records', [])
+                result['checks']['live_llm_inference'] = (
+                    llm_doc.get('llm_inference') is True and llm_doc.get('test_only') is False
+                    and bool(instructions) and (interactive or len(instructions) == len(prompts_doc['prompts']))
+                    and all(o.get('llm_inference') is True for o in outputs)
+                    and [o['event_id'] for o in outputs] == [i['event_id'] for i in instructions]
+                    and not any(u.get('status') in ('rejected', 'failed') for u in updates)
+                )
+                # Independent ground-truth checks against prompts_doc['verify'] if specified
+                verify = prompts_doc.get('verify') or {}
+                if 'expected_rescue_count' in verify:
+                    result['checks']['expected_rescue_count'] = (
+                        len(report['completed']) == int(verify['expected_rescue_count'])
+                    )
+                if 'forbidden_robots' in verify:
+                    forb = set(verify['forbidden_robots'])
+                    used_final = {r for ev in report['completed'] for r in ev['robots'].split(',')}
+                    result['checks']['availability_constraint_respected'] = not bool(used_final & forb)
+                if 'mandatory_waypoints_map' in verify:
+                    wp_ok = True
+                    start_t = report.get('start_sim_s') or 0.
+                    for wp_map in verify['mandatory_waypoints_map']:
+                        wp_world = to_world((*wp_map, 0), world_from_map)[:2]
+                        min_d = min(
+                            math.dist(p[:2], wp_world)
+                            for s in monitor.trace if s['time'] >= start_t
+                            for p in s['robots'].values()
+                        )
+                        if min_d > 0.35:
+                            wp_ok = False
+                    result['checks']['mandatory_waypoints_visited'] = wp_ok
+                result.update(
+                    test_only=llm_doc.get('test_only', True),
+                    llm_inference=llm_doc.get('llm_inference', False),
+                    edge_url=args.edge_url,
+                    status='passed' if all(result['checks'].values()) else 'failed',
+                )
+            else:
+                result.update(test_only=True, llm_inference=False,
+                              status='passed' if all(result['checks'].values()) else 'failed')
     except (Exception,KeyboardInterrupt) as exc:
         result['status']='failed'
         result['error']=str(exc) or 'Interrupted'

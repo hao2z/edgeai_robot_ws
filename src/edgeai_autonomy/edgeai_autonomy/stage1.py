@@ -1,5 +1,6 @@
 """Stage 1 lifecycle for the single-threaded mission executor."""
 import json
+from dataclasses import asdict
 import math
 import time
 
@@ -14,6 +15,7 @@ from std_msgs.msg import Empty, Float64, String
 from .drive_odometry import AXLE_OFFSET_X
 from .fleet import fleet_scan
 from .geometry import yaw
+from .motion_safety import base_center_xy
 from .stage_contract import Fleet, RobotState, StageClock
 from .task1_artifacts import publish_snapshot
 
@@ -33,6 +35,12 @@ class StageOne:
         self.clock = StageClock(node.config['mission_timeout_sim_seconds'], node.now)
         self.fleet = Fleet(['robot_1', 'robot_2', 'robot_3', 'robot_4'],
                            node.config.get('state_max_age_s', 1.))
+        self.robot_id = node.config.get('robot_id', 'robot_1')
+        raw_standby = node.config.get('standby_robot_poses') or {}
+        self.standby_poses = {
+            str(k): (float(v[0]), float(v[1]), float(v[2]))
+            for k, v in raw_standby.items() if str(k) != self.robot_id
+        }
         self.reason = self.cutoff = None
         self.ready = False
         # References only. No disk I/O or arena geometry on the motion path.
@@ -46,6 +54,8 @@ class StageOne:
         self.peer_starts = node.config.get('bench_peer_starts', {})
         self.peer_odom = {}
         self.peer_publisher = None
+        if node.config.get('console_telemetry'):
+            node.create_timer(.2, self.publish_view)
         if self.peer_starts:
             self.peer_publisher = node.create_publisher(LaserScan, '/peer_scan', qos_profile_sensor_data)
             for name in self.peer_starts:
@@ -53,6 +63,47 @@ class StageOne:
                     lambda message, name=name: self.peer_odom.__setitem__(name, message),
                     qos_profile_sensor_data)
             node.create_timer(.1, self.publish_peer_scan)
+
+    def publish_view(self):
+        if not self.receiving():
+            return
+        elapsed = self.clock.elapsed()
+        payload = dict(elapsed=elapsed, robots=[asdict(r) for r in self.fleet.snapshot(elapsed)],
+                       targets=self.node.targets)
+        grid = self.node.grid
+        if grid is not None:
+            p = grid.info.origin.position
+            payload['map'] = dict(width=grid.info.width, height=grid.info.height,
+                                  origin=[p.x, p.y], resolution=grid.info.resolution,
+                                  data=list(grid.data))
+        tmp = self.node.output/'view.tmp'
+        try:
+            tmp.write_text(json.dumps(payload, allow_nan=False))
+            tmp.replace(self.node.output/'view.json')
+        except (ValueError, OSError) as exc:
+            self.node.get_logger().warning(str(exc), throttle_duration_sec=5.)
+
+    def exclude_parked_returns(self, grid):
+        """Only classify occupied cells inside a live peer body as dynamic.
+
+        Planning still masks the larger peer envelope and guard scans stay raw.
+        Unknown cells and cells outside the actual chassis remain untouched.
+        """
+        if not (self.peer_starts or getattr(self,'standby_poses',{})) or not self.receiving():
+            return
+        meta = grid.info
+        cells = np.frombuffer(grid.data, dtype=np.int8).reshape(meta.height, meta.width)
+        rr, cc = np.where(cells > 25)
+        xs = meta.origin.position.x + (cc+.5)*meta.resolution
+        ys = meta.origin.position.y + (rr+.5)*meta.resolution
+        for peer in self.fleet.snapshot(self.clock.elapsed()):
+            if peer.source not in ('standby_odom','standby_pose') or peer.status != 'idle':
+                continue
+            c, s = math.cos(peer.yaw_rad), math.sin(peer.yaw_rad)
+            dx, dy = xs-peer.x_m, ys-peer.y_m
+            half_length = .21 if peer.source == 'standby_pose' else .22
+            inside = (np.abs(dx*c+dy*s) <= half_length) & (np.abs(dy*c-dx*s) <= .17)
+            cells[rr[inside], cc[inside]] = 0
 
     def publish_peer_scan(self):
         """Track the standby robots from their nominated starts and wheel odometry."""
@@ -70,6 +121,13 @@ class StageOne:
             c, s = math.cos(heading), math.sin(heading)
             samples.append(dict(x=x+c*p.x-s*p.y, y=y+s*p.x+c*p.y,
                                 yaw=heading+yaw(msg.pose.pose.orientation)))
+            if self.receiving() and stamp(msg) >= self.clock.start:
+                v = msg.twist.twist
+                status = 'idle' if abs(v.linear.x)<.02 and abs(v.angular.z)<.03 else 'executing'
+                peer = RobotState(name.replace('robot', 'robot_'), 'standby_odom',
+                    status, stamp(msg)-self.clock.start, True, samples[-1]['x'], samples[-1]['y'],
+                    samples[-1]['yaw'], v.linear.x, v.angular.z)
+                self.fleet.update(peer, self.clock.elapsed())
         self.peer_publisher.publish(fleet_scan(samples, 0, node.get_clock().now().to_msg()))
 
     def receiving(self):
@@ -81,7 +139,7 @@ class StageOne:
             return
         try:
             sample = RobotState(**json.loads(msg.data))
-            if sample.robot_id == 'robot_1':
+            if sample.robot_id == self.robot_id:
                 raise ValueError('Local state has a single owner')
             self.fleet.update(sample, self.clock.elapsed())
         except (ValueError, TypeError) as exc:
@@ -98,10 +156,23 @@ class StageOne:
         if not 0 <= sample <= elapsed:
             return
         v = odom.twist.twist
-        robot = RobotState('robot_1', 'ros_tf_odom', 'executing' if pose else 'unlocalized',
+        if pose is not None and self.node.config.get('center_offset_x'):
+            pose = (*base_center_xy(*pose, self.node.config['center_offset_x']), pose[2])
+        robot = RobotState(self.robot_id, 'ros_tf_odom', 'executing' if pose else 'unlocalized',
                            sample, pose is not None, *(pose or (None, None, None)),
                            v.linear.x, v.angular.z, 'stage1_exploration')
         self.fleet.update(robot, elapsed)
+        self._refresh_standby(elapsed)
+
+    def _refresh_standby(self, elapsed):
+        for rid, (sx, sy, syaw) in self.standby_poses.items():
+            cur = self.fleet.states.get(rid)
+            if cur is not None and cur.source in ('no_telemetry', 'standby_pose'):
+                self.fleet.update(
+                    RobotState(rid, 'standby_pose', 'idle', elapsed, True,
+                               sx, sy, syaw, 0.0, 0.0, None, 'map'),
+                    elapsed,
+                )
 
     def end(self, reason):
         if self.reason is not None:
@@ -195,6 +266,8 @@ class StageOne:
             elapsed = self.clock.budget
         # The executor cannot spin between end() and pinning these references.
         # Incoming map/target callbacks replace messages and are gated by receiving().
+        if start is not None:
+            self._refresh_standby(elapsed)
         grid, targets, robots = node.grid, node.targets, self.fleet.snapshot(elapsed)
         report.update(status='failed', end_reason=self.reason, stage_elapsed_s=elapsed,
                       cutoff_sim_s=self.cutoff, target_count=len(targets))
@@ -216,7 +289,8 @@ class StageOne:
                 package = publish_snapshot(node.output, grid, targets, robots, start=start,
                     elapsed=elapsed, reason=self.reason if self.ready and reason != 'exception' else 'exception',
                     stopped=report['stop']['confirmed'], axle_x=getattr(node,'axle_offset',AXLE_OFFSET_X),
-                    base_frame=getattr(node,'base_frame','base_footprint'))
+                    base_frame=getattr(node,'base_frame','base_footprint'),
+                    center_offset_x=node.config.get('center_offset_x',0.))
                 report['status'] = package['status']
             except Exception as exc:
                 errors.append('export_failed')

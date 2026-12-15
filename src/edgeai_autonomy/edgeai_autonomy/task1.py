@@ -51,6 +51,7 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--arena', type=Path, help='Obstacle Rooms assets from the team benchmark')
+    parser.add_argument('--fleet', action='store_true', help='Spawn the three standby robots in the practice arena')
     parser.add_argument('--spawn-reference', type=Path, help='Recorded Gazebo spawn perturbations from the team run')
     parser.add_argument('--budget', type=float, help='Stage 1 limit in simulation seconds (default 360)')
     args = parser.parse_args()
@@ -71,7 +72,12 @@ def main():
     root = (args.output or Path('artifacts')/datetime.datetime.now().strftime('task1_%Y%m%d_%H%M%S')).resolve()
     root.mkdir(parents=True, exist_ok=False)
     world = prepare_arena(args, root) if args.arena else generate_world(root/'arena.sdf', args.speed)
-    (root/'run.json').write_text(json.dumps({'task': 'task1', 'robots': 4 if args.arena else 1,
+    if args.fleet and not args.arena:
+        from .midterm_scene import SINGLE_SPAWN
+        from .stage2 import to_world
+        args.peer_starts = {f'robot{i}': [0., y, 0.] for i, y in enumerate((-.8, -1.55, -2.27), 2)}
+        args.spawn_poses = [SINGLE_SPAWN, *map(to_world, args.peer_starts.values())]
+    (root/'run.json').write_text(json.dumps({'task': 'task1', 'robots': 4 if args.arena or args.fleet else 1,
         'mapping_robots': ['robot1'], 'spawn_poses': getattr(args, 'spawn_poses', None),
         'gui': args.gui, 'stage_budget_s': args.budget, 'requested_speed': args.speed,
         'prebuilt_map': False, 'target_coordinates_supplied': False,

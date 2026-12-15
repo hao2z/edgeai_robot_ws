@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=KTH Rescue Console
+Comment=Open the R1 fleet simulation in your browser
+Exec=/home/yishu/Projects/RobChallenge/edgeai_robot_ws/scripts/open_rescue.sh
+Icon=applications-engineering
+Terminal=true
+Categories=Science;Robotics;

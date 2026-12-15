@@ -89,7 +89,7 @@ def _write_grid(directory, grid):
         free_thresh=.196, occupied_thresh=.65)))
 
 
-def publish_snapshot(directory, grid, targets, robots, *, start, elapsed, reason, stopped, axle_x, base_frame='base_footprint'):
+def publish_snapshot(directory, grid, targets, robots, *, start, elapsed, reason, stopped, axle_x, base_frame='base_footprint', center_offset_x=0.):
     """Use only the cutoff samples. Install immutable files without replacing any old run."""
     from .task2a_contract import load_handover
     directory = Path(directory)
@@ -106,14 +106,19 @@ def publish_snapshot(directory, grid, targets, robots, *, start, elapsed, reason
     status = 'failed'
     if stopped and reason in ('time_limit', 'referee_stop'):
         status = 'partial'
-    elif stopped and reason == 'reachable_viewpoints_exhausted':
+    elif stopped and reason in ('reachable_viewpoints_exhausted', 'practice_catalogue_and_frontiers_complete'):
         status = 'completed'
     stage = dict(status=status, stage_start_sim_s=start, stage_elapsed_s=elapsed,
                  map_sample_s=stamp-start, stop_confirmed=stopped,
                  robots_csv='robots.csv', targets_csv='targets.csv',
                  frames=dict(localization=f'map -> odom -> {base_frame}',
                              chassis=base_frame, drive_axle_in_chassis_m_rad=[axle_x, 0., 0.]))
+    if center_offset_x:
+        stage['frames'].update(chassis='body_center', center_in_base_link_m_rad=[center_offset_x,0.,0.],
+                               drive_axle_in_chassis_m_rad=[axle_x-center_offset_x,0.,0.])
     with TemporaryDirectory(dir=directory, prefix='.freeze-') as tmp:
+        if reason == 'practice_catalogue_and_frontiers_complete':
+            stage['coverage_claim'] = 'Practice marker catalogue confirmed; no reachable unvisited frontier of padded chassis width after map recheck.'
         tmp = Path(tmp)
         _write_grid(tmp, grid)
         _write_rows(tmp/'targets.csv', Target, [Target.from_marker(t) for t in sorted(targets, key=lambda t:t['id'])])

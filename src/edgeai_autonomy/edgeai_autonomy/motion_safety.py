@@ -12,6 +12,33 @@ AXLE_X = 0.0875
 # Same 0.44 x 0.34 m envelope used by the independent collision evaluator.
 FRONT, REAR, HALF_WIDTH = .215, .225, .17
 SAFETY_MARGIN = .025
+PEER_FRONT, PEER_REAR, PEER_HALF_WIDTH = .295, .305, .25
+
+
+def axle_goal(x, y, heading, axle_x=AXLE_X):
+    return x + axle_x*math.cos(heading), y + axle_x*math.sin(heading)
+
+
+def base_center_offset_x(front_m, rear_m):
+    """Longitudinal offset of geometric base center in base_link/chassis frame."""
+    return (float(front_m) - float(rear_m)) / 2.0
+
+
+def base_center_xy(x, y, heading, center_offset_x=0.0):
+    """Map (x, y) of geometric base center given frame pose (x, y, heading)."""
+    if not center_offset_x:
+        return float(x), float(y)
+    return (float(x) + float(center_offset_x) * math.cos(heading),
+            float(y) + float(center_offset_x) * math.sin(heading))
+
+
+def pose_from_base_center(cx, cy, heading, center_offset_x=0.0):
+    """Frame pose (x, y, heading) that places geometric base center at (cx, cy)."""
+    if not center_offset_x:
+        return float(cx), float(cy), float(heading)
+    return (float(cx) - float(center_offset_x) * math.cos(heading),
+            float(cy) - float(center_offset_x) * math.sin(heading),
+            float(heading))
 
 
 def _clearance_xy(x, y, footprint=None):

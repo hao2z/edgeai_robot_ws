@@ -28,8 +28,9 @@ def build(context):
     description=Path(get_package_share_directory('edgeai_robot_description'))
     config=yaml.safe_load((Path(get_package_share_directory('edgeai_autonomy'))/'config/midterm.yaml').read_text())
     gz=Path(get_package_share_directory('ros_gz_sim'))
+    server = '' if gui else '-s --headless-rendering '
     actions=[IncludeLaunchDescription(PythonLaunchDescriptionSource(str(gz/'launch/gz_sim.launch.py')),
-                                     launch_arguments={'gz_args': f'-r {"-v 3 " if count>2 else ""}{"" if gui else "-s "}{world}'}.items()),
+                                     launch_arguments={'gz_args': f'-r {"-v 3 " if count>2 else ""}{server}{world}'}.items()),
              Node(package='edgeai_autonomy',executable='simulation_clock')]
     for index in range(count):
         name=f'robot{index+1}';ns=name if count>1 and not (single_mapper and index==0) else ''

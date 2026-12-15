@@ -77,7 +77,8 @@ def build(context):
         if midterm.get('stage2'):
             peer_layer = global_costmap['obstacle_layer']
             peer_layer['observation_sources'] = 'peer_scan'
-            peer_layer['peer_scan'] = dict(peer_layer.pop('scan'), topic=prefix+'/peer_scan',
+            peer_topic = '/planning_peers' if midterm.get('reserve_leader_slot') else '/peer_scan'
+            peer_layer['peer_scan'] = dict(peer_layer.pop('scan'), topic=prefix+peer_topic,
                                            inf_is_valid=True, obstacle_max_range=6., raytrace_max_range=8.)
             global_costmap['plugins'].insert(1, 'obstacle_layer')
         # Dynamic collision checking uses the guard's current laser + peer

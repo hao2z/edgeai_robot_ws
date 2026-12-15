@@ -19,6 +19,7 @@ from std_msgs.msg import Float64
 from sensor_msgs.msg import CompressedImage
 import yaml
 
+from .field_profile import BODY_M, CENTER_X, standby_in_map, validate_profile
 from .geometry import coverage_goals, yaw
 from .mission import Mission
 from .motion_safety import AXLE_X, FRONT, HALF_WIDTH, REAR
@@ -30,7 +31,7 @@ RADIUS = .39
 # Confirmed from physical robot + tf_camera (x=+0.09 m) + tf_lidar (x=0.0 m):
 # drive axle is near the front (+x, ~12.75 cm to front bumper), while the NUC
 # and caster wheels extend ~31.25 cm behind the axle (-x).
-BASHFUL_BODY_M = (0.13, 0.29, 0.34)
+BASHFUL_BODY_M = BODY_M
 LIDAR_POSE = [0., .09, 0.]
 SERVERS = [
     ('nav2_controller', 'controller_server'),
@@ -49,7 +50,7 @@ def planner_radius(footprint):
     return half+margin
 
 
-def configure_nav(path, turn_speed, footprint=None):
+def configure_nav(path, turn_speed, footprint=None, linear_speed=.25):
     cfg = yaml.safe_load(path.read_text())
     radius = planner_radius(footprint)
     for _, name in SERVERS:
@@ -70,21 +71,31 @@ def configure_nav(path, turn_speed, footprint=None):
         p[layer]['scan']['topic'] = '/lidar/scan_filtered'
         p[layer]['scan']['inf_is_valid'] = True
     cfg['controller_server']['ros__parameters']['FollowPath'].update(
-        desired_linear_vel=.25, lookahead_dist=.35, rotate_to_heading_angular_vel=turn_speed,
+        desired_linear_vel=linear_speed, lookahead_dist=.35, rotate_to_heading_angular_vel=turn_speed,
         max_angular_accel=5.0,
-        min_approach_linear_velocity=.12, regulated_linear_scaling_min_speed=.12)
+        min_approach_linear_velocity=min(.12, linear_speed), regulated_linear_scaling_min_speed=min(.12, linear_speed))
     cfg['controller_server']['ros__parameters']['general_goal_checker'].update(
         xy_goal_tolerance=.20, yaw_goal_tolerance=3.14)
     cfg['behavior_server']['ros__parameters']['max_rotational_vel'] = turn_speed
     cfg['velocity_guard'] = {'ros__parameters': dict(
         use_sim_time=False, predictive_guard=True, filter_thin_obstacles=True,
         body_radius=radius, lidar_pose=LIDAR_POSE,
-        max_linear=.25, max_angular=turn_speed)}
+        max_linear=linear_speed, max_angular=turn_speed)}
     if footprint:
         cfg['velocity_guard']['ros__parameters']['real_footprint'] = list(footprint)
     cfg['lifecycle_manager'] = {'ros__parameters': dict(
         use_sim_time=False, autostart=True, node_names=[n for _, n in SERVERS])}
     return cfg
+
+
+def verify_lidar_mount(node):
+    transform = node.tf.lookup_transform('base_link', 'lidar_link', Time()).transform
+
+    pose = [transform.translation.x, transform.translation.y, yaw(transform.rotation)]
+    q = transform.rotation
+    if math.dist(pose, LIDAR_POSE) > .015 or abs(q.x) > .01 or abs(q.y) > .01:
+        raise RuntimeError(f'Unexpected lidar mount transform {pose}')
+    return pose
 
 
 class BashfulMission(Mission):
@@ -171,15 +182,18 @@ class BashfulMission(Mission):
         except RuntimeError as error:
             failed = [name for name, passed in readiness().items() if not passed]
             raise RuntimeError(f'{error}. Failed checks: {failed}. Guard: {self.guard_detail}') from error
-        transform = self.tf.lookup_transform('base_link', 'lidar_link', Time()).transform
-        pose = [transform.translation.x, transform.translation.y, yaw(transform.rotation)]
-        q = transform.rotation
-        if math.dist(pose, LIDAR_POSE) > .015 or abs(q.x) > .01 or abs(q.y) > .01:
-            raise RuntimeError(f'Unexpected lidar mount transform {pose}')
+        pose = verify_lidar_mount(self)
         self.transition('hardware_ready', lidar_pose=pose, guard=self.guard_detail)
 
     def wait_for_navigation(self):
         # main() verifies all lifecycle states and the real robot while motion is still locked.
+        if self.config.get('field_starts'):
+            pose = self.position()
+            if pose is None:
+                raise RuntimeError('No fresh SLAM anchor')
+            self.stage.standby_poses = standby_in_map(self.config['field_starts'], pose)
+            self.config['parked_poses'] = self.stage.standby_poses
+            self.transition('field_anchor', axle=list(pose), standby=self.stage.standby_poses)
         self.grid = None
         now = self.now()
         self.stage.ready = True
@@ -375,7 +389,18 @@ def main():
     parser.add_argument('--detect-markers', action='store_true', help='Run live ArUco perception node')
     parser.add_argument('--expected-targets', type=int, default=2,
                         help='Stop surface sweep once this many ArUco targets are confirmed (0=skip sweep)')
+    parser.add_argument('--robot-id', default='robot_1', choices=('robot_1', 'robot_2', 'robot_3', 'robot_4'),
+                        help='Fleet robot ID of this exploring robot')
+    parser.add_argument('--standby-poses', default=None,
+                        help='JSON string or YAML/JSON file mapping standby robot IDs to [x, y, yaw] in map frame')
+    parser.add_argument('--edge-url', default=None,
+                        help='Optional R1 Edge Coordinator URL (e.g. http://127.0.0.1:18995) to upload frozen Stage 1 bundle')
+    parser.add_argument('--field-profile', type=Path)
     args = parser.parse_args()
+    profile = validate_profile(json.loads(args.field_profile.read_text())) if args.field_profile else None
+    linear_speed = .25
+    if profile:
+        linear_speed, args.turn_speed = profile['mapping']
     if args.survey_only and not args.rgb_samples:
         args.rgb_samples = 12
     if not math.isfinite(args.budget) or args.budget < 10:
@@ -388,8 +413,16 @@ def main():
     radius = planner_radius(footprint)
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
+    standby_poses = {}
+    if args.standby_poses:
+        sp_path = Path(args.standby_poses)
+        standby_poses = (yaml.safe_load(sp_path.read_text()) if sp_path.is_file()
+                         else json.loads(args.standby_poses))
+        if not isinstance(standby_poses, dict):
+            parser.error('--standby-poses must decode to a robot_id -> [x, y, yaw] mapping')
     mission_config = yaml.safe_load((args.config_dir/'task1.yaml').read_text())
     mission_config.update(stage1=True, survey_only=args.survey_only, drive_check=args.drive_check, calibrate_drive=args.calibrate_drive, base_frame='base_link', axle_offset_m=0.,
+                          robot_id=args.robot_id, standby_robot_poses=standby_poses,
                           detect_markers=args.detect_markers,
                           normal_marker_ids=[1, 8], cooperative_marker_ids=[2, 10],
                           optical_frame='realsense_camera_color_optical_frame',
@@ -410,10 +443,17 @@ def main():
                           skip_frontier_transit_scan=True,
                           min_frontier_scan_spacing_m=1.8 if args.detect_markers else 2.5,
                           mission_timeout_sim_seconds=args.budget)
+    if profile:
+        mission_config.update(field_starts=profile['starts'], center_offset_x=CENTER_X,
+                              console_telemetry=True, normal_marker_ids=profile['normal'],
+                              cooperative_marker_ids=profile['coop'], accept_any_marker_id=False,
+                              marker_dictionary=profile['dictionary'], marker_size_m=profile['size'],
+                              expected_target_count=len(profile['normal'] + profile['coop']),
+                              skip_surface_observation=False)
     mission_yaml = args.output/'mission.yaml'
     mission_yaml.write_text(yaml.safe_dump(mission_config))
     nav_yaml = args.output/'navigation.yaml'
-    cfg = configure_nav(args.config_dir/'nav2.yaml', args.turn_speed, footprint)
+    cfg = configure_nav(args.config_dir/'nav2.yaml', args.turn_speed, footprint, linear_speed)
     guard = cfg['velocity_guard']['ros__parameters']
     guard['stage_budget'] = args.budget
     if args.calibrate_drive:
@@ -480,6 +520,11 @@ def main():
 
         def check_children():
             previous_tick()
+            if profile:
+                control = json.loads((args.field_profile.parent/'control.json').read_text())
+                if control['stop'] or time.monotonic()-control['stamp'] > 2.5:
+                    node.stage.end('referee_stop')
+                    raise StageEnded('referee_stop')
             dead = [child for child in children if child.poll() is not None]
             if dead:
                 raise RuntimeError(f'Navigation process exited ({dead[0].returncode}). See logs.')
@@ -494,7 +539,13 @@ def main():
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: node.stage.end('referee_stop'))
-        raise SystemExit(0 if node.run() else 1)
+        ok = node.run()
+        if args.edge_url and (args.output / 'handover.json').is_file():
+            from .edge_io import http_json, pack_stage1_bundle
+            payload = pack_stage1_bundle(args.output, standby_poses=standby_poses)
+            resp = http_json(args.edge_url.rstrip('/') + '/stage1/upload', payload)
+            (args.output / 'edge_stage1_sync.json').write_text(json.dumps(resp, indent=2) + '\n')
+        raise SystemExit(0 if ok else 1)
     finally:
         # Shut down navigation before the last zero-velocity publisher.
         for child in reversed(children):

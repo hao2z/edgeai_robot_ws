@@ -20,5 +20,7 @@ setup(
         'midterm_rescue = edgeai_autonomy.midterm_rescue:main',
         'simulation_clock = edgeai_autonomy.simulation_clock:main',
         'demo = edgeai_autonomy.demo:main',
+        'edge_service = edgeai_autonomy.edge_service:main',
+        'edge_ctl = edgeai_autonomy.edge_ctl:main',
     ]},
 )

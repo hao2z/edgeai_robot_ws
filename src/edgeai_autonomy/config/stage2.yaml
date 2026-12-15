@@ -4,7 +4,7 @@ fixture_poses_map:
   robot_2: [0.60, -0.65, 0.0]
   robot_3: [1.53, 0.10, 0.0]
   robot_4: [0.09, 0.13, 0.0]
-task_timeout_sim_seconds: 360.0
+task_timeout_sim_seconds: 480.0
 task_timeout_wall_seconds: 900.0
 max_target_attempts: 3
 cooperative_headway_s: 8.0
