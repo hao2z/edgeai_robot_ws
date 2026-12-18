@@ -2,7 +2,7 @@
 
 A distributed ROS 2 system for autonomous exploration, target localization and multi-robot rescue. Each robot runs perception, SLAM/localization, navigation and hardware control. An **Edge Node** maintains shared information, allocates tasks and runs the language model. A **Monitor Workstation** provides deployment, RViz and logs.
 
-The project was developed for the KTH Edge AI & Robotics Challenge and used in physical testing and the final competition. The main remaining issue reported after the competition concerns the robot's own rescue-completion checks.
+The project was developed for the KTH Edge AI & Robotics Challenge. It was [tested on four real robots](#tested-on-real-robots) and used in the final competition. The main remaining issue reported after the competition concerns the robot's own rescue-completion checks.
 
 Start with the **[developer overview and results](docs/final-report.md)**, then use the **[documentation index](docs/README.md)** for deployment and configuration.
 
@@ -16,11 +16,25 @@ Start with the **[developer overview and results](docs/final-report.md)**, then 
 
 The [developer overview](docs/final-report.md#open-source-components-and-project-extensions) identifies the upstream libraries and project extensions. The [module guide](docs/module-boundaries.md) describes ownership and reuse boundaries.
 
+## Tested on real robots
+
+The system ran on four physical robots provided by the organizers (Grumpy, Bashful, Dopey and Happy), with coordination and the language model on the challenge's Edge Node. It was not only run in simulation. The team tested it on site on 13 and 15 December 2026 and used it in the final competition on 18 December. Altogether there were more than 40 physical sessions; many of them were short start-up and debugging runs.
+
+| Simulation (four robots) | Physical competition run (Stage 1 map) |
+|---|---|
+| ![Four-robot RViz navigation interface](docs/assets/final/rviz/four-robot-navigation.png) | ![Map built by the robots during the final competition](docs/assets/final/competition-stage1/map-preview.png) |
+
+Results recorded on the real robots include:
+
+- **15 December:** mapping of the test arena, detection of physical ArUco targets, a completed single-robot rescue, and a completed two-robot cooperative rescue (after failed attempts and retries).
+- **15 December:** the English instruction *"cooperatively rescue the target located at (0, 1.5)"* was turned into a two-robot task in about 2.4 s. Both robots then drove to the coordinate and completed the 10 s dwell.
+- **18 December (final):** exploration, map saving, localization handover and localization of all five targets. A single-robot rescue requested through a language instruction passed the 10 s dwell check at about 0.49 m from the target.
+
+These results come from the software's own records, which use estimated poses. Organizer grades and independent measurements are not included. In the final, the cooperative rescue checks did not pass. The [developer overview](docs/final-report.md#recorded-results) analyses this, and the [field-test comparison](docs/competition/rulebook-vs-real-tests-2026-12-15.md) (in Chinese) lists the 15 December sessions in detail.
+
 ## Multi-robot operation
 
-![Four-robot RViz navigation interface](docs/assets/final/rviz/four-robot-navigation.png)
-
-An original four-robot simulation capture showing robot models, navigation paths, local obstacle costs and target markers. The [recorded results](docs/final-report.md#recorded-results) include the physical competition map and field-test evidence.
+The simulation capture above shows robot models, navigation paths, local obstacle costs and target markers. Physical missions and simulations use the same coordination and monitoring pipeline.
 
 ### From instruction to task plan
 
