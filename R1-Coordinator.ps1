@@ -1,5 +1,5 @@
 ﻿param(
-    [Parameter(Position=0)][ValidateSet('Provision','Deploy','SyncPrompt','Build','Start','Stop','Status','Logs','Stage','Runtime','UpdateResources','SubmissionBegin','SubmissionEnd','SubmissionDownload')][string]$Action = 'Status',
+    [Parameter(Position=0)][ValidateSet('Provision','Deploy','SyncPrompt','Build','Start','Stop','Status','Logs','Stage','Runtime','UpdateResources','SubmissionBegin','SubmissionEnd','SubmissionDownload','SubmissionPublish')][string]$Action = 'Status',
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$')][string]$Session = 'default',
     [ValidateRange(0,232)][int]$Domain = 199,
     [string]$SessionDirectory,
@@ -9,7 +9,7 @@
     [ValidateSet('status','restart','mapping','target_search','rescue','task2b')][string]$Stage = 'status',
     [ValidateSet('status','start_mapping','stop_mapping','start_localization','stop_localization','activate_search','activate_rescue','export_targets','quiesce','resume_exploration','save_map','supplement_mapping','enable','disable','restart_navigation')][string]$RuntimeOperation = 'status',
     [string[]]$Robots = @(),
-    [string]$ServiceUrl = 'http://130.237.11.123:18989',
+    [string]$ServiceUrl = '',
     [ValidateRange(1,3)][int]$CompetitionStage = 1,
     [string]$Reason = 'Operator ended stage',
     # UpdateResources: payload written by scripts/deployment/session_update_payload.py.
@@ -19,6 +19,8 @@
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$')][string]$ResumeFrom
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'scripts/deployment/r1-settings.ps1')  # R1 address/ports from config/deployment.yaml
+if (-not $ServiceUrl) { $ServiceUrl = $R1ServiceUrl }
 . "$PSScriptRoot/scripts/remote/r1-credential.ps1"
 $options = @('-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=10')
 if ($Action -eq 'SyncPrompt') {
@@ -26,7 +28,7 @@ if ($Action -eq 'SyncPrompt') {
     Sync-R1Prompt -SshOptions $options
     return
 }
-$remote = '/home/ypfree/edgeai-coordinator'
+$remote = '~/edgeai-coordinator'  # The R1 login shell (and scp) expands ~ to the SSH user's home.
 function Remote([string]$Command) {
     & ssh @options r1 $Command
     if ($LASTEXITCODE -ne 0) { throw "Coordinator SSH failed ($LASTEXITCODE)." }
@@ -51,6 +53,14 @@ if ($Action -in @('Provision','Deploy')) {
     Copy-Remote @($archive) "$remote/project.tar.gz"
     $mode = $Action.ToLowerInvariant()
     Invoke-R1Sudo -SshOptions $options -Command "bash $remote/scripts/provision-coordinator.sh $mode"
+} elseif ($Action -eq 'SubmissionPublish') {
+    # Root-only organizer folder: copy the sealed stage as the organizer root account.
+    if ($Session -eq 'default') {
+        $latest = (Get-Content (Join-Path $PSScriptRoot 'runtime/latest-session.txt') -Raw).Trim()
+        $Session = ($latest -replace '\\','/').TrimEnd('/').Split('/')[-1]
+    }
+    & python (Join-Path $PSScriptRoot 'scripts/remote/publish_submission.py') --session $Session --stage $CompetitionStage
+    if ($LASTEXITCODE -ne 0) { throw "Submission publish failed ($LASTEXITCODE)." }
 } elseif ($Action -eq 'Logs') {
     if (-not $OutputDirectory) { throw 'Logs requires -OutputDirectory.' }
     # The SSH client writes decoded tar bytes directly; PowerShell text pipelines corrupt binary data.

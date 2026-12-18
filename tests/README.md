@@ -8,6 +8,7 @@
 | 单个参数值 | 配置能加载；需要时人工运动观察，不固定断言具体数值 |
 | 继承规则、配置格式 | `--profile config`，或直接选择受影响方法 |
 | 前沿/救援分配、车队成员变动 | `--profile allocation`，只选涉及模块 |
+| 单车/协作救援的派发、停车与停留判定 | `--profile rescue`；涉及任务树或 action 时再跑 `--profile ros-rescue` |
 | LLM 提示词、计划字段、增量合并 | `--profile task2b` |
 | ROS 中的任务热更新 | `--profile ros-task2b`，不经过建图和定位 |
 | SSH/日志传输/指令 HTTP | `--profile remote`，只选涉及模块 |
@@ -22,12 +23,16 @@
 bash edgeai.sh test                         # 快速检查，无ROS节点
 bash edgeai.sh test --profile ros-smoke     # 导航接口、退让和任务接管
 bash edgeai.sh test --profile deployment    # 当前分布式部署的轻量契约
+bash edgeai.sh test --profile rescue        # 救援派发、替补和停留判定（无ROS节点）
+bash edgeai.sh test --profile ros-rescue    # 真实任务树驱动的救援 action（隔离ROS域）
 bash edgeai.sh test --profile ros-mapping   # 隔离域验证扫描、图和冻结交接
 bash edgeai.sh test --list                  # 查看选择
 bash edgeai.sh test test_navigation_authority # 单独指定模块
 ```
 
 ROS测试使用独立域，默认197，不启动Gazebo或停止用户仿真。启动完整仿真验证时使用任务或运动测试入口；不要将模拟后端测试当作真实运动成功。
+
+救援测试的夹具需要模拟真实运行时提供的输入：R1 阶段管理器发布的 `/mission/stages/state` 成员状态、`/robotN/runtime/set_enabled` 服务，以及 `prepare_mission` 从场地 `rescue_rules` 合并的半径、偏移和容差。救援流程改动后，先确认这些夹具仍与实际输入一致，再判断失败是否来自产品代码。
 
 维护边界：
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run over SSH as root. Only named benchmark resources are managed here.
 set -euo pipefail
-base=/home/ypfree/edgeai-simulation-benchmark
+base=${EDGEAI_SIMULATION_BASE:-$(eval echo "~${SUDO_USER:-$USER}")/edgeai-simulation-benchmark}
 container=edgeai-simulation-benchmark
 image=edgeai-simulation-benchmark:jazzy
 case ${1:-status} in
@@ -56,7 +56,7 @@ case ${1:-status} in
       docker rm -f "$container" >/dev/null
     fi
     if docker image inspect "$image" >/dev/null 2>&1; then docker image rm "$image"; fi
-    [[ $(realpath -m "$base") == /home/ypfree/edgeai-simulation-benchmark ]]
+    [[ $(basename "$(realpath -m "$base")") == edgeai-simulation-benchmark ]]
     rm -rf -- "$base"
     ;;
   *) echo 'Usage: simulation-benchmark.sh prepare|run [physics|lidar|rgbd|all] [label]|status|stop|clean; integrated missions use R1-Simulation.ps1 Start' >&2; exit 2 ;;

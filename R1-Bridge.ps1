@@ -1,15 +1,19 @@
 param(
     [Parameter(Position=0)][ValidateSet('Deploy','Start','Stop','Status','Connect','Logs')][string]$Action = 'Status',
     [string]$SshHost = 'r1',
-    [ValidatePattern('^[A-Za-z0-9.-]+$')][string]$ListenAddress = '130.237.11.123',
+    [ValidatePattern('^([A-Za-z0-9.-]+)?$')][string]$ListenAddress = '',
     [ValidateRange(0,232)][int]$Domain = 196,
     [ValidateRange(0,232)][int]$LocalDomain = 198,
-    [ValidateRange(1024,65535)][int]$BridgePort = 18988,
-    [ValidateRange(1024,65535)][int]$LogPort = 18989,
+    [ValidateRange(0,65535)][int]$BridgePort = 0,
+    [ValidateRange(0,65535)][int]$LogPort = 0,
     [string]$Distro = 'Ubuntu-24.04',
     [string]$OutputDirectory
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'scripts/deployment/r1-settings.ps1')  # R1 address/ports from config/deployment.yaml
+if (-not $ListenAddress) { $ListenAddress = $R1Settings.host }
+if (-not $BridgePort) { $BridgePort = [int]$R1Settings.bridge_port }
+if (-not $LogPort) { $LogPort = [int]$R1Settings.service_port }
 $options = @('-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10')
 $remoteHome = 'edgeai-coordinator'
 $key = Join-Path $PSScriptRoot 'runtime/r1-bridge.key'

@@ -37,8 +37,10 @@ class TaskUnitsROS(unittest.TestCase):
             with tempfile.TemporaryDirectory() as temporary:
                 d=Path(temporary)
                 settings=yaml.safe_load((ROOT/'src/edgeai_mission/config/single_rescue.yaml').read_text())
+                # prepare_mission merges the arena's rescue rules (radius, offset, tolerance) at runtime.
+                settings.update(yaml.safe_load((ROOT/'config/arenas/targets.yaml').read_text())['rescue_rules']['single'])
                 settings.update(goal_source='map_pose',target_id=1,map_pose=[1.4 if retry else 1.,2.,0.],
-                    dwell_s=.2,alignment_enabled=correction,execution_timeout_s=25.,approach_selection=dict(enabled=False))
+                    dwell_s=.2,alignment_enabled=correction,heading_required=correction,execution_timeout_s=25.,approach_selection=dict(enabled=False))
                 if find_targets:
                     settings.update(goal_source='detected_target',search_enabled=True,search_max_positions=3,search_timeout_s=15.,search_frustum=dict(enabled=False))
                     fake.search_target_id=2;fake.search_target_type='cooperative';fake.search_discover_at=1
@@ -55,7 +57,21 @@ class TaskUnitsROS(unittest.TestCase):
                     fake.create_timer(.05,lambda:registry_pub.publish(String(data=fake.search_file.read_text())) if fake.search_file.exists() else None)
                 (d/'rescue-config.yaml').write_text(yaml.safe_dump(settings))
                 task='find_targets' if find_targets else 'single_rescue'
-                c=dict(required_targets=[dict(id=1,type='single'),dict(id=2,type='cooperative')],directory=str(d),project_root=str(ROOT),execution_timeout_s=30.,
+                if not find_targets:
+                    # Fleet rescue waits for the R1 stage manager to report live
+                    # membership and enables each robot's runtime before acquiring it.
+                    from std_msgs.msg import String
+                    from std_srvs.srv import SetBool
+                    from rclpy.qos import QoSProfile,DurabilityPolicy
+                    stages=fake.create_publisher(String,'/mission/stages/state',QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
+                    membership=json.dumps(dict(session_id=d.name,robots=dict(robot1=dict(enabled=True,available=True,phase='ACTIVE'))))
+                    fake.create_timer(.2,lambda:stages.publish(String(data=membership)))
+                    def enable(request,response):
+                        response.success=True;return response
+                    fake.create_service(SetBool,'/robot1/runtime/set_enabled',enable)
+                # The executor requires the clock choice and unit timeout that prepare_mission always writes.
+                c=dict(required_targets=[dict(id=1,type='single'),dict(id=2,type='cooperative')],directory=str(d),project_root=str(ROOT),execution_timeout_s=30.,use_sim_time=True,
+                    unit_response_timeout_s=float(settings['unit_response_timeout_s']),
                     unit_worker_script=str(ROOT/'src/edgeai_mission/scripts/task_units.py'),
                     task_trees={task:str(ROOT/'src/edgeai_mission/config/tasks'/('find_targets.xml' if find_targets else 'fleet_rescue.xml'))})
                 from edgeai_runtime.mission_fleet import fleet_layout

@@ -3,12 +3,14 @@ param(
     [Parameter(Mandatory)][string]$SessionDirectory,
     [string]$Distro = 'Ubuntu-24.04',
     [switch]$WaitForStage,
-    [ValidatePattern('^https?://[A-Za-z0-9.-]+(:[0-9]+)?/?$')][string]$CommandServiceUrl = 'http://130.237.11.123:18989',
+    [ValidatePattern('^(https?://[A-Za-z0-9.-]+(:[0-9]+)?/?)?$')][string]$CommandServiceUrl = '',
     [string]$CommandTokenFile,
     [string]$LifetimeFile,
     [string]$SessionName
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '../deployment/r1-settings.ps1')  # R1 address/ports from config/deployment.yaml
+if (-not $CommandServiceUrl) { $CommandServiceUrl = $R1ServiceUrl }
 . (Join-Path $PSScriptRoot '../ros/windows-host-tools.ps1')
 $directory = (Resolve-Path -LiteralPath $SessionDirectory).ProviderPath
 $finished = Join-Path $directory 'mission-result.json'

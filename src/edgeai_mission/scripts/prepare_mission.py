@@ -296,7 +296,8 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
     primary=next(r for r in robots if r['name']==manifest['mapping_robots'][0])['pose']
     # Arena axes (Task 2B, LLM status, physical scenes): +Y = the first mapping
     # robot's initial heading. Gazebo shares those axes only if it faces +Y.
-    if abs(math.remainder(primary[5]-math.pi/2,2*math.pi))>1e-3:
+    # arena_frame: organizer (final competition) states official arena poses instead.
+    if manifest.get('arena_frame')!='organizer' and abs(math.remainder(primary[5]-math.pi/2,2*math.pi))>1e-3:
         raise ValueError(manifest['mapping_robots'][0]+' must start facing +Y (yaw 1.5707963) to define the arena frame')
     start=[*primary[:2],primary[5]]
     spawn_priors={r['name']:relative(start,[*pose[:2],pose[5]]) for r,pose in zip(robots,poses)}
@@ -388,14 +389,24 @@ def prepare(root, directory, rescue, map_basename, duration, cooperative, backen
         settings['task2b_plan']=tasks
         settings['execution_timeout_s']+=2*sum(settings['task_timeout_s']['single_rescue' if t['kind']=='single' else 'cooperative_rescue'] for t in tasks)
         shutil.copyfile(task2b_plan, directory/'task2b-plan.yaml')
-    placement=yaml.safe_load((root/'config/deployment.yaml').read_text())
+    sys.path.insert(0,str(root/'scripts/deployment'))
+    from deployment_settings import load as load_deployment
+    placement=load_deployment(root)  # Derives r1_endpoint; honours EDGEAI_R1_HOST/EDGEAI_R1_ENDPOINT.
     placement['mode']=os.environ.get('EDGEAI_DEPLOYMENT_MODE',placement['mode'])
     placement['bridge_mode']=os.environ.get('EDGEAI_BRIDGE_MODE',placement['bridge_mode'])
     placement['application_domain']=int(os.environ.get('ROS_DOMAIN_ID',placement['application_domain']))
-    placement['r1_endpoint']=os.environ.get('EDGEAI_R1_ENDPOINT',placement['r1_endpoint'])
     if placement['mode']!='distributed':
         raise ValueError('Integrated mapping requires EDGEAI_DEPLOYMENT_MODE=distributed, including single-robot missions')
     settings['deployment']=placement
+    # Simulation-only: arena_origin_world [x,y,yaw] places the official arena
+    # origin (inner lower-left corner) in Gazebo; the primary's start in that
+    # frame anchors arena_in_map exactly as physical scenes do. Physical
+    # sessions overwrite this from the scene in prepare_session.py.
+    if manifest.get('arena_origin_world') is not None:
+        origin=[float(v) for v in manifest['arena_origin_world']]
+        if len(origin)!=3 or not all(math.isfinite(v) for v in origin):
+            raise ValueError('arena_origin_world must be [x, y, yaw]')
+        settings['arena_start_pose']=list(relative(origin,start))
     sys.path[:0] = [str(root/'src/edgeai_runtime'), str(root/'src/edgeai_mapping')]
     from edgeai_runtime.deployment import configure_robot_domains
     configure_robot_domains(settings)

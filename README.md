@@ -1,53 +1,90 @@
-# EdgeAI Robot Workspace
+# EdgeAI Multi-Robot Exploration and Rescue
 
-ROS 2 Jazzy / Gazebo 多机器人探索与救援。工作目录为本仓库。车队支持一至三台机器人，按顺序使用 `/robot1`、`/robot2`、`/robot3`，共享 `/map` 和 TF。
+A distributed ROS 2 system for autonomous exploration, target localization and multi-robot rescue. Each robot runs perception, SLAM/localization, navigation and hardware control. An **Edge Node** maintains shared information, allocates tasks and runs the language model. A **Monitor Workstation** provides deployment, RViz and logs.
 
-默认流程为建图与寻找目标 → 保存地图和位姿图 → 各车接管定位 → 调度单目标和协作目标救援。
-集成任务默认使用 SLAM Toolbox 的定位模式，每台车读取同一份冻结位姿图，导航共用保存的栅格地图。
-定位后端可在 `src/edgeai_mapping/config/fleet_localization.yaml` 的 `backend` 切换，匹配参数在 `src/edgeai_mapping/config/slam_localization.yaml`。
+The project was developed for the KTH Edge AI & Robotics Challenge and used in physical testing and the final competition. The main remaining issue reported after the competition concerns the robot's own rescue-completion checks.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\Start-Autonomous-Mission.ps1
+Start with the **[developer overview and results](docs/final-report.md)**, then use the **[documentation index](docs/README.md)** for deployment and configuration.
+
+## Technical highlights
+
+- **Distributed deployment.** Each robot has its own DDS domain and Zenoh bridge to the Edge Node. Robot agents own local processes, while the coordinator assigns work through task interfaces. Physical missions and simulations share the coordination and monitoring pipeline.
+- **Targets that follow map updates.** SLAM Toolbox supplies mapping and localization. Project extensions associate target observations with source keyframes so graph corrections can update target coordinates. Later observations can refine the estimates.
+- **Shared fleet allocation.** Frontier generation supplies candidate goals and alternative approaches. Fleet dispatch uses availability, distance, reservations and failure history to allocate exploration and rescue work. Single and cooperative rescue share the allocation structure.
+- **Robot-local navigation and recovery.** Nav2 provides State Lattice planning, RPP tracking and Rotation Shim alignment. Project extensions add peer costs, yielding and recovery selection. Mission and task behavior trees define sequencing and retry policy.
+- **Interactive task updates.** Qwen3 through llama.cpp produces constrained JSON plans. Validation precedes execution. Instructions can select robots, introduce dependencies, cancel work, request reinforcement or specify coordinate goals.
+
+The [developer overview](docs/final-report.md#open-source-components-and-project-extensions) identifies the upstream libraries and project extensions. The [module guide](docs/module-boundaries.md) describes ownership and reuse boundaries.
+
+## Multi-robot operation
+
+![Four-robot RViz navigation interface](docs/assets/final/rviz/four-robot-navigation.png)
+
+An original four-robot simulation capture showing robot models, navigation paths, local obstacle costs and target markers. The [recorded results](docs/final-report.md#recorded-results) include the physical competition map and field-test evidence.
+
+### From instruction to task plan
+
+The following instruction and model reply were recorded during a physical session.
+
+> assign Grumpy to rescue target S1. At the same time, organize a cooperative rescue at target C2 using two of the remaining robots.
+
+```json
+{
+  "action": "assign",
+  "tasks": [
+    {
+      "target_id": 1,
+      "requires_success": [],
+      "required_robots": ["robot2"],
+      "robot_count": 1
+    },
+    {
+      "target_id": 5,
+      "requires_success": [],
+      "required_robots": [],
+      "robot_count": 2
+    }
+  ],
+  "enable_robots": ["robot2"]
+}
 ```
+
+The reply resolves Grumpy to `robot2` and delegates the cooperative team selection to the scheduler. Both tasks are eligible concurrently, subject to availability. Recorded inference took 2.82 s. Execution was later interrupted by mission cancellation. The [full examples](docs/final-report.md#recorded-instruction-and-model-response) include submission context and a separate software-reported completion result.
+
+## Entry points
+
+Run commands from the repository root. Physical entry points deploy code and start real hardware. Check the fleet configuration and physical setup before running them.
+
+| Mode | Start | Stop |
+|---|---|---|
+| Physical mission | `./Start-Physical-Mission.ps1` | `./Stop-Physical-Mission.ps1` |
+| Local simulation with remote coordination | `./Start-Autonomous-Mission.ps1` | `./Stop-Simulation.ps1` |
+| Remote simulation with local monitoring | `./Start-Remote-Simulation.ps1` | `./Stop-Remote-Simulation.ps1` |
+| Manual navigation test | `./Start-Navigation-Test.ps1` | `./Stop-Simulation.ps1` |
+
+Inference is managed separately. See [Task2B](docs/r1-task2b.md). Physical mission shutdown keeps the hardware stack by default. See [deployment](docs/distributed-deployment.md) for a complete handover.
 
 ```bash
-bash edgeai.sh build
-bash edgeai.sh mission --joint-mapping
+bash scripts/setup/build-workspace.sh
+bash edgeai.sh check
+bash edgeai.sh test
 ```
 
-Windows启动参数在 `Start-Autonomous-Mission.ps1` 顶部；Linux入口运行 `bash edgeai.sh --help`。
-默认由 R1 执行任务协调，本机运行仿真、机器人节点及实时监控；推理服务独立启停。
-远端状态、手动阶段切换和比赛数据封存使用 `R1-Coordinator.ps1`，见[任务层协调](docs/fleet-task-coordination.md)；推理与指令窗口见[R1 Task 2B](docs/r1-task2b.md)。
+Installation and command details are in the [Linux guide](docs/linux-quickstart.md) and [Windows entry points](docs/windows-entrypoints.md). Keep this repository as the source tree. Build outputs use the configured user cache. The [WSL Bash Button](tools/vscode-wsl-runner/README.md) runs Bash files from a Windows VS Code window.
 
-房间场地使用 `-Arena rooms`。WSL 示例为 `bash edgeai.sh mission --joint-mapping --arena rooms`。
-场地有 3 个单目标和 2 个协作目标，按 competition 规则救援。
-[房间障碍布局](config/arenas/obstacles_rooms.yaml) · [目标与救援规则](config/arenas/targets_rooms.yaml)
+## Configuration
 
-障碍房间场地使用 `-Arena obstacle_rooms`，或在 WSL 运行 `bash edgeai.sh mission --joint-mapping --arena obstacle_rooms`。
-场地净尺寸 7.2 × 6.4 m，提供三个起点，包含 3 个单目标和 2 个协作目标。
-[场地 SDF](src/edgeai_simulation/worlds/obstacle_rooms.sdf) · [起点](config/arenas/robots_obstacle_rooms.yaml) · [目标与救援规则](config/arenas/targets_obstacle_rooms.yaml)
-
-在场地的 `robots_*.yaml` 中，`robot_count` 设置车队总数，`mapping_robot_count` 设置参与建图的车数。错位隔间默认启用三车救援，`mapping_robot_count: auto` 仍由启动参数选择一台或两台建图。实验性三车联合建图可设置 `robot_count: 3` 和 `mapping_robot_count: 3`。协调器从整个已定位车队派发救援，每个协作目标使用两台车。
-
-手动导航使用 `Start-Navigation-Test.ps1`（如需确认实际专项入口，见[Windows入口](docs/windows-entrypoints.md)）或：
-
-```bash
-bash edgeai.sh navigation
-```
-
-## 日常维护入口
-
-| 事项 | 唯一主要入口 |
+| Concern | Location |
 |---|---|
-| 安装与启动 | [Linux上手](docs/linux-quickstart.md)、[Windows入口](docs/windows-entrypoints.md) |
-| 任务、分配、机器人职责 | [任务层协调](docs/fleet-task-coordination.md) |
-| 导航策略与调参 | [分用途导航配置](docs/navigation-task-profiles.md) |
-| 验证方式 | [测试说明](tests/README.md) |
+| Scene, task membership, targets and rescue rules | [config/arenas](config/arenas/) |
+| DDS domains and bridge endpoint | [deployment.yaml](config/deployment.yaml) |
+| Physical host connections | [robot_hosts.json](config/robot_hosts.json) |
+| Hardware topics, geometry and wheel control | [hardware configuration](src/edgeai_hardware/config/) |
+| Planning, tracking, costmaps and recovery | [navigation configuration](src/edgeai_navigation/config/) |
+| Stage and task trees | [mission configuration](src/edgeai_mission/config/) |
+| Prompt, schema and instruction console | [scripts/llm](scripts/llm/) |
+| Organizer coordinates and submission identity | [competition_submission.yaml](config/competition_submission.yaml) |
 
-比赛原文保存在 `docs/competition/`；专题资料与历史记录见[文档索引](docs/README.md)。
-单机全流程的最新验证限制见[命名空间验证记录](docs/native-namespace-validation.md)。
+The competition deployment used the environment provided at **R1**. R1 is a deployment-specific proper name. Architecture documentation uses Edge Node for the server role. Existing `R1-*.ps1` filenames and the `r1` SSH alias remain operational identifiers.
 
-源码按职责放在 `src/edgeai_mapping`、`edgeai_exploration`、`edgeai_navigation`、`edgeai_mission`、`edgeai_perception`、`edgeai_simulation`、`edgeai_robot_description` 和 `edgeai_navigation_rviz`、`edgeai_mission_control`。
-`scripts/` 负责环境与启动；`runtime/`、`tests/results/` 保存本地状态和运行证据，不提交。
-
-不再维护独立AUTO探索模式或Explore Lite分支。探索器只产生候选，由任务层派发导航；手动导航和专项运动测试保留。
+See [module boundaries](docs/module-boundaries.md) before changing ownership or dependencies. Generated resources, credentials and full run logs are kept in ignored directories. Older designs are in [history](docs/history/README.md).

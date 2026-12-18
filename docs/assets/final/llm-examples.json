@@ -1,0 +1,120 @@
+{
+  "session": "physical-20261218-104329-624",
+  "description": "Selected recorded instructions and model responses. Response JSON is parsed and pretty-printed without field changes. Submitted plans include coordinator-retained tasks.",
+  "examples": [
+    {
+      "round": 1,
+      "source": "task2b-round-1/inference.jsonl",
+      "instruction": "robot1 rescue target 5",
+      "model_alias": "edgeai-qwen3",
+      "thinking_enabled": false,
+      "response_json": {
+        "action": "assign",
+        "tasks": [
+          {
+            "target_id": 5,
+            "requires_success": [],
+            "required_robots": [
+              "robot1"
+            ],
+            "robot_count": 1
+          }
+        ]
+      },
+      "recorded_elapsed_s": 3.8924658112227917,
+      "finish_reason": "stop",
+      "submitted_plan": {
+        "id": "target_5",
+        "target_id": 5,
+        "update": "assign",
+        "requires_success": [],
+        "kind": "single",
+        "operation": "rescue",
+        "robots": [],
+        "robot_count": 1,
+        "required_robots": [
+          "robot1"
+        ]
+      },
+      "execution_result": {
+        "round": 1,
+        "states": {
+          "target_5": "succeeded"
+        },
+        "success": true
+      }
+    },
+    {
+      "round": 5,
+      "source": "task2b-round-5/inference.jsonl",
+      "instruction": "assign Grumpy to rescue target S1. At the same time, organize a cooperative rescue at target C2 using two of the remaining robots.",
+      "model_alias": "edgeai-qwen3",
+      "thinking_enabled": false,
+      "response_json": {
+        "action": "assign",
+        "tasks": [
+          {
+            "target_id": 1,
+            "requires_success": [],
+            "required_robots": [
+              "robot2"
+            ],
+            "robot_count": 1
+          },
+          {
+            "target_id": 5,
+            "requires_success": [],
+            "required_robots": [],
+            "robot_count": 2
+          }
+        ],
+        "enable_robots": [
+          "robot2"
+        ]
+      },
+      "recorded_elapsed_s": 2.818351410329342,
+      "finish_reason": "stop",
+      "submitted_plan": [
+        {
+          "id": "target_2",
+          "target_id": 2,
+          "update": "assign",
+          "requires_success": [],
+          "kind": "cooperative",
+          "operation": "rescue",
+          "robots": [],
+          "robot_count": 2,
+          "required_robots": [
+            "robot1",
+            "robot4"
+          ]
+        },
+        {
+          "id": "target_1",
+          "target_id": 1,
+          "update": "assign",
+          "requires_success": [],
+          "kind": "single",
+          "operation": "rescue",
+          "robots": [],
+          "robot_count": 1,
+          "required_robots": [
+            "robot2"
+          ]
+        },
+        {
+          "id": "target_5",
+          "target_id": 5,
+          "update": "assign",
+          "requires_success": [],
+          "kind": "cooperative",
+          "operation": "rescue",
+          "robots": [],
+          "robot_count": 2,
+          "required_robots": []
+        }
+      ],
+      "execution_result": null
+    }
+  ]
+}

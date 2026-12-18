@@ -29,4 +29,4 @@
 
 输出包括targets.json、target-search-result.json、rescue-result.json、target-search.log、rescue.log及task-unit-events.jsonl。地图元数据与目标导出由save_map阶段保存；最终静态交接前会再次固定并保存，详见 [目标地图绑定](target-map-anchoring.md)。
 
-[旧实现与输出字段说明](history/single-rescue-before-task-trees.md)仅作历史参考。[逐点导航规则](navigation-goal-policy.md)、[视锥搜索](frustum-search.md)和[疑似目标](suspected-target-search.md)提供模块说明。
+[旧实现与输出字段说明](history/normal-rescue-before-task-trees.md)仅作历史参考。[逐点导航规则](navigation-goal-policy.md)、[视锥搜索](frustum-search.md)和[疑似目标](suspected-target-search.md)提供模块说明。

@@ -1,0 +1,48 @@
+# KTH Edge AI & Robotics Challenge — Final competition
+# Nominal poses at the official start of Stage 1 only.
+# Generic configuration data, not a ROS 2 node parameter file.
+arena:
+  frame_id: arena
+  width: 5.4
+  height: 5.4
+  position_unit: meter
+  orientation_unit: radian
+  origin: lower_left_inner_corner_on_floor
+  x_axis: right_along_bottom_wall
+  y_axis: up_along_left_wall_in_plan_view
+  z_axis: vertically_up
+  yaw_positive: counterclockwise_from_above
+robot_reference:
+  frame_id: base_link
+  origin: drive_wheel_axle_midpoint_projected_to_floor
+  forward_axis: "+X"
+  lateral_axis: "+Y"
+  vertical_axis: "+Z"
+  base_plate_length: 0.375
+  base_plate_width: 0.265
+  axle_offset_from_plate_center_x: 0.0875 # approximate, meters
+robots:
+  grumpy:
+    start_id: R1
+    ros_domain_id: 5
+    x: 0.4
+    y: 0.4
+    yaw: 0.0
+  bashful:
+    start_id: R2
+    ros_domain_id: 0
+    x: 1.2
+    y: 0.4
+    yaw: 0.0
+  dopey:
+    start_id: R3
+    ros_domain_id: 3
+    x: 0.4
+    y: 1.2
+    yaw: 0.0
+  happy-wheels:
+    start_id: R4
+    ros_domain_id: 2
+    x: 1.2
+    y: 1.2
+    yaw: 0.0

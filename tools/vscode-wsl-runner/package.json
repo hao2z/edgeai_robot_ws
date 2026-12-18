@@ -1,0 +1,35 @@
+{
+  "name": "wsl-bash-button",
+  "displayName": "WSL Bash Button",
+  "description": "Run the current Bash file in WSL from a Windows VS Code window.",
+  "version": "0.1.0",
+  "publisher": "teamplaceholder",
+  "engines": { "vscode": "^1.91.0" },
+  "categories": ["Other"],
+  "main": "./extension.js",
+  "extensionKind": ["ui"],
+  "contributes": {
+    "commands": [{
+      "command": "wslBashButton.run",
+      "title": "Run Bash File in WSL",
+      "icon": "$(play)"
+    }],
+    "menus": {
+      "editor/title": [{
+        "command": "wslBashButton.run",
+        "when": "isWindows && resourceExtname == .sh && !isInDiffEditor",
+        "group": "navigation@1"
+      }]
+    },
+    "configuration": {
+      "title": "WSL Bash Button",
+      "properties": {
+        "wslBashButton.distribution": {
+          "type": "string",
+          "default": "Ubuntu-24.04",
+          "description": "WSL distribution used to run Bash files."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "session": "physical-20261218-104329-624",
+  "source": "edgeai-coordinator-dev:~/edgeai-coordinator/run/logs/physical-20261218-104329-624/submission/stage1",
+  "frame_id": "arena",
+  "source_frame_id": "map",
+  "resolution_m": 0.05,
+  "origin": [
+    -0.637,
+    -0.635,
+    0
+  ],
+  "width_cells": 137,
+  "height_cells": 128,
+  "sha256": {
+    "map.pgm": "a30ae48bc814041d4860ea3a0446cd8ae316d3d94835a10bdcd25a1282602412",
+    "map.yaml": "337b12eb4302c998f3a5edd58849ca6e03a814abb5e082d96abb07848aa2bb89"
+  },
+  "rendering": "Nearest-neighbor grayscale rendering of the frozen PGM with metric arena axes. No occupancy edits.",
+  "timing_note": "Export begin/end boundaries do not establish the official exploration duration."
+}

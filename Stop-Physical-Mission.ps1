@@ -17,6 +17,19 @@ $failures = @()
 # Continue local shutdown even if the R1 administration channel is unavailable.
 try { & "$PSScriptRoot/R1-Coordinator.ps1" Stop -Session $Session } catch { $failures += "R1 task: $_" }
 try { & "$PSScriptRoot/Start-Robot-Services.ps1" -Action Stop -Robots $Robots } catch { $failures += "Robot services: $_" }
+# Live mirroring (robot -> R1 -> monitor) ends with the task, losing the last
+# ~20 s of robot logs (2026-12-15). Copy each robot's session directory once
+# more after its services stopped. Best effort: never blocks the shutdown.
+$sessionLogs = Join-Path $PSScriptRoot "runtime/sessions/physical/$Session/logs/robots"
+if ((Test-Path -LiteralPath (Split-Path $sessionLogs)) -and $Robots -notcontains 'all') {
+    foreach ($robot in $Robots) {
+        $target = Join-Path $sessionLogs "$robot/session-final"
+        New-Item -ItemType Directory -Force -Path $target | Out-Null
+        & scp -q -r -o BatchMode=yes -o ConnectTimeout=10 "${robot}:team_code/TeamPlaceHolder/runtime/sessions/$Session/*.log" $target 2>$null
+        if ($LASTEXITCODE -eq 0) { Write-Output "[$robot] final session logs copied to $target" }
+        else { Write-Output "[$robot] final session log copy skipped (live-mirrored logs remain)" }
+    }
+}
 if (-not $KeepHardware) {
     try { & "$PSScriptRoot/Start-Robots.ps1" -Action Stop -Robots $Robots } catch { $failures += "Hardware: $_" }
 }

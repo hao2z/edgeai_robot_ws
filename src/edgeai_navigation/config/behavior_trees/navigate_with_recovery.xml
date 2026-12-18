@@ -73,8 +73,8 @@
                                       kind="{recovery_kind}" distance="{recovery_distance}" angle="{recovery_angle}" exhausted="{recovery_exhausted}" made_progress="{recovery_made_progress}"/>
                       <Switch3 variable="{recovery_kind}" case_1="backup" case_2="forward" case_3="occupied">
                         <BackUp backup_dist="{recovery_distance}" backup_speed="0.06" time_allowance="4.0" error_code_id="{backup_code_id}"/>
-                        <DriveOnHeading dist_to_travel="{recovery_distance}" speed="0.06" time_allowance="4.0" error_code_id="{drive_on_heading_error_code}"/>
-                        <DriveOnHeading server_name="escape_occupied" dist_to_travel="{recovery_distance}" speed="0.03" time_allowance="10.0" error_code_id="{escape_error_code}"/>
+                        <FreshDriveOnHeading dist_to_travel="{recovery_distance}" speed="0.06" time_allowance="4.0" error_code_id="{drive_on_heading_error_code}"/>
+                        <FreshDriveOnHeading server_name="escape_occupied" dist_to_travel="{recovery_distance}" speed="0.03" time_allowance="10.0" error_code_id="{escape_error_code}"/>
                         <AlwaysFailure/>
                       </Switch3>
                     </Sequence>
@@ -110,7 +110,7 @@
                 <Fallback>
                   <Sequence>
                     <ScriptCondition code="recovery_kind == 'unchecked'"/>
-                    <DriveOnHeading name="UncheckedTranslation" server_name="escape_occupied_unchecked" dist_to_travel="{recovery_distance}" speed="0.03" time_allowance="10.0" error_code_id="{escape_error_code}"/>
+                    <FreshDriveOnHeading name="UncheckedTranslation" server_name="escape_occupied_unchecked" dist_to_travel="{recovery_distance}" speed="0.03" time_allowance="10.0" error_code_id="{escape_error_code}"/>
                   </Sequence>
                   <Sequence>
                     <ScriptCondition code="recovery_kind == 'unchecked_spin'"/>
@@ -129,9 +129,9 @@
   <BehaviorTree ID="ExecuteRecoveryMotion">
     <Switch5 variable="{recovery_kind}" case_1="backup" case_2="forward" case_3="spin" case_4="occupied" case_5="occupied_spin">
       <BackUp backup_dist="{recovery_distance}" backup_speed="0.06" time_allowance="4.0" error_code_id="{backup_code_id}"/>
-      <DriveOnHeading dist_to_travel="{recovery_distance}" speed="0.06" time_allowance="4.0" error_code_id="{drive_on_heading_error_code}"/>
+      <FreshDriveOnHeading dist_to_travel="{recovery_distance}" speed="0.06" time_allowance="4.0" error_code_id="{drive_on_heading_error_code}"/>
       <Spin server_name="spin_occupied" spin_dist="{recovery_angle}" time_allowance="6.0" error_code_id="{spin_error_code}"/>
-      <DriveOnHeading name="EscapeKnownOverlap" server_name="escape_occupied" dist_to_travel="{recovery_distance}" speed="0.03" time_allowance="10.0" error_code_id="{escape_error_code}"/>
+      <FreshDriveOnHeading name="EscapeKnownOverlap" server_name="escape_occupied" dist_to_travel="{recovery_distance}" speed="0.03" time_allowance="10.0" error_code_id="{escape_error_code}"/>
       <Spin name="RotateKnownOverlap" server_name="spin_occupied" spin_dist="{recovery_angle}" time_allowance="6.0" error_code_id="{spin_error_code}"/>
       <AlwaysFailure/>
     </Switch5>

@@ -381,16 +381,41 @@ if [[ $rviz == true ]]; then
         python3 "$PROJECT_ROOT/scripts/deployment/prepare_monitor.py" --directory "$temp_dir"
         # Same detached monitor entry as remote simulation and physical missions:
         # it waits for monitor-ready.json and reports failure instead of hiding it.
+        r1_host=$(python3 "$PROJECT_ROOT/scripts/deployment/deployment_settings.py" get r1.host)
         powershell=$(command -v powershell.exe || echo /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe)
-        (
-            if "$powershell" -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PROJECT_ROOT/Start-Mission-Monitor.ps1")" \
-                -SessionDirectory "$(wslpath -w "$temp_dir")" -Distro "${WSL_DISTRO_NAME:-Ubuntu-24.04}" \
-                -R1Address "${EDGEAI_R1_HOST:-130.237.11.123}" -Prepared; then
-                event '监控界面已打开：RViz、任务日志与指令窗口'
-            else
-                event '监控界面未能打开，任务继续运行；详见 monitor.log 与 monitor-worker-error.log'
-            fi
-        ) >"$temp_dir/monitor.log" 2>&1 9>&- &
+        if [[ -x $powershell ]] && command -v wslpath >/dev/null && [[ ${EDGEAI_MONITOR_DESKTOP:-} != linux ]]; then
+            # WSL: Windows-hosted RViz, activity and Task 2B windows.
+            (
+                if "$powershell" -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PROJECT_ROOT/Start-Mission-Monitor.ps1")" \
+                    -SessionDirectory "$(wslpath -w "$temp_dir")" -Distro "${WSL_DISTRO_NAME:-Ubuntu-24.04}" \
+                    -R1Address "$r1_host" -Prepared; then
+                    event '监控界面已打开：RViz、任务日志与指令窗口'
+                else
+                    event '监控界面未能打开，任务继续运行；详见 monitor.log 与 monitor-worker-error.log'
+                fi
+            ) >"$temp_dir/monitor.log" 2>&1 9>&- &
+        else
+            # Native Linux: the same monitor worker opens RViz and Linux terminal windows.
+            (
+                ready="$temp_dir/monitor-ready.json"
+                rm -f "$ready"
+                python3 "$PROJECT_ROOT/scripts/remote/fleet_monitor.py" --directory "$temp_dir" \
+                    --host "$r1_host" --ready-file "$ready" \
+                    >"$temp_dir/monitor-worker.log" 2>"$temp_dir/monitor-worker-error.log" &
+                worker=$!
+                for _ in $(seq 1 120); do
+                    [[ -f $ready ]] && break
+                    kill -0 "$worker" 2>/dev/null || break
+                    sleep 0.5
+                done
+                if [[ -f $ready ]] && grep -q '"status": "ready"' "$ready"; then
+                    event '监控界面已打开：RViz、任务日志与指令窗口'
+                else
+                    event '监控界面未能打开，任务继续运行；详见 monitor.log 与 monitor-worker-error.log'
+                fi
+                wait "$worker"
+            ) >"$temp_dir/monitor.log" 2>&1 9>&- &
+        fi
         monitor_launcher_pid=$!
     else
     rviz_config="$exploration_dir/rviz/exploration.rviz"

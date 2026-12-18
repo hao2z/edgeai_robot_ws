@@ -12,13 +12,25 @@ import signal
 import subprocess
 import tarfile
 import threading
+import sys
 import time
 from bridge_config import REMOTE_CYCLONEDDS_URI
 
 PROJECT = Path('/opt/edgeai/project')
 BUILD = Path('/opt/edgeai/build')
-RUNS = Path('/home/ypfree/edgeai-coordinator/run/logs')
+# provision-coordinator.sh starts this supervisor with HOME set to the R1 SSH user's home.
+HOME = Path(os.environ.get('HOME') or Path.home())
+RUNS = HOME/'edgeai-coordinator/run/logs'
 LIMIT = 64 * 1024 * 1024
+
+
+def r1_settings(project):
+    """R1 address/ports from the deployed project's config/deployment.yaml."""
+    path = str(Path(project)/'scripts/deployment')
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    import deployment_settings
+    return deployment_settings.r1(project)
 
 
 def validate(request):
@@ -139,12 +151,14 @@ class Supervisor:
             return
         self.log_retry = time.monotonic() + 5.
         self.runs.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ, HOME='/home/ypfree', ROS_DOMAIN_ID=str(domain),
+        r1 = r1_settings(self.project)
+        env = dict(os.environ, HOME=str(HOME), ROS_DOMAIN_ID=str(domain),
                    ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST', RMW_IMPLEMENTATION='rmw_cyclonedds_cpp',
                    CYCLONEDDS_URI=REMOTE_CYCLONEDDS_URI,
                    PYTHONPATH=str(self.project/'src/edgeai_mission')+os.pathsep+os.environ.get('PYTHONPATH', ''))
-        command = ['bash', '-c', 'source /opt/ros/jazzy/setup.bash && source "$1/install/local_setup.bash" && exec python3 "$2/scripts/remote/log_service.py" serve --directory "$3" --token-file /opt/edgeai/control/bridge.key --host 130.237.11.123 --port 18989 --inference-url http://130.237.11.123:18080',
-                   'coordinator-logs', str(self.build), str(self.project), str(self.runs)]
+        command = ['bash', '-c', 'source /opt/ros/jazzy/setup.bash && source "$1/install/local_setup.bash" && exec python3 "$2/scripts/remote/log_service.py" serve --directory "$3" --token-file /opt/edgeai/control/bridge.key --host "$4" --port "$5" --inference-url "http://$4:$6"',
+                   'coordinator-logs', str(self.build), str(self.project), str(self.runs),
+                   r1['host'], str(r1['service_port']), str(r1['inference_port'])]
         with (self.runs/'http.log').open('ab') as log:
             self.log_process = subprocess.Popen(command, env=env, cwd=self.project,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -307,7 +321,7 @@ class Supervisor:
                 raise
             return dict(staged=True, directory=str(directory))
         env = dict(os.environ, ROS_DOMAIN_ID=str(domain), EDGEAI_BUILD_ROOT=str(self.build),
-                   EDGEAI_ROS_BACKEND='native', HOME='/home/ypfree',
+                   EDGEAI_ROS_BACKEND='native', HOME=str(HOME),
                    RMW_IMPLEMENTATION='rmw_cyclonedds_cpp', ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST',
                    CYCLONEDDS_URI=REMOTE_CYCLONEDDS_URI)
         if operation == 'build':

@@ -23,6 +23,7 @@ from telemetry_receiver import submission_robot_rows
 
 
 ROSTER = ['north', 'south', 'west', 'east']
+OFFICIAL = {'robot2': 'R1_grumpy', 'robot1': 'R2_bashful', 'robot3': 'R3_dopey', 'robot4': 'R4_happy_wheels'}
 PGM = b'P5\n3 1\n255\n\x00\xcd\xfe'
 
 
@@ -75,9 +76,11 @@ class SubmissionRecordsTest(unittest.TestCase):
         self.assertEqual([row['marker_id'] for row in targets], ['17', '18'])
         self.assertEqual([row['target_id'] for row in targets], ['S1', ''])
         self.assertEqual([row['robots_required'] for row in targets], ['1', ''])
+        self.assertEqual([row['target_type'] for row in targets], ['normal', 'cooperative'])
         robots = read_csv(directory / 'robots.csv')
+        self.assertEqual(list(robots[0]), ['robot_id', 'x', 'y', 'yaw', 'status'])
         self.assertEqual([row['robot_id'] for row in robots], ROSTER)
-        self.assertEqual([row['pose_status'] for row in robots], ['available', 'missing', 'stale', 'invalid'])
+        self.assertEqual([row['status'] for row in robots], ['stopped'] + ['pose_unavailable'] * 3)
         self.assertEqual([row['x'] for row in robots], ['1', '', '', ''])
         self.json('handover-targets.json', {})
         (self.run_dir / 'occupancy.pgm').write_bytes(b'changed')
@@ -125,9 +128,13 @@ class SubmissionRecordsTest(unittest.TestCase):
         ]))
         directory = self.freeze(2)
         allocations = read_csv(directory / 'task_allocation.csv')
-        self.assertEqual([(row['target_id'], row['elapsed_s']) for row in allocations], [('4', '1.0')])
+        self.assertEqual(list(allocations[0]), ['task_id', 'target_id', 'robot_ids', 'time_s', 'action'])
+        self.assertEqual([(row['target_id'], row['time_s'], row['action']) for row in allocations],
+                         [('4', '1.0', 'assign')])
         results = read_csv(directory / 'rescue_results.csv')
-        self.assertEqual([row['elapsed_s'] for row in results], ['3'])
+        self.assertEqual(list(results[0]), ['task_id', 'target_id', 'robot_ids', 'status', 'completion_time_s'])
+        self.assertEqual([(row['status'], row['completion_time_s']) for row in results], [('completed', '3')])
+        self.assertEqual(results[0]['task_id'], allocations[0]['task_id'])
         self.assertEqual(json.loads(results[0]['robot_ids']), ['north', 'south'])
 
     def test_stage3_legacy_audit_and_explicit_events(self):
@@ -151,14 +158,16 @@ class SubmissionRecordsTest(unittest.TestCase):
             results=[dict(request_id='current', status='interrupted',
                           robot_ids=['north'], monotonic_s=110)])
         instructions = json.loads((directory / 'instructions.json').read_text())
-        self.assertEqual([row['instruction'] for row in instructions], ['  Original text\n', 'Pending'])
+        self.assertEqual([row['text'] for row in instructions], ['  Original text\n', 'Pending'])
+        self.assertEqual([(row['instruction_id'], row['time_s']) for row in instructions],
+                         [('current', 2), ('pending', 9)])
         outputs = json.loads((directory / 'llm_outputs.json').read_text())
-        self.assertEqual(outputs[0]['content'], 'actual model output')
-        self.assertNotIn('reasoning_content', outputs[0])
-        self.assertNotIn('request', outputs[0])
+        self.assertEqual(outputs, [dict(instruction_id='current', time_s=2, output='actual model output')])
         updates = json.loads((directory / 'task_updates.json').read_text())
-        self.assertEqual([(row['request_id'], row['elapsed_s']) for row in updates], [('current', 4)])
-        self.assertEqual(read_csv(directory / 'rescue_results.csv')[0]['status'], 'interrupted')
+        self.assertEqual([(row['instruction_id'], row['task_id'], row['time_s']) for row in updates],
+                         [('current', 'next', 4)])
+        result, = read_csv(directory / 'rescue_results.csv')
+        self.assertEqual((result['status'], result['completion_time_s']), ('incomplete', ''))
 
     def test_concurrent_freeze_publishes_one_complete_package(self):
         self.boundaries(2)
@@ -186,13 +195,14 @@ class SubmissionRecordsTest(unittest.TestCase):
         manifest = json.loads((directory / 'manifest.json').read_text())
         self.assertEqual(manifest['end']['ros_s'], 10)
         self.assertEqual(manifest['global_transform']['direction'], 'map<-arena')
-        self.assertEqual(read_csv(directory / 'robots.csv')[0]['status'], 'ready')
+        self.assertEqual(manifest['frame_id'], 'arena')
+        self.assertEqual(read_csv(directory / 'robots.csv')[0]['status'], 'stopped')
         self.assertEqual(read_csv(directory / 'targets.csv')[0]['robots_required'], '1')
         (self.run_dir / 'submission-robots.json').write_text('{')
         self.assertEqual(freeze_session_stage(self.run_dir, 1, 'retry'), directory)
         self.assertNotIn('ros_s', begin_session_stage(self.run_dir, 2))
         missing = freeze_session_stage(self.run_dir, 2, 'cutoff without telemetry')
-        self.assertEqual([row['pose_status'] for row in read_csv(missing / 'robots.csv')], ['missing'] * 4)
+        self.assertEqual([row['status'] for row in read_csv(missing / 'robots.csv')], ['pose_unavailable'] * 4)
 
     def test_fleet_log_and_round_results_without_summary(self):
         self.boundaries(3)
@@ -206,9 +216,83 @@ class SubmissionRecordsTest(unittest.TestCase):
                       sample_time_s=13, robots=[dict(robot='north'), dict(robot='west')])))
         directory = self.freeze(3)
         update, = json.loads((directory / 'task_updates.json').read_text())
-        self.assertEqual((update['target_id'], update['robot_ids'], update['elapsed_s']), (8, ['north'], 5.))
+        self.assertEqual((update['task_id'], update['robot_ids'], update['time_s'], update['action']),
+                         ('stage3-8', ['north'], 5., 'assign'))
         result, = read_csv(directory / 'rescue_results.csv')
+        self.assertEqual((result['task_id'], result['status'], result['completion_time_s']),
+                         ('stage3-8', 'completed', '8'))
         self.assertEqual(json.loads(result['robot_ids']), ['north', 'west'])
+
+    def test_official_ids_arena_frame_and_map_origin(self):
+        # Official layout: grumpy (robot2) maps from arena (0.4, 0.4) facing +X.
+        self.json('mission-runtime.json', dict(
+            fleet=dict(localization_robots=['robot2', 'robot4']),
+            required_targets=[dict(id=1, name='S1', type='single')],
+            submission=dict(robot_ids=OFFICIAL, targets={'2': dict(target_id='C1', type='cooperative')})))
+        self.json('mission-reference.json', dict(arena_in_map=[-0.4, -0.4, 0.0]))
+        self.json('submission-robots.json', dict(monotonic_s=time.monotonic(), ros_s=5, robots={}))
+        begin_session_stage(self.run_dir, 1)
+        (self.run_dir / 'occupancy.pgm').write_bytes(PGM)
+        (self.run_dir / 'cooperative-map.yaml').write_text(yaml.safe_dump(dict(
+            image='occupancy.pgm', resolution=.05, origin=[-1.0, -0.5, 0.0],
+            negate=0, free_thresh=.25, occupied_thresh=.65)), encoding='utf-8')
+        self.json('handover-targets.json', dict(frame_id='map', targets=[
+            dict(marker_id=1, x=3.1, y=0.3), dict(marker_id=2, x=1.0, y=2.0)]))
+        self.json('submission-robots.json', dict(monotonic_s=time.monotonic(), ros_s=10, robots={
+            'robot2': dict(x=1.0, y=0.0, yaw=0.0, frame_id='map', status='ready'),
+            'robot4': dict(x=0.0, y=1.0, yaw=1.0, frame_id='map', pose_status='stale')}))
+        directory = freeze_session_stage(self.run_dir, 1, 'official end')
+        robots = read_csv(directory / 'robots.csv')
+        self.assertEqual([row['robot_id'] for row in robots],
+                         ['R1_grumpy', 'R2_bashful', 'R3_dopey', 'R4_happy_wheels'])
+        self.assertEqual((robots[0]['x'], robots[0]['y'], robots[0]['status']), ('1.4', '0.4', 'stopped'))
+        self.assertEqual([row['status'] for row in robots[1:]], ['pose_unavailable'] * 3)
+        self.assertEqual(robots[3]['x'], '')
+        targets = read_csv(directory / 'targets.csv')
+        example = ROOT / 'docs/competition/final-2026-12-15/Stage1_Recovery_Example/Stage1_Recovery/targets.csv'
+        with example.open(encoding='utf-8', newline='') as stream:
+            self.assertEqual(list(targets[0]), next(csv.reader(stream)))
+        self.assertEqual([(row['target_id'], row['target_type'], row['x'], row['y'], row['robots_required'])
+                          for row in targets],
+                         [('S1', 'normal', '3.5', '0.7', '1'), ('C1', 'cooperative', '1.4', '2.4', '2')])
+        self.assertEqual(yaml.safe_load((directory / 'map.yaml').read_text())['origin'], [-0.6, -0.1, 0.0])
+
+    def test_stage1_waits_for_saved_map_unless_declared_unavailable(self):
+        self.json('mission-runtime.json', dict(fleet=dict(localization_robots=ROSTER)))
+        self.json('submission-robots.json', dict(monotonic_s=time.monotonic(), ros_s=5, robots={}))
+        begin_session_stage(self.run_dir, 1)
+        with self.assertRaisesRegex(ValueError, 'not saved yet'):
+            freeze_session_stage(self.run_dir, 1, 'official end')
+        cutoff = json.loads((self.run_dir / 'submission/stage1-end.json').read_text())
+        directory = freeze_session_stage(self.run_dir, 1, 'map unavailable')
+        manifest = json.loads((directory / 'manifest.json').read_text())
+        self.assertEqual(manifest['end']['monotonic_s'], cutoff['monotonic_s'])
+        self.assertEqual(manifest['end']['reason'], 'official end')
+        self.assertIn('map.pgm', manifest['missing_sources'])
+
+    def test_stage3_plan_without_result_is_incomplete(self):
+        self.boundaries(3)
+        events = [dict(phase='TASK2B_STARTED', monotonic_s=103, tasks=[dict(
+            id='target_100000', target_id=100000, kind='cooperative', operation='rescue', robot_count=2,
+            required_robots=['robot2'], robots=[], requires_success=[], location=dict(x=0, y=1.5),
+            update='assign')]),
+            dict(phase='TASK2B_PLAN_UPDATED', monotonic_s=105, live=True, tasks=[dict(
+            id='target_3', target_id=3, kind='single', operation='rescue', robot_count=1,
+            required_robots=['robot4'], robots=[], requires_success=[], update='assign')])]
+        directory = freeze_stage(self.run_dir, 3, roster=list(OFFICIAL.values()), robots={}, robot_ids=OFFICIAL,
+                                 instructions=[dict(request_id='i1', instruction='Rescue east of S1', monotonic_s=101),
+                                               dict(request_id='i2', instruction='R4 rescues target 3', monotonic_s=104)],
+                                 llm_outputs=[dict(request_id='i1', content='{}', monotonic_s=102)],
+                                 task_updates=events, allocations=[], results=[])
+        update, live = json.loads((directory / 'task_updates.json').read_text())
+        self.assertEqual((update['instruction_id'], update['task_id'], update['time_s']), ('i1', 'stage3-100000', 3))
+        self.assertEqual((live['instruction_id'], live['task_id'], live['requirements']['required_robots']),
+                         ('i2', 'stage3-3', ['R4_happy_wheels']))
+        self.assertEqual(update['requirements']['required_robots'], ['R1_grumpy'])
+        result, later = read_csv(directory / 'rescue_results.csv')
+        self.assertEqual((result['task_id'], result['status'], result['completion_time_s']),
+                         ('stage3-100000', 'incomplete', ''))
+        self.assertEqual(later['task_id'], 'stage3-3')
 
     def test_receiver_snapshot_estimates_and_stale_samples(self):
         def stamp(seconds):

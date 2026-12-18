@@ -173,5 +173,37 @@ class InstructionUpdates(unittest.TestCase):
             u._cancel.assert_not_called()
             self.assertEqual(u.instruction_revision,2)
 
+    def test_started_cooperative_target_waits_for_new_prerequisite(self):
+        # Sim 2026-12-16 round 5: target 1 (already started) gained requires_success
+        # target 3, yet robot1/robot4 were dispatched to it immediately.
+        with tempfile.TemporaryDirectory() as directory:
+            u=object.__new__(MixedRescueUnits)
+            u.directory=Path(directory);u.instruction_revision=4;u.robots=('robot1','robot4')
+            spec=dict(id='target_1',target_id=1,kind='cooperative',operation='rescue',robots=[],
+                      required_robots=['robot1','robot4'],requires_success=['target_3'])
+            u.c=dict(instruction_tasks={'1':{}},instruction_options=dict(revision=4))
+            u.pending={};u.held_assignments={};u.remaining={};u.completed={};u.skipped={}
+            u.cooperative_ids=[];u.waiting_since={}
+            u.children={r:NS(node=NS(c={})) for r in u.robots}
+            joint=NS(node=NS(c={},targets={}),reset_dwell=Mock())
+            context=dict(joint=joint,cooperative_id=1,cooperative_goals={'robot1':dict(target_id=1)},
+                         cooperative_arrivals=set(),joint_started=True)
+            u.cooperative_targets={1:context};u.event=Mock();u._cancel=Mock()
+            u.start_cooperative_target=Mock()
+            prepared=dict(instruction_tasks={'1':spec},required_targets=[dict(id=1,type='cooperative')],
+                          instruction_registry=dict(targets=[]))
+            (u.directory/'task2b-live-update.json').write_text(json.dumps(dict(revision=5,
+                tasks=[spec],changed_target_ids=[1])))
+            with patch('edgeai_tasks.live_instructions.prepare_instruction',return_value=prepared):
+                u.apply_live_instruction()
+            self.assertIsNone(context['cooperative_id'])
+            self.assertEqual(context['cooperative_goals'],{})
+            u.start_cooperative_target.assert_not_called()
+            # Re-admitted to the normal gate, which opens only after target 3 succeeds.
+            self.assertEqual(u.cooperative_ids,[1])
+            self.assertFalse(u.target_ready(1))
+            u.completed[3]=dict(success=True,target_id=3)
+            self.assertTrue(u.target_ready(1))
+
 
 if __name__=='__main__':unittest.main()

@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT/'src/edgeai_mission'), str(ROOT/'src/edgeai_runtime'), str(ROOT/'src/edgeai_mapping'), str(ROOT/'scripts/remote')]
 from edgeai_runtime.deployment import validate_robot, robot_domain, configure_robot_domains
 from edgeai_runtime.runtime_resources import rebase
+sys.path.insert(0, str(ROOT/'scripts/deployment'))
+import deployment_settings
 
 
 def bootstrap(source, root, directory, robot):
@@ -59,7 +61,7 @@ def main():
             if a.domain in (*configure_robot_domains(source).values(),source['deployment'].get('coordinator_domain',196)):
                 p.error('Monitor domain must differ from application/coordinator domains')
         config = make_config('local', a.domain if a.role=='monitor' else robot_domain(source,a.robot),
-            source['deployment'].get('r1_endpoint','tcp/130.237.11.123:18988'), a.token_file)
+            source['deployment'].get('r1_endpoint') or deployment_settings.load(ROOT)['r1_endpoint'], a.token_file)
         # One bridge owner for this namespace, even if accidentally started twice.
         import fcntl
         lock = (directory/'bridge.lock').open('w')

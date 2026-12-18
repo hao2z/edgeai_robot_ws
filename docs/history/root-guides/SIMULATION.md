@@ -1,3 +1,5 @@
+> 历史说明。当前入口见 [项目首页](../../../README.md) 和 [终版总结](../../final-report.md)。
+
 # IMU, rescue targets and multiple robots
 
 The simulator retains the original arena and single-robot interfaces. The
@@ -6,7 +8,7 @@ competition parameters. No target coordinates are published as detections.
 
 ## Start
 
-From a built ROS workspace on Linux (see [setup](docs/linux-quickstart.md)):
+From a built ROS workspace on Linux (see [setup](../../linux-quickstart.md)):
 
 ```bash
 bash start_sim.sh
@@ -36,7 +38,7 @@ powershell -ExecutionPolicy Bypass -File .\Stop-Simulation.ps1
 WSLg is the default. `-DisplayServer VcXsrv` explicitly selects the fallback.
 `-Distro` can override the registered
 distribution name. Use the configured build workspace; rebuild after source changes.
-See [entrypoint responsibilities](docs/windows-entrypoints.md).
+See [entrypoint responsibilities](../../windows-entrypoints.md).
 
 ## Interfaces and frame ownership
 

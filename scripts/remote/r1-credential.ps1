@@ -6,7 +6,7 @@ function Get-R1SudoCredential {
         return Import-Clixml -LiteralPath $path
     }
     $secret = Read-Host 'R1 sudo password (saved encrypted for this Windows account)' -AsSecureString
-    $credential = New-Object System.Management.Automation.PSCredential('ypfree', $secret)
+    $credential = New-Object System.Management.Automation.PSCredential('r1-sudo', $secret)
     [void](New-Item -ItemType Directory -Force $directory)
     $credential | Export-Clixml -LiteralPath $path
     return $credential
@@ -16,7 +16,7 @@ function Save-R1SudoCredential {
     param([System.Security.SecureString]$Password)
     $directory = Join-Path $env:LOCALAPPDATA 'EdgeAI'
     [void](New-Item -ItemType Directory -Force $directory)
-    $credential = New-Object System.Management.Automation.PSCredential('ypfree', $Password)
+    $credential = New-Object System.Management.Automation.PSCredential('r1-sudo', $Password)
     $credential | Export-Clixml -LiteralPath (Join-Path $directory 'r1-sudo.credential.xml')
 }
 

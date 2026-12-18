@@ -1,0 +1,26 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "WSL: Run current Bash file",
+            "type": "process",
+            "command": "wsl.exe",
+            "args": [
+                "--distribution", "Ubuntu-24.04",
+                "--cd", "${workspaceFolder}",
+                "--exec", "bash", "-c",
+                "exec bash -- \"$(wslpath -u \"$1\")\"",
+                "vscode-wsl", "${file}"
+            ],
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "focus": true,
+                "panel": "dedicated",
+                "clear": false
+            },
+            "runOptions": { "instanceLimit": 1 }
+        }
+    ]
+}

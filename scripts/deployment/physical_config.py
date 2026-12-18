@@ -23,19 +23,25 @@ def load(path, root):
         if not group or len(set(group)) != len(group) or not set(group) <= set(names):
             raise ValueError(key+' must name unique robots in the real-test fleet')
     poses = {}
+    official = {}
+    submission = root/'config/competition_submission.yaml'
+    if submission.is_file():
+        official = yaml.safe_load(submission.read_text(encoding='utf-8')).get('start_poses', {})
     for row in entries:
-        p = row['pose']
+        # Omitted pose -> organizer start pose for that robot (arena frame).
+        p = row.get('pose') or (official[row['name']][:2]+[0., 0., 0.]+official[row['name']][2:]
+                                if row['name'] in official else None)
+        if p is None:
+            raise ValueError(row['name']+' needs a pose (no official start pose configured)')
         if len(p) != 6 or any(type(v) not in (int, float) or not math.isfinite(v) for v in p):
             raise ValueError('Physical robot poses require six finite numbers')
         poses[row['name']] = p
-    # Poses are in the arena frame shared with Task 2B: origin at the first
-    # mapping robot's start, +Y its heading (north), +X its right (east), yaw
-    # counter-clockwise from +X. That robot therefore defines the frame itself.
+    # Poses are in the arena frame shared with Task 2B and the submission files:
+    # x east, y north, yaw counter-clockwise from +X. With the organizer frame
+    # (origin at the arena corner) write each robot's official start pose; the
+    # legacy convention puts the first mapping robot at [0,0,0,0,0,pi/2].
+    # The first mapping robot's pose anchors arena to its mapping start.
     first = poses[groups['mapping_robots'][0]]
-    if (abs(first[0]) > 1e-6 or abs(first[1]) > 1e-6
-            or abs(math.remainder(first[5]-math.pi/2, 2*math.pi)) > 1e-3):
-        raise ValueError(f"{groups['mapping_robots'][0]} defines the arena frame; its pose must be "
-                         '[0, 0, 0, 0, 0, 1.5707963] (origin, facing +Y north)')
     c, s = math.cos(first[5]), math.sin(first[5])
     priors = {}
     for name, p in poses.items():
@@ -52,7 +58,9 @@ def load(path, root):
         raise ValueError('Cooperative targets require at least two rescue robots')
     # Same layout as simulation: mapping robots' navigation is reused at localization handover.
     fleet = fleet_layout(cooperative, priors, groups['mapping_robots'], groups['rescue_robots'], groups['search_robots'])
-    deployment = yaml.safe_load((root/'config/deployment.yaml').read_text())
+    sys.path.insert(0, str(root/'scripts/deployment'))
+    from deployment_settings import load as load_deployment
+    deployment = load_deployment(root)  # Includes the derived r1_endpoint.
     hardware = yaml.safe_load((root/'src/edgeai_hardware/config/hardware_interfaces.yaml').read_text())
     profiles = {p['namespace']: p for p in hardware['robots'].values()}
     deployment['robot_domains'] = {name: profiles[name].get('application_domain', hardware['application_domain']) for name in names}
@@ -65,6 +73,10 @@ def load(path, root):
         directory='/edgeai/runtime/'+scene['session'], deployment=deployment, fleet=fleet,
         required_targets=[{k: v for k, v in targets[i].items() if k != 'pose'} for i in selected],
         target_count=len(selected), cooperative=cooperative,
+        # arena_frame: organizer -> the primary's official pose anchors arena (final competition).
+        # Otherwise legacy frame: origin at the primary start, its heading north (simulation).
+        arena_start_pose=([first[0], first[1], first[5]] if scene.get('arena_frame') == 'organizer'
+                          else [0., 0., math.pi/2]),
         perception={k: catalog[k] for k in ('dictionary', 'marker_size_m', 'panel_size_m')},
         rescue_rules=rules)
     for key, filename in (('mapping','mapping.yaml'), ('localization','fleet_localization.yaml'),
@@ -72,6 +84,13 @@ def load(path, root):
         folder = source if key == 'stage_management' else root/'src/edgeai_mapping/config'
         value[key] = yaml.safe_load((folder/filename).read_text())
     value['mapping']['initial_pose_perturbation'] = dict(enabled=False)
+    if submission.is_file():
+        settings = yaml.safe_load(submission.read_text(encoding='utf-8'))
+        # Every catalogue marker keeps its official name even if not selected.
+        value['submission'] = dict(team=settings['team'], root=settings['submission_root'],
+            robot_ids=settings['robot_ids'],
+            targets={str(t['id']): dict(target_id=t.get('name'), type=t['type'])
+                     for t in catalog['targets']})
     configure_robot_domains(value)
     return value
 

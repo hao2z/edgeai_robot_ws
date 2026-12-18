@@ -96,14 +96,28 @@ public:
     } else {
       requested = command->target.x;
       if (!std::isfinite(command->speed) || command->speed == 0.0 ||
-        command->target.y != 0.0 || command->target.z != 0.0) {return stop(Action::Result::INVALID_INPUT);}
+        command->target.y != 0.0 || command->target.z != 0.0)
+      {
+        tf_detail_ = "invalid command: x=" + std::to_string(command->target.x) +
+          " y=" + std::to_string(command->target.y) + " z=" + std::to_string(command->target.z) +
+          " speed=" + std::to_string(command->speed);
+        return stop(Action::Result::INVALID_INPUT);
+      }
       speed_ = std::copysign(std::min(linear_speed_, std::abs(static_cast<double>(command->speed))), requested);
       motion_ = {requested < 0.0 ? "backup" : "forward", std::abs(requested)};
     }
     if ((!unchecked_ && actual_.size() < 3) || !std::isfinite(requested) || requested == 0.0 ||
       std::abs(requested) > (Rotation ? max_rotation_ : max_translation_) + 1e-6 ||
       !std::isfinite(speed_) || speed_ == 0.0 || rclcpp::Duration(command->time_allowance).seconds() <= 0.0)
-    {return stop(invalidInputCode());}
+    {
+      // Field runs (2026-12-15) rejected most translations here; log the inputs.
+      tf_detail_ = "invalid input: requested=" + std::to_string(requested) +
+        " limit=" + std::to_string(Rotation ? max_rotation_ : max_translation_) +
+        " speed=" + std::to_string(speed_) +
+        " time_allowance=" + std::to_string(rclcpp::Duration(command->time_allowance).seconds()) +
+        " footprint_points=" + std::to_string(actual_.size());
+      return stop(invalidInputCode());
+    }
     initialized_ = false;
     tf_detail_.clear();
     tf_timing_.reset();

@@ -1,28 +1,34 @@
-# 真机场地配置：与仿真 robots_*.yaml 一样按名称指定各阶段参与车辆。
-# pose = [x, y, z, roll, pitch, yaw]，米/弧度；运行前按现场摆放修改。
-# 这里是粗略初始位姿，不是真值。
-# 统一的场地坐标系（与 Task 2B 指令、LLM 看到的位置、仿真 robots_*.yaml 同轴）：
-#   原点 = 第一台建图车起点；+Y = 它的初始正前方（北）；+X = 它的右侧（东）；
-#   yaw 从 +X（东）逆时针计，朝北 = 1.5707963。第一台建图车必须写 [0, 0, 0, 0, 0, 1.5707963]。
-# 例：它右边 0.5 m、同朝向 → [0.5, 0.0, 0, 0, 0, 1.5707963]；
-#     它正后方 0.5 m、朝东 → [0.0, -0.5, 0, 0, 0, 0.0]。
+# 真机入口（Start-Physical-Mission / Start-Robot-Services / Update-Physical-Config 默认读取）。
+# 2026-12-18 决赛配置，按最终规则书与主办方坐标指南：
+#   - 官方 arena 坐标系：左下内角为原点，+X 沿底墙向右（东），+Y 向上（北），yaw 从 +X 逆时针。
+#   - 四台车都在场：Stage 1 robot1 探索；Stage 2A 只派 robot1+robot4 救援；robot2/robot3 定位后待命，Stage 3 由 LLM 启用。
+#   - 官方起点（全部朝 +X，同 config/competition_submission.yaml）：
+#       robot2=grumpy(R1) (0.4,0.4)  robot1=bashful(R2) (1.2,0.4)
+#       robot3=dopey(R3)  (0.4,1.2)  robot4=happy(R4)   (1.2,1.2)
+#   - 第一台建图车的官方起点决定 map->arena 对齐，车必须摆在地面标记上。
+# 任一台车无法上场时，从 robots 和各名单中同时删除它（导出仍列出四行，状态 pose_unavailable）。
+# 使用主办方坐标系：pose 写官方 arena 位姿（否则沿用旧约定：第一台建图车为原点、朝北）。
+arena_frame: organizer
 session: physical-fleet
 mapping_robots: [robot3]
 search_robots: [robot3]
-rescue_robots: [robot3, robot4]
-# 建图完成门槛：原始 /map 已知栅格面积（m²），按现场场地大小设定。
-min_known_area_m2: 5.0
+rescue_robots: [robot1, robot3, robot4]
+# 建图完成门槛：原始 /map 已知栅格面积（m²）。
+min_known_area_m2: 20.0
+# pose = [x, y, z, roll, pitch, yaw]（arena，米/弧度）= 官方 initial_poses.yaml。
 robots:
-  - {name: robot3, pose: [0.0, 0.0, 0.0, 0.0, 0.0, 1.5707963]}
-  - {name: robot4, pose: [0.5, 0.0, 0.0, 0.0, 0.0, 1.5707963]}
+  - {name: robot1, pose: [1.2, 0.4, 0.0, 0.0, 0.0, 0.0]}  # bashful R2
+  - {name: robot2, pose: [0.4, 0.4, 0.0, 0.0, 0.0, 0.0]}  # grumpy R1
+  - {name: robot3, pose: [0.4, 1.2, 0.0, 0.0, 0.0, 0.0]}  # dopey R3
+  - {name: robot4, pose: [1.2, 1.2, 0.0, 0.0, 0.0, 0.0]}  # happy R4
 
-# 相对本文件；只选择现场使用的标记，不提供目标位置。
-# 字典、尺寸、救援范围和停留要求继承该目录现有比赛目标配置。
+# 相对本文件；目录为官方 ArUco 目录（DICT_4X4_50，0.16 m，ID 1~15）。
 targets_file: ../../src/edgeai_mission/config/competition_targets.yaml
-# 本次实机：S5 = ArUco ID 8，C4 = ArUco ID 10（名称序号不是ID）。
-# DICT_4X4_50，外黑框边长0.16 m，继承上述官方目录。
-target_ids: [8, 10]
-# 按现场打印标牌：S5一车0.5 m，C4两车0.7 m，均停留10 s。
+# 规则书：最终目标配置可能在开赛时公布 -> 公布后改为实际布置的 ID。
+# 未公布时保留全部 15 个：搜索会持续到操作员结束 Stage 1（未布置的不会被检测到）。
+# 2026-12-18 现场照片：已布置 ID1=S1、ID2=C1、ID3=S2、ID4=S3、ID5=C2。
+target_ids: [1, 2, 3, 4, 5]
+# 官方：普通一车 0.5 m，协作两车 0.7 m，均停留 10 s。
 rescue_rules:
   # normal_offset_m：停车点距标牌的法向距离；须满足 normal_offset_m + position_tolerance_m <= target_radius_m。
   single:

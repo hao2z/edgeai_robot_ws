@@ -1,0 +1,4 @@
+target_id,marker_id,target_type,x,y,robots_required
+S1,1,normal,3.5,0.7,1
+S2,3,normal,1.0,4.6,1
+C1,2,cooperative,4.5,4.3,2

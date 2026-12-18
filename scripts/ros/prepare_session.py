@@ -32,6 +32,7 @@ def main():
     simulated = args.type == 'simulation'
     os.environ.update(EDGEAI_USE_SIM_TIME=str(simulated).lower(), EDGEAI_CONTROLLER=args.controller,
         EDGEAI_GLOBAL_PLANNER=args.planner, EDGEAI_MISSION_ROBOT_COUNT=str(len(scene['robots'])),
+        EDGEAI_ROBOT_NAMES=','.join(robot['name'] for robot in scene['robots']),
         EDGEAI_DEPLOYMENT_MODE='distributed')
     # Both types compose exactly the same Nav2 and task templates.
     subprocess.run([sys.executable, str(ROOT/'scripts/ros/prepare_navigation_runtime.py'),
@@ -49,6 +50,9 @@ def main():
     config['runtime_type'] = args.type
     config['scene_config'] = str(args.scene.resolve())
     config['fleet'] = seed['fleet']
+    config['arena_start_pose'] = seed['arena_start_pose']
+    if 'submission' in seed:
+        config['submission'] = seed['submission']
     if not simulated:
         config['mapping']['initial_pose_perturbation'] = dict(enabled=False)
     path = directory/'mission-runtime.json'

@@ -10,6 +10,7 @@ log/
 # Python generated files
 __pycache__/
 *.pyc
+.pytest_cache/
 
 # TF debugging outputs
 frames_*.gv
@@ -26,3 +27,9 @@ frames_*.pdf
 !/tests/results/README.md
 *.pid
 *.xauth
+
+# Organizer material that lists robot login passwords; keep it local only.
+/docs/competition/resources/2026-12-08/Robot_Deployment_Guide.*
+# Zip copies of organizer folders that are already kept unpacked.
+/docs/competition/*.zip
+/docs/competition/final-2026-12-15/*.zip

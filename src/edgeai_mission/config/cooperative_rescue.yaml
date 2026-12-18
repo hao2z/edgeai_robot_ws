@@ -14,8 +14,10 @@ alignment_step_m: 0.03  # 到位后一次小步前进上限；每步重新检查
 alignment_speed_mps: 0.03
 alignment_timeout_s: 60.0
 alignment_max_actions: 40  # 两机合计；耗尽交回任务树重选停车点。
-parking_radii_m: [0.45, 0.50, 0.55, 0.60]  # 两停车点距目标的候选距离；仍受radius_m-position_margin_m约束（0.7-0.15时0.60不生效）
+parking_radii_m: [0.35, 0.40, 0.45, 0.50, 0.55, 0.60]  # 两停车点距目标的候选距离；仍受radius_m-position_margin_m约束（0.7-0.15时0.60不生效）。0.35/0.40供墙角目标：只剩约40°扇形时两车须靠近才能并排（实测2026-12-15目标8）
 position_margin_m: 0.15  # 停车点距圆边界的余量；覆盖0.10m导航容差并保留净余量（0.10会让0.60m停车点+容差正好压线）
 min_separation_m: 0.20  # 两停车点间的最小距离；还需通过完整车身分离检查
+preferred_separation_m: 0.60  # 优先选两停车点间距不小于此值的组合，避免先到的车挡住同伴进场（墙角目标）
+failed_slot_exclusion_m: 0.25  # 某车在停车点失败后，排除该点此半径内的候选，避免在几乎同一位置反复重试
 parked_peer_clearance_m: 0.02  # 协作停车车身之间的最小净空，用于停车点几何筛选
 execution_timeout_s: 600.0  # 单次协作目标任务的ROS时间预算

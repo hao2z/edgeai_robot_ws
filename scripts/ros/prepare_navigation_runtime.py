@@ -85,9 +85,16 @@ bt['plugin_lib_names']=list(dict.fromkeys(bt.get('plugin_lib_names',[])+['edgeai
 bt['default_nav_to_pose_bt_xml'] = str((source.parent/'behavior_trees/navigate_with_recovery.xml').resolve())
 default_count='2' if os.environ.get('EDGEAI_COOPERATIVE_RESCUE')=='true' else '1'
 count=int(os.environ.get('EDGEAI_MISSION_ROBOT_COUNT',default_count))
+# Physical fleets need not be consecutive (e.g. robot1+robot4); robot1..N would
+# subscribe peer layers and peer yield to a robot that does not exist.
+fleet=tuple(filter(None,os.environ.get('EDGEAI_ROBOT_NAMES','').split(','))) or tuple(f'robot{i+1}' for i in range(count))
+# Any combination is valid (e.g. robot3+robot4). The file is a robot1-namespaced
+# template; each fleet robot regenerates its own peer layers from it.
+if not fleet or len(set(fleet))!=len(fleet):
+    raise SystemExit('EDGEAI_ROBOT_NAMES must list unique robots: '+','.join(fleet))
 from fleet_config import configure_peer_costmaps, namespaced_config
 peer=yaml.safe_load((source.parent/'peer_costmap.yaml').read_text())
-configure_peer_costmaps(config,'robot1',peer,tuple(f'robot{i+1}' for i in range(count)))
+configure_peer_costmaps(config,'robot1',peer,fleet)
 config=namespaced_config(config,'robot1')
 from edgeai_runtime.clock_config import use_sim_time, configure_time
 simulated=use_sim_time()

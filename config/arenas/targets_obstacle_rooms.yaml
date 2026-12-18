@@ -27,4 +27,4 @@ targets:
   - {id: 3, name: S2, type: single, pose: [3.108, 1.85, 0.35, 0, 0, 3.14159265359]}
   - {id: 4, name: S3, type: single, pose: [-2.82, -3.188, 0.35, 0, 0, 1.57079632679]}
   - {id: 2, name: C1, type: cooperative, pose: [0.05, 3.188, 0.35, 0, 0, -1.57079632679]}
-  - {id: 6, name: C2, type: cooperative, pose: [2.65, -3.188, 0.35, 0, 0, 1.57079632679]}
+  - {id: 5, name: C2, type: cooperative, pose: [2.65, -3.188, 0.35, 0, 0, 1.57079632679]}

@@ -1,0 +1,402 @@
+
+Final Competition Rulebook
+Competition overview
+The final competition consists of three consecutive stages. Each team uses four mobile robots and a designated Edge Node. Environmental information, robot poses and task records are retained between stages, subject to organizer-approved recovery. Evaluation is based on achievement levels and verified task results, not a 100-point scoring system.
+Stage
+Time limit (excludes transitions)
+Evaluation items
+1 — Exploration, mapping and target localization
+6 min
+3
+2 — Edge-based multi-robot rescue
+8 min
+2
+3 — LLM-based dynamic rescue
+8 min
+2
+Total
+22 min
+7
+The stage time limits exclude initial system preparation, data submission, organizer-approved recovery and stage transitions. Dedicated transition intervals will be provided to freeze and submit results, verify the next-stage inputs and perform authorized recovery. The organizers will apply consistent target configurations, instruction requirements and evaluation conditions across teams. Detailed technical specifications and evaluation procedures will be communicated before the competition.
+Stage transitions and recovery — At the end of each stage, evaluation data shall be frozen before any recovery information is supplied. Teams may request an organizer-provided reference map, missing target information or necessary localization/communication recovery after Stage 1. Stage 2 results and historical rescue records shall likewise be frozen before Stage 3 preparation. Recovery does not retroactively improve the previous stage’s evaluation; the organizers will document the intervention and apply consistent conditions across teams.
+Evaluation and final ranking
+Judges use four achievement levels: L0 (Not Achieved), L1 (Partially Achieved), L2 (Mostly Achieved), and L3 (Fully Achieved). The same criteria apply to every team. For count-based criteria, L0 means none, L1 means some but no more than half, L2 means more than half but not all, and L3 means all. Where a criterion is not applicable to the official task configuration, it is excluded for all teams.
+Judges record objective results and total effective time for each stage on the on-site evaluation sheet. Time is measured from the official start to termination, excluding organizer-approved pauses and stage transitions. Team implementation failures do not normally stop the clock; organizer infrastructure or hardware failures may justify an approved pause. Time is not a separate level or score and is compared for similar achievement.
+Autonomy, Edge Node integration and safety remain mandatory technical requirements, not separate graded items. Unauthorized intervention, failures, safety stops and recovery are recorded. Judges use physical observations and frozen team submissions; detailed assessment may be completed after the run. Teams must submit the required files at the end of each stage, even when tasks are incomplete. Empty or incomplete results must honestly reflect the actual run; recovery data must be kept separate.
+
+Stage 1 — Autonomous Environment Exploration, Mapping and Target Localization
+1. Task overview
+Teams shall autonomously explore an unknown environment, construct an occupancy grid map, detect and localize rescue targets, and integrate the collected information into the designated edge computing node (Edge Node). The information obtained during Stage 1 shall support multi-robot task planning and rescue operations in Stage 2.
+2. Arena and initial conditions
+The competition will take place in an indoor arena approximately 3 m to 4 m across, with the final measured dimensions to be confirmed by the organizers before the competition. The arena contains static walls, obstacles and rescue targets. Each team will have four mobile robots and access to a designated Edge Node.
+2.1 Information provided before the competition
+Arena dimensions, global coordinate system, and initial robot positions and orientations.
+Rescue target types; ArUco marker specifications and target ID mapping. The final target configuration will be determined by the organizers and may be announced at the start of the competition.
+Detailed data submission specifications and evaluation procedures.
+2.2 Unknown environmental information
+The internal wall and obstacle configuration, rescue target positions and occupancy grid map will not be provided before Stage 1. Teams shall not conduct preliminary mapping or collect information about the final arena layout before their official run. The arena layout and initial rescue targets shall remain unchanged throughout Stages 1 and 2.
+3. Robot deployment
+Each team may select one or two of the four robots for autonomous exploration. The remaining robots shall stay at their designated starting positions, maintain communication with the Edge Node and remain available for subsequent tasks.
+All robot poses and target positions shall be expressible in the organizer-defined common global coordinate system. The organizers will provide initial robot positions and orientations; teams shall integrate this information into their own mapping and localization systems without a prescribed SLAM or navigation algorithm. All four robots shall be able to localize within the shared map before beginning Stage 2, subject to the recovery provisions in Section 9.
+4. Technical requirements
+4.1 Autonomous exploration and mapping
+The exploration robots shall autonomously construct a two-dimensional occupancy grid map distinguishing free, occupied and unknown space. Teams may freely select their exploration, localization and mapping algorithms. If two robots are used, the collected information shall ultimately be integrated into one unified global map suitable for subsequent autonomous navigation.
+4.2 Rescue target detection and localization
+The arena will contain rescue targets of the following types. The number and combination will be determined by the organizers for the final competition.
+Category
+Type
+Robots required
+Normal
+Normal Rescue
+1
+Cooperative
+Cooperative Rescue
+2
+
+Each target will be identified by a unique ArUco marker. The marker dictionary, IDs, dimensions, orientation and mounting configuration will be provided before the competition.
+The robots shall detect the targets, identify their IDs and estimate their positions in the global coordinate system. The target position is defined as the horizontal projection of the marker center onto the arena floor. The system shall maintain one final estimated position per detected target, even if it is observed multiple times or by multiple robots.
+For each detected target, the system shall obtain its target ID, marker ID, target type, estimated position (x, y), and the number of robots required for rescue. Physical rescue operations are not required during Stage 1.
+4.3 Edge Node integration
+By the end of Stage 1, the following information shall be available to software running on the designated Edge Node:
+A unified global occupancy grid map.
+Detected rescue targets, their types and estimated global positions.
+Current positions, orientations and operational status of all four robots.
+The information shall be used for subsequent rescue planning. Teams may freely distribute mapping, image processing, target detection, localization and map fusion between the robots and the Edge Node. GPU acceleration is optional during Stage 1. External cloud computing services are not permitted.
+5. Autonomous operation and human intervention
+Teams may initialize software, start and stop exploration, monitor system outputs, trigger automatic data export and perform emergency stops. During task execution, manual teleoperation, manual navigation goals or waypoints, human-supplied environmental information, and manual modification of maps, target estimates or robot localization are prohibited. Visualization tools may be used for monitoring only. Safety interventions shall always be permitted and recorded.
+6. Competition procedure
+Step 1 — System initialization
+Place all four robots at their designated initial positions and initialize robot software, Edge Node applications and communication interfaces. Acquisition of unknown arena information before the official start signal is prohibited.
+Step 2 — Autonomous exploration
+On the official start signal, the selected robots shall autonomously explore, map and detect targets. Environmental information shall be communicated to the Edge Node during or upon completion of exploration.
+Step 3 — Completion of exploration
+The maximum duration of Stage 1 is 6 minutes. The stage ends when the team declares completion or the time limit is reached, whichever occurs first. Full map coverage and detection of every target are not prerequisites for ending Stage 1.
+At termination, exploration robots shall stop and remain at their current positions. They are not required to return to the starting area.
+Step 4 — Data submission and verification
+Freeze the evaluation data at the end of Stage 1 and export the required results from the Edge Node. The organizers will verify and evaluate the submitted results according to Section 8.
+Step 5 — Transition to Stage 2
+All four robots shall remain stationary at their Stage 1 ending positions until Stage 2 begins. Teams shall first submit and freeze Stage 1 results. During the designated transition interval they may inspect the retained map, target information and robot states and request an organizer-approved reference map, missing target data or localization/communication recovery. Recovery data may be used for Stage 2 but shall not replace or improve the frozen Stage 1 submission. Unauthorized manual modifications remain prohibited.
+7. Data submission
+Each team must submit an automatically generated snapshot of its Edge Node results at the end of Stage 1. The required package contains the map, detected target information and robot states:
+File
+Content
+map.pgm
+Global occupancy grid map
+map.yaml
+Map metadata
+targets.csv
+Detected target information
+robots.csv
+Robot poses and operational status
+
+Map metadata shall describe resolution, origin and occupancy interpretation. Target data shall include target ID, marker ID, type and position; robot data shall include robot ID, position, orientation and status for all four robots. Positions shall be expressed in meters and orientations in radians. All coordinates shall refer to the organizer-defined global frame or include the required transformation.
+Teams may manually trigger export and transfer, but shall not manually edit the results or conduct additional exploration or post-processing to improve the frozen evaluation data. Detailed file schemas, coordinate conventions and submission mechanisms will be provided before the competition.
+8. Evaluation criteria
+Stage 1 is evaluated manually using three achievement-level criteria and the total effective stage time. Judges compare the submitted map with the actual arena layout and inspect the submitted target estimates against measured reference positions.
+Criterion
+Level
+Evaluation basis
+Map quality
+L0–L3
+Completeness, geometry, walls and obstacles
+Target detection
+L0–L3
+Correctly detected unique targets / required targets
+Target localization accuracy
+L0–L3
+Targets localized within the common tolerance / required targets
+
+8.1 Map quality
+L0: no usable map. L1: incomplete map or major errors. L2: largely complete map with reasonable geometry. L3: complete, clear map consistent with the arena layout. Judges compare maps visually at a common scale and orientation; pixel-level scoring is not required.
+8.2 Target detection and localization
+Record the number of correctly identified unique targets and the total required. Duplicates and invalid IDs do not count. Normal and Cooperative targets are treated equally. For localization, record how many required targets have correct IDs and positions within the organizer-defined common tolerance; missing or invalid estimates do not count. Judges may inspect position errors in meters. The tolerance shall be communicated before competition. Apply the common count-based levels in the overview.
+8.3 Technical compliance
+The organizers verify that the map, target estimates and all four robot states are available to Edge Node software for subsequent planning. Autonomous operation and Edge Node integration are mandatory, not separately graded. Issues and interventions are recorded.
+8.4 Evaluation procedure
+Reference arena layout and actual target locations remain confidential until the relevant runs conclude. Judges record the total effective stage time and approved pauses. The frozen map and target files are mandatory evidence; a reference occupancy grid is not required for evaluation.
+9. Incomplete tasks and recovery procedures
+Incomplete exploration, mapping or target detection shall not automatically prevent participation in Stage 2. After Stage 1 evaluation data have been frozen and submitted, teams may request organizer-approved recovery during the transition interval. The available recovery measures include the following:
+Situation
+Possible recovery
+Incomplete but usable map
+Continue with the generated map
+Missing or unusable map
+Provide a reference map
+Undetected targets
+Provide missing target information
+Unusable target estimates
+Provide corrected target positions
+Localization failure
+Approved localization recovery
+Communication failure
+Approved communication recovery
+
+Reference maps, missing targets and other information supplied during recovery may be used in later stages but shall not improve Stage 1 evaluation or alter the frozen Stage 1 submission. All recovery operations shall be recorded. Failures attributable to organizer-provided infrastructure or hardware will be assessed separately from failures of the team’s implementation.
+10. Safety requirements
+Robots shall operate at speeds appropriate for the arena, obstacles and other robots. Teams shall ensure that robots can be stopped safely. Intentional collisions with robots, rescue targets or arena structures are prohibited. Organizers may stop a robot or terminate an operation if unsafe behavior is observed. Emergency stops shall always be permitted. Detailed speed limits and collision-handling rules will be provided before the competition.
+11. Stage 1 at a glance
+Parameter
+Specification
+Arena
+Approximately 3–4 m across; exact dimensions to be confirmed
+Robots
+4 total; 1–2 for exploration
+Time limit
+6 minutes
+Initial targets
+Normal and Cooperative; number determined by organizers
+Environment
+Unknown internal layout; known initial poses
+Required outputs
+Unified map, target estimates, robot poses/status
+Edge Node
+Mandatory information integration
+Manual navigation
+Not permitted
+End position
+Stop in place; no return required
+Evaluation
+Map quality, target detection, target localization accuracy
+
+Detailed marker specifications and remaining technical and evaluation parameters will be communicated separately before the final competition.
+
+Stage 2 — Edge-Based Multi-Robot Rescue
+1. Task overview
+Teams shall use the environmental information obtained in Stage 1 to perform autonomous multi-robot rescue operations. The designated Edge Node shall conduct high-level mission planning, task allocation and coordination. All four robots shall be available for autonomous navigation and rescue.
+2. Initial conditions
+The arena layout and initial rescue target locations remain unchanged from Stage 1.
+The map, target estimates and robot states from Stage 1 shall be retained, subject to organizer-approved recovery.
+Exploration robots remain at their final Stage 1 positions; other robots remain at their designated starting positions, except for any organizer-approved recovery. All robots retain valid current positions for Stage 2 planning.
+All initial rescue tasks are pending. Manual repositioning or modification of collected information is prohibited unless authorized under recovery procedures.
+3. Rescue target configuration
+The number, distribution and combination of rescue targets will be determined by the organizers. Teams shall support varying numbers and combinations of Normal and Cooperative Rescue tasks. The same configuration and time limit shall apply to all teams under normal competition conditions.
+Target type
+Robots required
+Normal Rescue
+1
+Cooperative Rescue
+2
+Teams may determine robot-to-target assignments, execution order and parallelism automatically. Robot reuse and automatic task reassignment are permitted. All four robots shall be available; simultaneous motion of all four robots is not mandatory.
+4. Technical requirements
+4.1 Edge-based planning and allocation
+The Edge Node shall automatically generate a rescue plan using the shared occupancy grid map, target types and positions, current robot poses and availability, and task requirements. It shall assign robots, transmit task commands, monitor execution and maintain task status. Automatic plan updates are permitted; no specific planning algorithm is prescribed.
+4.2 Autonomous navigation
+Robots shall autonomously localize, plan paths, avoid obstacles and navigate from their current positions to assigned rescue regions. Navigation goals shall lie in accessible space near a target, rather than necessarily at the marker itself. Localization, path planning, obstacle avoidance and low-level control may be implemented on the robots or Edge Node. Automatic map and target-estimate updates are permitted, but shall not change the frozen Stage 1 evaluation data.
+4.3 Normal Rescue
+A Normal Rescue is successful when one robot remains stationary within 0.5 m of the target for at least 10 consecutive seconds. If the robot moves or leaves the rescue region before the required period is complete, the holding time shall restart.
+4.4 Cooperative Rescue
+A Cooperative Rescue is successful when two distinct robots are simultaneously within 0.7 m of the same target and remain stationary for at least 10 consecutive seconds. The robots may arrive at different times, but their stationary holding periods must overlap for at least 10 seconds. If either robot moves or leaves the rescue region before completion, the cooperative holding time shall restart.
+Distances refer to the horizontal distance between the robot base center and the target reference position (the marker center projected onto the floor). Detailed measurement procedures and stationary tolerances will be provided before the competition.
+4.5 Coordination and status management
+Teams may execute rescue tasks sequentially, in parallel, or in combination. Waiting and yielding to avoid conflicts are permitted. The Edge Node shall maintain robot availability and task progress (pending, ongoing and completed). After successful rescue, the target shall remain recorded as rescued even if the robots leave the region. Participating robots shall stop safely and become available for further automatic assignments. At the end of the stage, all robots shall remain available for Stage 3 where possible.
+5. Edge Node requirements
+High-level mission planning, task allocation, communication of task commands, and monitoring of robot and task states shall be implemented on the designated Edge Node. Teams may freely distribute other computational functions. GPU acceleration is optional during Stage 2. External cloud computing services are not permitted.
+6. Autonomous operation
+Teams may initialize software, issue a start command, monitor execution, terminate the stage, trigger automatic data export and perform emergency stops. Manual robot control, navigation goals, robot assignments, mission-plan edits, localization or target corrections, and manual declaration of task completion are prohibited during execution. Safety interventions shall always be permitted and recorded.
+7. Competition procedure
+Step 1 — Preparation
+Verify that the Edge Node has access to the retained map, target information and robot states. Complete any authorized recovery before the official start signal. All robots shall remain stationary while waiting.
+Step 2 — Planning and execution
+On the official start signal, the Edge Node shall generate or activate the automatic rescue plan and issue task commands. Robots shall navigate and carry out Normal and Cooperative Rescue operations while the Edge Node monitors progress.
+Step 3 — Completion
+The maximum duration is 8 minutes. Stage 2 ends when all required rescue tasks are completed, the team declares termination, the time limit is reached, or the organizers terminate the stage for safety. Robots shall stop safely in their current positions; return to starting positions is not required.
+Step 4 — Submission and transition
+Freeze the evaluation data at the end of Stage 2. Export the mission execution results and retain the map, robot states, task assignments and rescue status for Stage 3. No manual changes to the frozen results are permitted.
+8. Data submission
+Each team must submit the automatically generated action and mission execution results from its Edge Node, including task assignments, rescue outcomes and final robot states. The required package is:
+File
+Content
+task_allocation.csv
+Robot-to-target assignments and assignment times, including updates
+rescue_results.csv
+Target IDs, involved robots, completion status and completion times
+robots.csv
+Final robot IDs, estimated poses and operational status
+Times shall be measured in seconds relative to the official start of Stage 2. Positions shall be in meters and orientations in radians, in the common global frame. All four robots shall be included. Teams may manually trigger export and transfer but may not edit the data. Detailed file schemas and submission procedures will be provided before the competition.
+The organizers may inspect Edge Node applications and logs to verify autonomous operation. Physical rescue completion confirmed by the organizers takes precedence over results reported by the team.
+9. Evaluation criteria
+Stage 2 is evaluated manually by rescue category: Normal Rescue and Cooperative Rescue. Judges record the verified successful and required counts for each category, the corresponding achievement levels, and the total effective stage time.
+Criterion
+Level
+Evaluation basis
+Normal Rescue
+L0–L3
+Successful / required Normal Rescue targets
+Cooperative Rescue
+L0–L3
+Successful / required Cooperative Rescue targets
+9.1 Rescue completion
+Only a rescue satisfying all conditions in Section 4 counts as successful. Each target counts at most once. Apply the common count-based levels in the overview separately to each rescue category. The organizers’ verified physical outcomes take precedence over team-reported results.
+9.2 Time and technical compliance
+Judges record total effective Stage 2 time and approved pauses. No per-robot or per-target timing is required on the on-site evaluation sheet; submitted action logs remain required for verification and traceability. Autonomous planning, allocation, coordination and Edge Node integration remain mandatory, not separate graded items. Record any issues or interventions.
+10. Incomplete tasks and recovery
+Incomplete rescue tasks shall not automatically prevent participation in Stage 3. Stage 2 results must be frozen and submitted before transition and before any organizer-approved recovery. Recovery may prepare the map, localization, communication or robot operational state for Stage 3 but shall not alter Stage 2 completion records or evaluation. Robots normally remain at their Stage 2 ending positions. All recovery operations shall be documented and applied consistently.
+11. Safety requirements
+The general safety requirements in Stage 1 apply. Robots shall avoid collisions with arena structures, targets and other robots. Teams shall ensure robots can be stopped safely. The organizers may stop individual robots or terminate the mission for unsafe behavior. Emergency stops are always permitted. Detailed speed limits and collision-handling rules will be provided before the competition.
+12. Stage 2 at a glance
+Parameter
+Specification
+Available robots
+4
+Rescue targets
+Normal and Cooperative; number determined by organizers
+Time limit
+8 minutes
+Initial information
+Retained from Stage 1
+Mission planning and allocation
+Automatic, on the Edge Node
+Robot navigation
+Autonomous
+Normal Rescue
+1 robot, within 0.5 m
+Cooperative Rescue
+2 robots, each within 0.7 m
+Holding time
+10 consecutive seconds; simultaneous for Cooperative Rescue
+Robot reuse / reassignment
+Permitted automatically
+Manual navigation
+Not permitted
+End position
+Stop in place; no return required
+Required outputs
+Task allocation, rescue results and robot states
+Evaluation
+Normal Rescue and Cooperative Rescue completion
+Detailed measurement procedures and data submission specifications will be communicated before the final competition.
+
+Stage 3 — LLM-Based Dynamic Rescue
+1. Task overview
+Teams shall integrate a large language model (LLM) into the multi-robot rescue system to enable natural-language instruction understanding, dynamic mission planning, task reallocation and autonomous rescue execution. The system shall interpret instructions provided by the organizers and update the rescue mission using the available environmental information, robot states and existing rescue task records. Stage 3 builds upon the capabilities demonstrated during Stages 1 and 2.
+2. Initial conditions
+Stage 3 begins after a separate submission and preparation interval following Stage 2. The environment map, target information, robot poses, operational states and existing rescue task records shall be retained, subject to organizer-approved recovery. Stage 2 task records shall remain historical records rather than being reset or overwritten.
+Robots shall remain at their final positions from Stage 2, unless organizer-approved recovery is necessary.
+The designated Edge Node shall have access to the retained information and shall host the LLM and associated mission planning software.
+Manual repositioning or modification of existing environmental information and task records is not permitted unless authorized by the organizers.
+3. Task configuration
+The organizers will issue English natural-language tasks, potentially as separate instructions, a composite instruction, or an instruction updated while robots are operating. Instructions may request new rescue tasks, assistance at a designated target, reassignment, modified robot availability, task priorities, waypoint or sequencing constraints, or spatially specified targets. These are illustrative possibilities, not an exhaustive task list.
+Task category
+Description
+Rescue Task Reallocation
+Modification of existing rescue requirements or reassignment of robots
+New Rescue Task Assignment
+Creation and execution of newly introduced rescue tasks
+The exact number, sequence, combination and wording of instructions will be determined by the organizers and will not be disclosed before official competition runs. Stage 3 tasks shall be designed to remain as independent as practicable of which rescue targets a team completed in Stage 2.
+4. Technical requirements
+4.1 Natural-language instruction understanding
+The system shall use an LLM to interpret the original English instructions. Instructions may specify target identities or locations, rescue types, required numbers of robots, robot identities, availability constraints, modifications to existing requirements, task order or other task-related constraints. Relevant information shall be automatically made available to the mission planner. No particular internal representation or LLM output format is required.
+4.2 Rescue Task Reallocation
+Instructions may request assistance at a designated target, increase the number of robots required, reassign a robot, or select available robots to satisfy updated requirements. Unless the instruction specifies otherwise, the system shall select suitable available robots automatically using their current states and the map, then autonomously execute the assigned task.
+Illustrative example: “A new cooperative rescue is required at target C1. Select two available robots and perform the rescue.”
+Previously completed Stage 2 rescue tasks remain recorded as completed. Every newly requested Stage 3 rescue operation, including one at a previously rescued target, shall receive a separate Stage 3 task identifier and shall be evaluated independently. A Stage 2 completed flag or previous holding period cannot by itself satisfy a new Stage 3 operation.
+4.3 New Rescue Task Assignment
+The organizers may introduce new rescue tasks by specifying target locations, rescue types, required robot numbers or assignment constraints. Locations may be expressed in global coordinates or relative to previously identified targets. New targets may be virtual and need not correspond to physical ArUco markers.
+Illustrative examples: “A new victim has been reported at a designated global position; send an available robot to rescue the victim.” “Complete a rescue at target S1 after passing through the specified waypoint.” The coordinates and waypoints used in official instructions will be feasible and consistent with the final arena.
+The system shall automatically interpret the requirements, determine the global target position, create the task, allocate appropriate robots, communicate instructions and monitor task progress. Organizers will select feasible virtual target positions.
+4.4 Dynamic mission planning and task allocation
+The system shall update its plan using the environment map, existing and newly introduced targets, current robot positions and availability, existing assignments and updated constraints. Robot selection and allocation shall be automatic. The LLM may perform high-level planning directly or be combined with conventional planning and optimization algorithms.
+4.5 Autonomous rescue execution
+Robots shall autonomously navigate to the assigned rescue regions and perform the requested operations. Unless otherwise specified, the rescue success conditions of Stage 2 apply.
+Rescue type
+Robots required
+Distance
+Holding time
+Normal Rescue
+1
+≤ 0.5 m
+10 consecutive seconds
+Cooperative Rescue
+2
+≤ 0.7 m
+10 consecutive seconds simultaneously
+Robots must remain stationary during the required holding period. For tasks involving additional robots, updated requirements or mandatory waypoints, the organizers will specify the corresponding success conditions before the official run. For virtual targets, the distance shall be measured relative to the designated target position. A newly issued Stage 3 rescue at an existing target requires a new qualifying holding period after that instruction takes effect, even when a robot already occupies the rescue region.
+5. LLM and Edge Node requirements
+5.1 LLM deployment
+LLM inference shall be performed on the designated Edge Node. External cloud-based LLM services and external AI inference APIs are prohibited. Locally deployed open-source or open-weight models may be used, subject to organizer restrictions. Model quantization and inference optimization are permitted. Permitted models, computing resources and deployment requirements will be provided before the competition.
+5.2 System integration
+The LLM output shall be automatically used by mission planning and task allocation software. Generating a natural-language response without integrating it into robot execution is insufficient. The LLM need not generate low-level commands or trajectories; conventional algorithms may perform localization, path planning, obstacle avoidance, task allocation and motion control.
+5.3 Instruction interface
+Teams may use terminal, graphical or web-based interfaces. English text input shall be supported; voice recognition is not required. Prompt templates, few-shot examples, structured outputs, function calling and automatic output validation are permitted. Hard-coded responses tailored to specific competition instructions or bypassing the LLM are prohibited.
+6. Autonomous operation and human intervention
+Teams may initialize software, enter the original organizer-provided instruction without modification, monitor system outputs, trigger automatic data export and perform emergency stops. Manual interpretation or conversion into structured commands, manual correction of LLM outputs, manual robot allocation, manual target coordinate calculation or entry, manual navigation goals and teleoperation are prohibited. Automatic validation, error handling, model retries and replanning are permitted. Safety interventions shall always be permitted and recorded.
+7. Competition procedure
+Step 1 — Preparation
+Verify that the LLM and mission planner are operational on the Edge Node. Retain the map, target information, robot states and full Stage 2 rescue history. Complete any authorized recovery during the separate transition interval, without altering frozen Stage 2 evaluation or task records. Newly requested Stage 3 operations shall use separate task identifiers.
+Step 2 — Instruction delivery
+The organizers provide the first natural-language instruction at the official start signal. The instruction shall be entered without manual modification.
+Step 3 — Instruction understanding and mission update
+The LLM interprets the instruction; the system automatically generates or updates the rescue plan and robot assignments.
+Step 4 — Autonomous execution
+Robots execute the updated tasks and the Edge Node monitors progress. The organizers may issue additional instructions, including modifications to ongoing tasks or new rescue requirements.
+Step 5 — Completion
+The maximum duration is 8 minutes. Stage 3 ends when all required tasks have been completed and the organizers declare completion, the team declares termination, the time limit is reached, or the organizers terminate operations for safety. All robots shall stop safely at their current positions.
+Step 6 — Data submission
+Freeze the evaluation data at stage termination and export the instruction processing and mission execution results.
+8. Data submission
+Each team must submit automatically generated evidence from its Edge Node showing the original natural-language instructions, the actual LLM interpretation outputs, and the resulting mission updates and execution outcomes. The required package is:
+File
+Content
+instructions.json
+Original natural-language instructions
+llm_outputs.json
+Actual LLM-generated instruction interpretation results
+task_updates.json
+New or modified tasks and robot assignments
+rescue_results.csv
+Rescue results and completion times
+robots.csv
+Final robot poses and operational status
+Relevant timestamps shall be recorded relative to the official start of Stage 3. Internal model reasoning is not required. Manual modification of submitted results is prohibited. Detailed file formats and submission procedures will be provided before the competition.
+9. Evaluation criteria
+Stage 3 is evaluated manually on two criteria: natural-language instruction understanding and physical task execution. Judges use the actual LLM outputs, mission records and observed execution, and record total effective stage time.
+Criterion
+Level
+Evaluation basis
+Instruction understanding
+L0–L3
+Correct interpretation of actions, targets and constraints
+Task execution
+L0–L3
+Verified completion of the requested actions and constraints
+9.1 Instruction understanding
+L0: no correct interpretation. L1: some requirements correctly interpreted, but major omissions or errors remain. L2: the main requirements are correctly interpreted, with some omissions or errors. L3: all requirements and constraints correctly interpreted. Judges examine the original instructions and actual LLM-generated outputs, not a manually prepared explanation. Correct understanding can be recognized even when physical execution fails.
+9.2 Task execution
+L0: no valid task execution. L1: some requested actions or requirements completed. L2: most completed, with some omissions. L3: all requested actions and constraints satisfied. Judges use the common task-specific requirements and verified physical outcomes. Newly issued Stage 3 tasks are evaluated independently of Stage 2 completion; historical rescue flags do not count. Any dynamic update is assessed as part of understanding and execution, not as a separate criterion.
+9.3 Time and technical compliance
+Record the total effective Stage 3 time and approved pauses. On-edge LLM inference, automatic integration into mission planning and autonomous execution remain mandatory, not separately graded. Record issues and interventions. The organizers define equivalent task-specific verification conditions for all teams.
+10. Incomplete tasks and safety requirements
+Incomplete tasks from previous stages shall not automatically prevent participation in Stage 3. Organizer-approved recovery may take place during the transition interval after the preceding stage’s results have been frozen and submitted. Recovery does not change previous evaluations or historical task-completion records. Stage 3 rescue operations are independently created and evaluated. Infrastructure and organizer-provided hardware failures will be assessed separately from team implementation failures.
+The general safety requirements of Stages 1 and 2 apply. Teams shall ensure that natural-language instructions are translated into feasible and safe tasks and prevent assignments inconsistent with robot resources or known environment constraints. The organizers may stop individual robots or terminate unsafe operations. Emergency stops shall always be permitted.
+11. Stage 3 at a glance
+Parameter
+Specification
+Available robots
+4
+Task categories
+Flexible rescue reallocation, new task assignment and mission constraints
+Number of tasks and instructions
+Approximately 1–2 tasks; instructions may be separate, composite or dynamically updated
+Time limit
+8 minutes
+Initial information
+Retained from Stages 1 and 2
+Instruction language and input
+English; text-based
+LLM deployment
+Designated Edge Node
+External cloud inference
+Not permitted
+Mission planning and robot allocation
+Automatic
+Robot navigation
+Autonomous
+Virtual rescue targets
+Permitted
+Manual instruction interpretation or robot control
+Not permitted
+Result submission
+Instructions, LLM outputs, task updates, rescue results and robot states
+Evaluation
+Instruction understanding and task execution
+Permitted LLM models, detailed instruction requirements, safety and data submission specifications will be communicated before the final competition.

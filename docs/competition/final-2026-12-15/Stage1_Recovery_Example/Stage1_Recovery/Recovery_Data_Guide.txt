@@ -1,0 +1,66 @@
+
+Stage 1 Recovery Data Guide
+Student version | 16 December 2026
+1. Purpose and authorization
+If Stage 1 does not produce a sufficiently usable map or target information, the organizer may authorize reference recovery data for Stage 2. Recovery does not change the frozen Stage 1 submission or evaluation.
+2. Provided files
+File
+Description
+map.pgm
+Reference occupancy map
+map.yaml
+ROS 2 Nav2 map_server-compatible metadata
+targets.csv
+Provided target identities, positions and requirements
+Official data will be provided only upon authorization, on the Edge Container at /root/competition_recovery/TeamN/stage_2/, where TeamN is the assigned folder label.
+3. Map and coordinate conventions
+Arena: 5.4 × 5.4 m; image: 270 × 270 pixels; resolution: 0.02 m/pixel; origin: [0.0, 0.0, 0.0]; mode: trinary. Pixel 0 is occupied and pixel 254 is free. The global arena frame follows the previously supplied coordinate guide: +X along the bottom wall, +Y along the left wall, origin at the lower-left inner corner. Positions are in meters; yaw is in radians, positive counterclockwise. Image rows run from top to bottom; arena Y increases upward.
+4. Target CSV format
+Field
+Meaning
+target_id
+Unique target identifier
+marker_id
+ArUco marker ID
+target_type
+normal or cooperative
+x, y
+Physical target center in arena coordinates (m)
+robots_required
+Required number of robots
+Target centers are occupied because the physical target bases are included in the map. Generate collision-free rescue poses near the target rather than using its center as a navigation goal. Follow the rulebook for rescue distance and stationary-time requirements.
+
+5. Robot repositioning and localization
+For authorized Stage 1 recovery, all four robots will be physically returned to their designated initial positions and orientations under organizer supervision. Confirm the actual poses before reinitializing localization using the previously supplied initial_poses.yaml.
+Robot ID
+x (m)
+y (m)
+Yaw (rad)
+R1_grumpy
+0.4
+0.4
+0.0
+R2_bashful
+1.2
+0.4
+0.0
+R3_dopey
+0.4
+1.2
+0.0
+R4_happy_wheels
+1.2
+1.2
+0.0
+All robots face +X. The pose reference is the drive-wheel axle midpoint projected onto the floor. Teams must establish consistent global localization and any required map-to-odom transforms. Do not apply initial offsets twice. This physical reset is an exception for authorized Stage 1 recovery, not a normal stage transition.
+6. Recovery procedure
+Stop all robots and freeze and submit the actual Stage 1 results.
+Obtain recovery authorization from the organizer.
+Physically reposition the robots under organizer supervision.
+Load the provided reference map and target information.
+Reinitialize and verify localization; prepare the Stage 2 system.
+Wait for the official Stage 2 start signal before autonomous execution.
+Do not overwrite previously submitted Stage 1 files. Normal stage transitions retain current physical poses and task records.
+7. Example data for software testing
+The separate example ZIP contains the same three data-file formats and an optional map_preview.png for visualization. Its layout and target configuration differ from the official arena. Keep map.pgm and map.yaml together when loading the map. Test map loading, CSV parsing, pose initialization, coordinate transformations, rescue-goal generation, task allocation and switching from exploration to recovery data. Do not hard-code target counts, marker IDs or positions.
+No additional physical robot testing session is planned. In case of conflict, follow the latest official rulebook and organizer-approved recovery instructions.

@@ -31,7 +31,7 @@ $digest = & wsl -d $Distro --exec python3 "$root/scripts/deployment/archive_proj
 if ($LASTEXITCODE -ne 0) { throw 'Source archive failed.' }
 $digest = ($digest | Select-Object -Last 1).Trim()
 if ($digest -notmatch '^[a-f0-9]{64}$') { throw 'Invalid source digest.' }
-$remote = '/home/ypfree/edgeai-coordinator'
+$remote = '~/edgeai-coordinator'  # The R1 login shell (and scp) expands ~ to the SSH user's home.
 $statusText = Invoke-Retry { & ssh @options r1 "python3 $remote/scripts/coordinator_ctl.py status" }
 if ($LASTEXITCODE -ne 0) { throw 'R1 supervisor unavailable; provision it using R1-Coordinator.ps1 Provision first.' }
 $status = $statusText | ConvertFrom-Json

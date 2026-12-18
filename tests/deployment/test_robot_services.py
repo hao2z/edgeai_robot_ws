@@ -40,9 +40,13 @@ class RobotServicesTest(unittest.TestCase):
         session = config['directory'].split('/')[-1]
         self.assertEqual(session, 'physical-fleet')
         self.assertEqual(config['deployment']['robot_domains']['robot4'], 92)
-        # Arena (0.5, 0) facing north = 0.5 m to robot3's right in its own frame.
+        # Organizer starts, all facing +X: happy (1.2, 1.2) is 0.8 m left of mapper bashful (1.2, 0.4).
+        self.assertEqual(sorted(config['fleet']['robots']), ['robot1', 'robot2', 'robot3', 'robot4'])
+        self.assertEqual(config['arena_start_pose'], [1.2, 0.4, 0.0])
         prior = config['fleet']['robots']['robot4']['initial_relative_pose']
-        self.assertEqual([round(v, 6) for v in prior], [0., -.5, 0.])
+        self.assertEqual([round(v, 6) for v in prior], [0., .8, 0.])
+        prior = config['fleet']['robots']['robot2']['initial_relative_pose']
+        self.assertEqual([round(v, 6) for v in prior], [-.8, 0., 0.])
         self.assertEqual(config['rescue_rules']['single']['dwell_s'], 10.)
         self.assertFalse(config['use_sim_time'])
         self.assertFalse(config['mapping']['initial_pose_perturbation']['enabled'])

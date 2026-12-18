@@ -75,9 +75,15 @@ def wait_http_health(host, port, token, timeout):
             time.sleep(min(.25, remaining))
 
 
-def check_runtime(root, host='130.237.11.123', port=18989, ssh_host='r1', timeout=15., bridge_cache=None):
+def check_runtime(root, host=None, port=None, ssh_host='r1', timeout=15., bridge_cache=None):
     """Return all independent failures, without installing/downloading anything."""
     root = Path(root)
+    if host is None or port is None:
+        sys.path.insert(0, str(root/'scripts/deployment'))
+        from deployment_settings import r1
+        settings = r1(root)
+        host = settings['host'] if host is None else host
+        port = settings['service_port'] if port is None else port
     cache = Path(bridge_cache) if bridge_cache is not None else Path(
         os.environ.get('EDGEAI_BRIDGE_CACHE') or Path.home()/'.cache/edgeai-bridge/1.10.2')
     binary = cache/'zenoh-bridge-ros2dds'
@@ -132,13 +138,19 @@ def check_runtime(root, host='130.237.11.123', port=18989, ssh_host='r1', timeou
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[2])
-    parser.add_argument('--host', default='130.237.11.123', help='R1 HTTP host/IP')
-    parser.add_argument('--log-port', type=int, default=18989)
+    parser.add_argument('--host', help='R1 HTTP host/IP (default: config/deployment.yaml r1.host)')
+    parser.add_argument('--log-port', type=int, help='default: config/deployment.yaml r1.service_port')
     parser.add_argument('--ssh-host', default='r1', help='SSH config alias (Windows ssh.exe preferred)')
     parser.add_argument('--timeout', type=float, default=15., help='timeout per network check in seconds')
     parser.add_argument('--bridge-cache', type=Path, help='defaults to EDGEAI_BRIDGE_CACHE or ~/.cache/edgeai-bridge/1.10.2')
     parser.add_argument('--json', action='store_true', help='emit structured results for --check callers')
     args = parser.parse_args(argv)
+    if args.host is None or args.log_port is None:
+        sys.path.insert(0, str(args.root/'scripts/deployment'))
+        from deployment_settings import r1
+        settings = r1(args.root)
+        args.host = args.host or settings['host']
+        args.log_port = args.log_port or settings['service_port']
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]*', args.host):
         parser.error('--host must be a hostname or IPv4 address')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', args.ssh_host):

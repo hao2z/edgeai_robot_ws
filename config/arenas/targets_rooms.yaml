@@ -62,7 +62,7 @@ targets:
   - 0
   - 0
   - -1.57079632679
-- id: 6
+- id: 5
   name: C2
   type: cooperative
   pose:

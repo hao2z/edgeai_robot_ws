@@ -130,12 +130,26 @@ def freeze_session_stage(run, stage, reason, **records):
     run = destination.parent.parent
     cutoff, snapshot = _session_cutoff(run)
     end = end_stage(run, stage, reason, snapshot=snapshot, **cutoff)
+    pending = [name for name in ('cooperative-map.yaml', 'handover-targets.json') if not (run / name).is_file()]
+    if stage == 1 and pending and 'unavailable' not in str(reason).lower():
+        # The cutoff above is pinned for the retry; sealing is final, so do not
+        # lose a map that is merely not saved yet.
+        raise ValueError('Stage 1 sources not saved yet: ' + ', '.join(pending) +
+                         '. Run save_map/export_targets first, or end with a reason containing "unavailable".')
     config = json.loads(_source(run, 'mission-runtime.json').read_text(encoding='utf-8'))
-    roster = config['fleet']['localization_robots']
+    submission = config.get('submission', {})
+    robot_ids = submission.get('robot_ids') or {}
+    # Official files list every competition robot, including ones not in this fleet.
+    roster = list(robot_ids.values()) if robot_ids else config['fleet']['localization_robots']
+    records.setdefault('robot_ids', robot_ids)
     mapping = {}
+    for marker, row in submission.get('targets', {}).items():
+        mapping[int(marker)] = dict(target_id=row.get('target_id'), type=row['type'])
     for row in config.get('required_targets', []):
-        kind = row['type']
-        mapping[row['id']] = dict(type=kind, robots_required={'single': 1, 'cooperative': 2}.get(kind))
+        mapping[row['id']] = dict(mapping.get(row['id'], {}), type=row['type'],
+                                  **({'target_id': row['name']} if row.get('name') else {}))
+    for row in mapping.values():
+        row.setdefault('robots_required', {'single': 1, 'cooperative': 2}.get(row.get('type')))
     for marker, row in config.get('submission_target_mapping', {}).items():
         mapping[int(marker)] = dict(mapping.get(int(marker), {}), **row)
     records.setdefault('target_mapping', mapping)
@@ -173,20 +187,39 @@ def _csv(path, fields, rows):
         writer.writerows(rows)
 
 
-def _robots(roster, samples, frame):
+def _to_arena(transform, x, y, yaw=0.):
+    """Express a map-frame pose in arena; transform is arena's pose in map."""
+    if transform is None:
+        return x, y, yaw
+    ox, oy, angle = transform
+    c, s = math.cos(angle), math.sin(angle)
+    dx, dy = x - ox, y - oy
+    heading = yaw - angle
+    return (round(c * dx + s * dy, 6), round(-s * dx + c * dy, 6),
+            round(math.atan2(math.sin(heading), math.cos(heading)), 6))
+
+
+def _official(robot_ids, robots):
+    return [robot_ids.get(robot, robot) for robot in robots or []]
+
+
+def _robots(roster, samples, frame, robot_ids=None, transform=None):
+    internal = {official: name for name, official in (robot_ids or {}).items()}
     for robot in roster:
-        row = samples.get(robot, {})
+        row = samples.get(internal.get(robot, robot), {})
         pose_status = row.get('pose_status')
         valid = (pose_status in (None, 'available') and row.get('frame_id') == frame
                  and all(_number(row.get(key)) for key in ('x', 'y', 'yaw')))
-        yield dict(robot_id=robot, status=row.get('status') or 'unknown',
+        failed = 'fail' in str(row.get('status', '')).lower()
+        x, y, yaw = _to_arena(transform, row['x'], row['y'], row['yaw']) if valid else (None, None, None)
+        # Unavailable poses stay blank; never substitute a start pose.
+        yield dict(robot_id=robot, x=x, y=y, yaw=yaw,
+                   status='failed' if failed else 'stopped' if valid else 'pose_unavailable',
                    pose_status='available' if valid else
-                   (pose_status if pose_status in ('missing', 'stale') else 'invalid' if row else 'missing'),
-                   x=row['x'] if valid else None, y=row['y'] if valid else None,
-                   yaw=row['yaw'] if valid else None)
+                   (pose_status if pose_status in ('missing', 'stale') else 'invalid' if row else 'missing'))
 
 
-def _targets(registry, mapping, frame):
+def _targets(registry, mapping, frame, transform=None):
     if registry.get('frame_id') != frame:
         raise ValueError('Target registry frame differs from export frame')
     seen = set()
@@ -198,9 +231,11 @@ def _targets(registry, mapping, frame):
         if not all(_number(row.get(key)) for key in ('x', 'y')):
             continue
         official = mapping.get(marker, {})
+        kind = official.get('type', row.get('type'))
+        x, y, _ = _to_arena(transform, row['x'], row['y'])
         yield dict(target_id=official.get('target_id', row.get('target_id')), marker_id=marker,
-                   type=official.get('type', row.get('type')), x=row['x'], y=row['y'],
-                   robots_required=official.get('robots_required', row.get('robots_required')))
+                   target_type='cooperative' if kind == 'cooperative' else 'normal' if kind else None,
+                   x=x, y=y, robots_required=official.get('robots_required', row.get('robots_required')))
 
 
 def _source(run, path):
@@ -210,7 +245,7 @@ def _source(run, path):
     return path
 
 
-def _save_map(run, temporary, name):
+def _save_map(run, temporary, name, transform=None):
     from PIL import Image
 
     metadata_path = _source(run, name)
@@ -232,6 +267,8 @@ def _save_map(run, temporary, name):
         if image.mode != 'L':
             raise ValueError('Expected an 8-bit PGM occupancy grid')
     metadata['image'] = 'map.pgm'
+    # Organizer guide: origin is the map origin pose [x, y, yaw] in arena.
+    metadata['origin'] = list(_to_arena(transform, *metadata['origin']))
     (temporary / 'map.yaml').write_text(yaml.safe_dump(metadata, sort_keys=False), encoding='utf-8')
 
 
@@ -364,13 +401,90 @@ def _task_update_rows(run, begin, end, allocations):
     if log.is_file():
         for row in _json_log(run, log):
             phase = row.get('phase')
-            if phase in ('TASK2B_STARTED', 'TASK2B_TASK', 'TASK2B_RETRY'):
+            if phase in ('TASK2B_STARTED', 'TASK2B_PLAN_UPDATED', 'TASK2B_TASK', 'TASK2B_RETRY'):
                 clocks = {key: row[source] for key, source in (
                     ('monotonic_s', 'wall_monotonic_s'), ('ros_s', 'sim_time')) if _number(row.get(source))}
                 if clocks:
                     yield from _within([dict(row, **clocks)], begin, end)
     for row in allocations:
         yield dict(row, source='fleet_rescue')
+
+
+ACTIONS = {'assigned': 'assign', 'assignment_cancel_requested': 'cancel',
+           'cooperative_preempted': 'preempt', 'cooperative_parking_released': 'release',
+           'cooperative_parking_released_for_yield': 'release'}
+PLAN_EVENTS = ('TASK2B_STARTED', 'TASK2B_PLAN_UPDATED')
+RESULTS = {'completed': 'completed', 'navigation_completed': 'completed', 'succeeded': 'completed',
+           'skipped': 'failed', 'failed': 'failed', 'aborted': 'failed'}
+
+
+def _label(mapping, target):
+    return (mapping.get(target, {}).get('target_id') if isinstance(target, int) else None) or str(target)
+
+
+def _task_id(stage, mapping, row):
+    # Task IDs are distinct per stage; Stage 3 repeats use their fresh virtual IDs.
+    return row.get('task_id') or f"stage{stage}-{_label(mapping, row.get('target_id'))}"
+
+
+def _allocation_rows(stage, rows, mapping, robot_ids):
+    for row in rows:
+        event = row.get('event', row.get('action', 'assigned'))
+        yield dict(task_id=_task_id(stage, mapping, row), target_id=_label(mapping, row.get('target_id')),
+                   robot_ids=json.dumps(_official(robot_ids, row.get('robot_ids'))),
+                   time_s=row['elapsed_s'], action=ACTIONS.get(event, event))
+
+
+def _result_rows(stage, allocations, results, mapping, robot_ids, planned=()):
+    """One row per task: completed (with time), failed, or incomplete (blank time)."""
+    final = {}
+    for row in sorted(results, key=lambda row: row['elapsed_s']):
+        task = _task_id(stage, mapping, row)
+        if final.get(task, {}).get('status') == 'completed':
+            continue
+        status = RESULTS.get(row.get('status'), 'incomplete')
+        final[task] = dict(task_id=task, target_id=_label(mapping, row.get('target_id')),
+                           robot_ids=json.dumps(_official(robot_ids, row.get('robot_ids'))), status=status,
+                           completion_time_s=row['elapsed_s'] if status == 'completed' else None)
+    for row in (*allocations, *planned):
+        task = _task_id(stage, mapping, row)
+        if task not in final or final[task]['status'] == 'incomplete' and row.get('robot_ids'):
+            if task in final and final[task]['robot_ids'] != '[]' and not row.get('robot_ids'):
+                continue
+            final[task] = dict(task_id=task, target_id=_label(mapping, row.get('target_id')),
+                               robot_ids=json.dumps(_official(robot_ids, row.get('robot_ids'))),
+                               status='incomplete', completion_time_s=None)
+    return list(final.values())
+
+
+def _instruction_for(instructions, elapsed):
+    current = None
+    for row in instructions:
+        if row['elapsed_s'] <= elapsed:
+            current = row.get('instruction_id', row.get('request_id'))
+    return current
+
+
+def _update_rows(rows, instructions, mapping, robot_ids):
+    for row in rows:
+        instruction = (row.get('instruction_id', row.get('request_id'))
+                       or _instruction_for(instructions, row['elapsed_s']))
+        phase = row.get('phase')
+        if phase in PLAN_EVENTS:  # Each carries the full plan after that instruction.
+            for task in row.get('tasks', []):
+                requirements = {key: task[key] for key in ('kind', 'operation', 'robot_count', 'requires_success',
+                                                           'location', 'repeat_of') if key in task}
+                requirements['required_robots'] = _official(robot_ids, task.get('required_robots'))
+                yield dict(instruction_id=instruction, task_id=_task_id(3, mapping, task), time_s=row['elapsed_s'],
+                           action=task.get('update', 'assign'), requirements=requirements,
+                           robot_ids=_official(robot_ids, task.get('robots')))
+        elif phase == 'TASK2B_TASK':
+            continue  # Execution state belongs to rescue_results.csv.
+        else:
+            action = 'retry' if phase == 'TASK2B_RETRY' else row.get('action', row.get('event', 'assigned'))
+            yield dict(instruction_id=instruction, task_id=_task_id(3, mapping, row), time_s=row['elapsed_s'],
+                       action=ACTIONS.get(action, action), requirements=row.get('requirements', {}),
+                       robot_ids=_official(robot_ids, row.get('robot_ids')))
 
 
 def _digest(data):
@@ -380,7 +494,7 @@ def _digest(data):
 def freeze_stage(run, stage, *, roster, robots, frame='map', global_transform=None,
                  map_yaml='cooperative-map.yaml', registry_name='handover-targets.json',
                  target_mapping=None, allocations=None, results=None, instructions=None,
-                 llm_outputs=None, task_updates=None):
+                 llm_outputs=None, task_updates=None, robot_ids=None):
     """Publish a complete directory once. Supply snapshots from the recorded cutoff.
 
     Robot rows use x/y/yaw, frame_id and status. Omit stale poses at the caller.
@@ -404,24 +518,27 @@ def freeze_stage(run, stage, *, roster, robots, frame='map', global_transform=No
     with tempfile.TemporaryDirectory(dir=root) as directory:
         temporary = Path(directory) / destination.name
         temporary.mkdir()
-        _csv(temporary / 'robots.csv', ('robot_id', 'x', 'y', 'yaw', 'status', 'pose_status'),
-             _robots(roster, robots, frame))
+        transform = global_transform['value'] if global_transform else None
+        robot_ids = robot_ids or {}
+        mapping = target_mapping or {}
+        _csv(temporary / 'robots.csv', ('robot_id', 'x', 'y', 'yaw', 'status'),
+             _robots(roster, robots, frame, robot_ids, transform))
         if stage == 1:
             if (run / map_yaml).exists():
-                _save_map(run, temporary, map_yaml)
+                _save_map(run, temporary, map_yaml, transform)
             else:
                 missing.extend(('map.pgm', 'map.yaml'))
             registry = run / registry_name
             rows = []
             if registry.exists():
                 source = json.loads(_source(run, registry).read_text(encoding='utf-8'))
-                rows = list(_targets(source, target_mapping or {}, frame))
+                rows = list(_targets(source, mapping, frame, transform))
                 if source.get('source_missing'):
                     missing.append('target_registry')
             else:
                 missing.append('target_registry')
             _csv(temporary / 'targets.csv',
-                 ('target_id', 'marker_id', 'type', 'x', 'y', 'robots_required'), rows)
+                 ('target_id', 'marker_id', 'target_type', 'x', 'y', 'robots_required'), rows)
         else:
             legacy_allocations, legacy_results = ([], [])
             if allocations is None or results is None:
@@ -430,36 +547,42 @@ def freeze_stage(run, stage, *, roster, robots, frame='map', global_transform=No
                     missing.append('rescue_ros_time_bounds')
             assignment_rows = legacy_allocations if allocations is None else list(_within(allocations, begin, end))
             if stage == 2:
-                _csv(temporary / 'task_allocation.csv',
-                     ('elapsed_s', 'task_id', 'target_id', 'robot_ids', 'event', 'reason'),
-                     (dict(row, robot_ids=json.dumps(row.get('robot_ids', []))) for row in assignment_rows))
-            rows = legacy_results if results is None else _within(results, begin, end)
+                _csv(temporary / 'task_allocation.csv', ('task_id', 'target_id', 'robot_ids', 'time_s', 'action'),
+                     _allocation_rows(stage, assignment_rows, mapping, robot_ids))
+            rows = legacy_results if results is None else list(_within(results, begin, end))
+            planned = []
+            if stage == 3:
+                events = (list(_task_update_rows(run, begin, end, assignment_rows)) if task_updates is None else
+                          list(_within(task_updates, begin, end)))
+                planned = [dict(task, elapsed_s=row['elapsed_s']) for row in events
+                           if row.get('phase') in PLAN_EVENTS for task in row.get('tasks', [])]
             _csv(temporary / 'rescue_results.csv',
-                 ('elapsed_s', 'task_id', 'target_id', 'robot_ids', 'status', 'reason', 'request_id'),
-                 (dict(row, robot_ids=json.dumps(row.get('robot_ids', []))) for row in rows))
+                 ('task_id', 'target_id', 'robot_ids', 'status', 'completion_time_s'),
+                 _result_rows(stage, assignment_rows, rows, mapping, robot_ids, planned))
             if stage == 3:
                 audit = list(_audit_rows(run)) if instructions is None or llm_outputs is None else []
                 outputs = _within((dict(
                     row, unix_s=entry.get('completed_unix_s', entry['timestamp_unix_s']),
                     **{key: entry[key] for key in ('content', 'model', 'error', 'finish_reason')
                        if key in entry}) for entry, row in audit), begin, end)
-                _write_json(temporary / 'instructions.json',
-                            _instruction_rows(run, audit, begin, end) if instructions is None else
-                            list(_within(instructions, begin, end)))
+                said = (_instruction_rows(run, audit, begin, end) if instructions is None else
+                        list(_within(instructions, begin, end)))
+                # Original operator text is kept unchanged.
+                _write_json(temporary / 'instructions.json', [dict(
+                    instruction_id=row.get('instruction_id', row.get('request_id')), time_s=row['elapsed_s'],
+                    text=row.get('text', row.get('instruction'))) for row in said])
                 if llm_outputs is not None:
-                    fields = {'elapsed_s', 'request_id', 'attempt', 'content', 'model',
-                              'error', 'finish_reason', 'interpretation', 'status'}
-                    outputs = ({key: value for key, value in row.items() if key in fields}
-                               for row in _within(llm_outputs, begin, end))
-                _write_json(temporary / 'llm_outputs.json', list(outputs))
-                updates = (_task_update_rows(run, begin, end, assignment_rows) if task_updates is None else
-                           _within(task_updates, begin, end))
-                _write_json(temporary / 'task_updates.json', list(updates))
+                    outputs = _within(llm_outputs, begin, end)
+                _write_json(temporary / 'llm_outputs.json', [dict(
+                    instruction_id=row.get('instruction_id', row.get('request_id')), time_s=row['elapsed_s'],
+                    output=row.get('output', row.get('content', row.get('error')))) for row in outputs])
+                _write_json(temporary / 'task_updates.json', list(_update_rows(events, said, mapping, robot_ids)))
         files = {path.name: _digest(path.read_bytes()) for path in temporary.iterdir()}
         end_metadata = {key: value for key, value in end.items() if key != 'robot_snapshot'}
-        manifest = dict(schema='edgeai-draft-submission-v1',
-                        schema_note='Provisional columns and JSON fields, pending organizer schema. Blank CSV cells are unavailable. robot_ids is a JSON array.',
-                        frame_id=frame, global_transform=global_transform, position_unit='m',
+        manifest = dict(schema='kth-final-2026-12-15',
+                        schema_note='Organizer Submission Interface Guide (final). Blank CSV cells are unavailable. robot_ids is a JSON array. manifest.json is internal and not published.',
+                        frame_id='arena' if transform is not None else frame, source_frame_id=frame,
+                        global_transform=global_transform, robot_ids=robot_ids, position_unit='m',
                         orientation_unit='rad', time_unit='s from official stage start',
                         begin=begin, end=end_metadata, missing_sources=missing, sha256=files)
         if global_transform is None:

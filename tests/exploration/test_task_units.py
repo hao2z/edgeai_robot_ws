@@ -408,7 +408,7 @@ class TaskUnits(unittest.TestCase):
     def joint(self):
         u=Units.__new__(Units);u.joint_robots=('robot1','robot2');u.task='cooperative_rescue';u.pending={};u.arrived=set();u.selected=[[0.,0.,0.],[1.,0.,0.]]
         u.navigation_deadlines={};u.condition_complete=False;u.failure_kind='initial';u.fatal_reason=None
-        u.joint_check_started=None;u.joint_check_reason=None
+        u.joint_check_started=None;u.joint_check_reason=None;u.joint_check_details={}
         u.failed_parking={}
         u.has_control=True
         u.node=NS(c=dict(navigation_timeout_s=180.,radius_m=.7,dwell_s=10.),nav={'robot1':Client(),'robot2':Client()},
@@ -595,7 +595,8 @@ class MixedRescueDispatch(unittest.TestCase):
         from edgeai_tasks.mixed_rescue import MixedRescueUnits
         registry = {'targets': [{'id': 10, 'x': 1., 'y': 2.}]}
         with tempfile.TemporaryDirectory() as directory:
-            Path(directory, 'nav2-runtime.yaml').write_text('{}')
+            # MixedRescueUnits reads the cooperative goal checker from the generated Nav2 parameters.
+            Path(directory, 'nav2-runtime.yaml').write_text('controller_server: {ros__parameters: {}}')
             def initialize(unit, config, factory):
                 unit.directory = Path(directory)
                 unit.c = config
@@ -792,7 +793,8 @@ class MixedRescueDispatch(unittest.TestCase):
         unit.joint.node.nav['robot3']=NS(server_is_ready=lambda:True)
         unit.remaining.clear()
         unit.cooperative_navigation_failures['robot1']=3
-        poses={r:dict(x=x,y=0.,yaw=0.) for r,x in zip(unit.robots,(1.,4.,5.))}
+        # Spares start outside the slots; a robot already inside a slot is marked parked, not sent.
+        poses={r:dict(x=x,y=0.,yaw=0.) for r,x in zip(unit.robots,(1.,4.,6.))}
         unit.pose=poses.get
         sent=[]
         unit._send=lambda robot,goal,pose,kind:sent.append(robot)
@@ -824,9 +826,9 @@ class MixedRescueDispatch(unittest.TestCase):
         self.assertEqual(set(unit.cooperative_goals),{'robot2'})
         self.assertTrue(unit.ready_for_rescue('robot1'))
         with patch('edgeai_tasks.mixed_rescue.parking_pairs',return_value=[([3.,0.,0.],[4.,0.,0.])]):
-            unit.park_cooperative_robots(1.1)
+            unit.park_cooperative_robots(3.9)  # Failure at t=1 s plus start_fault_retry_s (3 s).
             self.assertFalse(sent)
-            unit.park_cooperative_robots(3.)
+            unit.park_cooperative_robots(4.)
         self.assertEqual(sent,[('robot1',goal,'cooperative_parking')])
         self.assertFalse(unit.cooperative_failures)
 
@@ -843,7 +845,8 @@ class MixedRescueDispatch(unittest.TestCase):
         unit.cooperative_goals={'robot1':partner,'robot3':goal}
         unit.cooperative_arrivals={'robot1'}
         # The failed car is closer, but an available spare should take over.
-        unit.pose=lambda r:dict(x=3. if r=='robot3' else 0.,y=0.,yaw=0.)
+        # Outside the parking tolerance: a start fault already at the slot counts as parked.
+        unit.pose=lambda r:dict(x=2.5 if r=='robot3' else 0.,y=0.,yaw=0.)
         sent=[]
         unit._send=lambda r,g,p,k:sent.append(r)
         entry={'goal':goal,'record':{'error_code':205}}
@@ -885,7 +888,7 @@ class MixedRescueDispatch(unittest.TestCase):
                 unit._send=lambda r,g,p,k:sent.append(r)
                 unit._failure('robot3',{'goal':goal,'record':{'error_code':205}},'start occupied')
                 with patch('edgeai_tasks.mixed_rescue.parking_pairs',return_value=[([1.,0.,0.],[3.,0.,0.])]):
-                    unit.park_cooperative_robots(3.)
+                    unit.park_cooperative_robots(4.)  # After start_fault_retry_s.
                 self.assertEqual(sent,['robot3'])
                 self.assertEqual(unit.cooperative_arrivals,{'robot1'})
 

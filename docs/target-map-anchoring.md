@@ -25,7 +25,7 @@
 
 后台回调`anchor_processing_hz`和目标发布`target_publish_hz`均默认5Hz，配置在`src/edgeai_perception/config/aruco_targets.yaml`。SLAM图快照周期`anchor_graph_publish_period_s`默认0.5墙钟秒，配置在`src/edgeai_mapping/config/slam_toolbox.yaml`。图快照到达后立即更新关联，目标在下一次发布时反映图优化结果。图像时刻TF不可用时记录`image_time_tf_unavailable`，地图图实例更换时清除旧图目标。
 
-双机器人地图交接前，任务调用`/targets/finalize_map`。它请求`/slam_toolbox/finalize_anchors`暂停新扫描，生成最终地图及关键帧快照，然后固定目标坐标。服务成功后才保存地图、停止SLAM并启动AMCL。此后新观测直接存入静态map坐标，旧观测不随AMCL的map→odom变化。最终化失败时交接报错，不假称坐标已经固定。
+车队地图交接前，任务调用`/targets/finalize_map`。它请求`/slam_toolbox/finalize_anchors`暂停新扫描，生成最终地图及关键帧快照，然后固定目标坐标。服务成功后才保存地图、停止建图并启动所选定位后端。此后新观测直接存入静态map坐标，旧观测不随AMCL的map→odom变化。最终化失败时交接报错，不假称坐标已经固定。
 
 测试关注：
 

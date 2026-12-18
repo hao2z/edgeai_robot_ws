@@ -91,10 +91,18 @@ def main():
     p.add_argument('--config', type=Path, required=True)
     p.add_argument('--domain', type=int, required=True)
     p.add_argument('--remote-domain', type=int)
-    p.add_argument('--host', default='130.237.11.123')
+    p.add_argument('--host', help='R1 HTTP host (default: the session deployment r1.host)')
     a = p.parse_args()
     config = json.loads(a.config.read_text())
     placement = config['deployment']
+    # Sessions record the R1 block from config/deployment.yaml; older ones fall back to it.
+    if 'r1' not in placement:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'deployment'))
+        from deployment_settings import r1 as configured_r1
+        placement['r1'] = configured_r1()
+    r1 = placement['r1']
+    a.host = a.host or r1['host']
     if placement.get('mode') != 'distributed' or placement.get('bridge_mode','per_robot') != 'per_robot':
         p.error('Integrated missions require distributed deployment with one bridge per robot')
     remote_domain = placement['coordinator_domain']
@@ -125,7 +133,7 @@ def main():
     started = False
     token_file = Path(os.environ.get('EDGEAI_BRIDGE_TOKEN_FILE', str(root/'runtime/r1-bridge.key')))
     token = token_file.read_text().strip()
-    synchronize = SessionMirror(directory, f'http://{a.host}:18989', token).sync
+    synchronize = SessionMirror(directory, f"http://{a.host}:{r1['service_port']}", token).sync
     try:
         for robot in config['fleet']['robots']:
             with (directory/(robot+'-bridge.log')).open('ab') as output:

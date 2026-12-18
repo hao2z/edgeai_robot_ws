@@ -81,6 +81,25 @@ class MissionConfig(unittest.TestCase):
                 self.assertEqual(fleet['localization_robots'], robots)
                 self.assertEqual(fleet['task_robots'], dict(find_targets=['robot3'],single_rescue=['robot1','robot2'],cooperative_rescue=['robot1','robot2']))
 
+    def test_simulation_arena_origin_anchors_the_official_frame(self):
+        # Official 2x2 start layout in the competition world (inner corner -2.5,-2.5).
+        grid=dict(robot1=(1.2,.4),robot2=(.4,.4),robot3=(.4,1.2),robot4=(1.2,1.2))
+        for origin in (None,[-2.5,-2.5,0.]):
+            with self.subTest(origin=origin), tempfile.TemporaryDirectory() as temporary:
+                d=Path(temporary)
+                (d/'nav2-runtime.yaml').write_text(yaml.safe_dump(load_navigation(ROOT/'src/edgeai_navigation/config','rpp')))
+                manifest=dict(robot_count=4,arena_frame='organizer',mapping_robots=['robot1'],search_robots=['robot1'],
+                              rescue_robots=list(grid),min_known_area_m2=20.,
+                              robots=[dict(name=n,pose=[x-2.5,y-2.5,.01,0,0,0.]) for n,(x,y) in grid.items()])
+                if origin:manifest['arena_origin_world']=origin
+                robots_file=d/'robots.yaml';robots_file.write_text(yaml.safe_dump(manifest))
+                config=prepare(ROOT,d,ROOT/'src/edgeai_mission/config/single_rescue.yaml',d/'map',600,True,'frontier',
+                               robots_file=robots_file,targets_file=ROOT/'config/arenas/targets_competition.yaml')
+                if origin is None:
+                    self.assertNotIn('arena_start_pose',config)
+                else:
+                    self.assertEqual([round(v,6) for v in config['arena_start_pose']],[1.2,.4,0.])
+
     def test_task2b_plan_rejects_cycles_and_unknown_targets(self):
         from prepare_mission import load_task2b_plan
         targets = [dict(id=1, type='single')]
@@ -180,7 +199,7 @@ class MissionConfig(unittest.TestCase):
             self.assertTrue(c['cooperative']);self.assertTrue(c['rescue_enabled'])
             self.assertEqual(c['fleet']['mapping_robots'],yaml.safe_load((ROOT/'config/arenas/robots_midterm.yaml').read_text())['mapping_robots'])
             self.assertEqual(c['fleet']['localization_robots'],['robot1','robot2','robot3','robot4'])
-            self.assertEqual(c['fleet']['task_robots']['cooperative_rescue'],['robot1','robot2','robot3'])
+            self.assertEqual(c['fleet']['task_robots']['cooperative_rescue'],yaml.safe_load((ROOT/'config/arenas/robots_midterm.yaml').read_text())['rescue_robots'])
             cooperative_settings=yaml.safe_load((ROOT/'src/edgeai_mission/config/cooperative_rescue.yaml').read_text())
             self.assertEqual(c['task_attempts'],dict(explore=1,single_rescue=3,
                 cooperative_rescue=cooperative_settings['rescue_repair_rounds']+1))

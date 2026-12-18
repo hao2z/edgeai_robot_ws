@@ -1,5 +1,10 @@
 # 历史说明
 
+比赛后的系统总结见 [终版技术总结](../final-report.md)。
+
+- [早期根目录探索说明](root-guides/AUTONOMOUS_EXPLORATION.md)与[仿真说明](root-guides/SIMULATION.md)。
+- 收尾前的完整文字快照保存在 [finalization](finalization/)，用于追溯旧版文档。
+
 本目录保留已被当前指南替代的完整文字，便于追溯实验、参数与失败记录。
 历史快照中的“当前”“未实现”和“待复测”仅指当时版本。
 

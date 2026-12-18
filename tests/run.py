@@ -11,6 +11,8 @@ PROFILES = {
     'mission': ['test_exploration_assignment', 'test_frontier_updates', 'test_fleet_search', 'test_mission_config'],
     'config': ['test_goal_policy', 'test_motion_limits', 'test_mission_config'],
     'allocation': ['test_exploration_assignment', 'test_frontier_updates', 'test_rescue_membership'],
+    'rescue': ['test_task_units', 'test_rescue_membership'],
+    'ros-rescue': ['test_task_units_ros'],
     'task2b': ['test_instruction_plan', 'test_instruction_updates'],
     'remote': ['test_remote_console', 'test_remote_transport'],
     'deployment': ['test_slam_scan_routes', 'test_distributed_runtime'],

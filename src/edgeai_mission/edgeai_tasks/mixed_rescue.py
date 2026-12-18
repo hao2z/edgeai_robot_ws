@@ -1,6 +1,6 @@
 """Task 2A rolling dispatch. One owner for single and paired rescue slots."""
 import json
-from itertools import permutations
+from itertools import combinations, permutations
 import math
 import time
 from contextlib import contextmanager
@@ -163,8 +163,14 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
         elif not (binding.get('finalized') and current.get('finalized') and
                 current.get('mode') == 'fixed_map' and current.get('epoch') == binding.get('epoch')):
             return
+        instructed = self.c.get('instruction_tasks')
         for row in live.get('targets', []):
             marker = row.get('id')
+            # Task 2B executes only instructed targets. A resumed session has no
+            # local rescue record for earlier 2A targets; admitting them here made
+            # dispatch look up instruction_tasks[str(marker)] and stall (KeyError '8').
+            if instructed and str(marker) not in instructed:
+                continue
             if (self.required.get(marker) != 'single' or marker in self.remaining
                     or marker in self.completed_target_ids()
                     or (marker in self.skipped and self.skipped[marker]['category'] != 'not_localized')
@@ -435,7 +441,11 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
                     continue
                 goals = {r: dict(x=p[0], y=p[1], yaw=p[2], target_id=self.cooperative_id,
                                  cooperative=True) for r,p in zip(robots,pair)}
-                if any(any(distance(g,old)<.04 for old in self.cooperative_failures.get(r, []))
+                # A failed slot excludes its neighbourhood: 5° ring steps put the next
+                # candidate a few cm away, which repeated the same blocked approach
+                # (real test 2026-12-15, target 10: A/B 5 cm apart for minutes).
+                exclusion=joint.node.c.get('failed_slot_exclusion_m',.25)
+                if any(any(distance(g,old)<exclusion for old in self.cooperative_failures.get(r, []))
                        for r,g in goals.items() if r not in locked):
                     continue
                 if any(distance(goals[r], p)>1e-6 or
@@ -457,7 +467,11 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
                 # Prefer an available replacement over repeating a failed car;
                 # distance still ranks equally reliable candidates.
                 failures = sum(self.cooperative_navigation_failures.get(r, 0) for r in safe)
-                ranked.append(((failures, rescue_approach_score(costs)), goals, safe))
+                # Prefer well separated slots: the closest pair let the first parked
+                # robot block the partner's approach in a corner (2026-12-15).
+                spread = min((distance(goals[u], goals[v]) for u,v in combinations(goals, 2)), default=0.)
+                crowded = spread < joint.node.c.get('preferred_separation_m', .60)
+                ranked.append(((failures, crowded, rescue_approach_score(costs)), goals, safe))
         if not ranked:
             if self.cooperative_arrivals and not self.pending:
                 # Locked pairing is exhausted. Release the stopped parking slot
@@ -638,13 +652,13 @@ class MixedRescueUnits(LiveInstructions, FleetRescueUnits):
         single=[]
         for marker,goal in self.remaining.items():
             if not self.target_ready(marker):continue
-            allowed=specifications[str(marker)]['robots'] or self.robots
+            allowed=specifications.get(str(marker),{}).get('robots') or self.robots
             single.extend(distance(p,goal) for r,p in poses.items() if r in allowed)
         targets={t['id']:t for t in self.joint.node.targets['targets']} if self.joint else {}
         cooperative=[]
         for marker in [self.context_target]:
             if not self.target_ready(marker):continue
-            allowed=specifications[str(marker)]['robots'] or self.robots
+            allowed=specifications.get(str(marker),{}).get('robots') or self.robots
             costs=sorted(distance(p,targets[marker]) for r,p in poses.items() if r in allowed)
             needed=self.cooperative_count()-len(self.cooperative_goals)
             if costs:cooperative.append(sum(costs[:needed])/len(costs[:needed]))

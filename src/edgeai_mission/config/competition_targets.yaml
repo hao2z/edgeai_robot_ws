@@ -1,9 +1,9 @@
-# Official marker catalogue: ArUco_Targets.pdf, received 2026-12-08.
+# Official marker catalogue: ArUco_Marker_Catalog_Student_Final_20cm.pdf (final, 2026-12-15).
 # No target world positions: select the actually deployed subset before a run.
 dictionary: DICT_4X4_50
 marker_size_m: 0.16  # Outer black square, including the one-module border.
 panel_size_m: 0.20  # Simulation backing/white margin, not an official physical size.
-mounting_height_m: 0.35  # Approximate marker centre height recommended in the PDF.
+mounting_height_m: 0.20  # Final organizer e-mail 2026-12-15: markers mounted ~20 cm above floor.
 rescue_rules:
   single: {target_radius_m: 0.50, dwell_s: 10.0, heading_required: false}
   cooperative: {radius_m: 0.70, dwell_s: 10.0, heading_required: false}
@@ -12,9 +12,14 @@ targets:
   - {id: 2, name: C1, type: cooperative}
   - {id: 3, name: S2, type: single}
   - {id: 4, name: S3, type: single}
-  - {id: 5, name: S4, type: single}
-  - {id: 6, name: C2, type: cooperative}
+  - {id: 5, name: C2, type: cooperative}
+  - {id: 6, name: S4, type: single}
   - {id: 7, name: C3, type: cooperative}
   - {id: 8, name: S5, type: single}
   - {id: 9, name: S6, type: single}
   - {id: 10, name: C4, type: cooperative}
+  - {id: 11, name: S7, type: single}
+  - {id: 12, name: C5, type: cooperative}
+  - {id: 13, name: S8, type: single}
+  - {id: 14, name: C6, type: cooperative}
+  - {id: 15, name: S9, type: single}

@@ -2,7 +2,7 @@
 param(
     [string]$SessionDirectory,
     [string]$Distro = 'Ubuntu-24.04',
-    [string]$R1Address = '130.237.11.123',
+    [string]$R1Address = '',
     [switch]$Prepared,
     [switch]$Physical,
     [switch]$OpenTask2B = $true,
@@ -11,6 +11,8 @@ param(
     [switch]$Stop
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'scripts/deployment/r1-settings.ps1')  # R1 address/ports from config/deployment.yaml
+if (-not $R1Address) { $R1Address = $R1Settings.host }
 function LinuxPath([string]$Path) {
     $result = & wsl -d $Distro --exec wslpath -a -u $Path
     if ($LASTEXITCODE -ne 0) { throw "Cannot convert path: $Path" }

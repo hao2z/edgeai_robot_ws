@@ -35,7 +35,7 @@ class Units:
         self.pending={};self.arrived=set();self.selected=None;self.success=False;self.last=None
         self.failure_kind='initial';self.navigation_after=0.;self.last_sample=None;self.last_event=-100.
         self.alignment_started=None;self.last_target_poll=0.;self.last_nav_goal=None
-        self.joint_check_started=None;self.joint_check_reason=None
+        self.joint_check_started=None;self.joint_check_reason=None;self.joint_check_details={}
         self.navigation_deadlines={};self.condition_complete=False;self.fatal_reason=None
         self.failed_parking={}
         self.has_control=False
@@ -215,7 +215,7 @@ class Units:
             if self.task=='cooperative_rescue':
                 self.last=None
                 self.joint_check_started=None
-                self.joint_check_reason=None
+                self.joint_check_reason=None;self.joint_check_details={}
         return dict(complete=done)
 
     def check_single(self):
@@ -245,6 +245,8 @@ class Units:
 
     def wait_joint_data(self,now,reason,**details):
         self.joint_check_reason=reason
+        # Kept for the timeout event, so a failed check says which input was late.
+        self.joint_check_details=details
         retained=self.dwell.awaiting_data(now)
         self.condition_complete=False
         if not retained:self.last_sample=None
@@ -260,7 +262,8 @@ class Units:
         limit=n.c.get('dwell_check_timeout_s',30.)
         if now-self.joint_check_started>=limit:
             reason=self.joint_check_reason or 'No stable continuous dwell'
-            n.event('JOINT_CHECK_TIMEOUT',limit_ros_s=limit,reason=reason)
+            n.event('JOINT_CHECK_TIMEOUT',limit_ros_s=limit,reason=reason,
+                    **self.joint_check_details)
             if self.selected and self.last:
                 for ns, pose, distance, yaw in zip(self.joint_robots,self.selected,
                         self.last['distances_m'],self.last['yaw_errors_rad']):
@@ -274,13 +277,19 @@ class Units:
         try:
             if any(ns not in n.odom for ns in self.joint_robots):
                 return self.wait_joint_data(now,'Assigned robot odometry unavailable')
-            stamp=min(Time.from_msg(n.odom[ns].header.stamp).nanoseconds for ns in self.joint_robots)
+            # Ages of each robot's newest odometry and map->base TF, in this node's clock.
+            input_ages={};stamps=[]
             for ns in self.joint_robots:
-                stamp=min(stamp,Time.from_msg(n.buffer.lookup_transform('map',ns+'/base_footprint',Time()).header.stamp).nanoseconds)
-            age=now-stamp/1e9
+                odom_ns=Time.from_msg(n.odom[ns].header.stamp).nanoseconds
+                tf_ns=Time.from_msg(n.buffer.lookup_transform('map',ns+'/base_footprint',Time()).header.stamp).nanoseconds
+                input_ages[ns]=dict(odom_age_s=round(now-odom_ns/1e9,3),tf_age_s=round(now-tf_ns/1e9,3))
+                stamps+=[odom_ns,tf_ns]
+            stamp=min(stamps);age=now-stamp/1e9
             if not 0<=age<=n.c['max_data_age_s'] or stamp/1e9<self.navigation_after:
-                return self.wait_joint_data(now,'Pose sample ahead of clock' if age<0 else 'Pose sample stale or before navigation completion',
-                                            sample_time_s=stamp/1e9,sample_age_s=age)
+                reason=('Pose sample ahead of clock' if age<0 else 'Pose sample stale'
+                        if age>n.c['max_data_age_s'] else 'Pose sample before navigation completion')
+                return self.wait_joint_data(now,reason,sample_time_s=stamp/1e9,sample_age_s=age,
+                                            input_ages=input_ages)
             if stamp==self.last_sample:return dict(complete=False,needs_correction=False)
             distances=[];yaw_errors=[];poses=[];reasons=[];waiting=[]
             if not n.target_ready:waiting.append('Cooperative target estimate unavailable')

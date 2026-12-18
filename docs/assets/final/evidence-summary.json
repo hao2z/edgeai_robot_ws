@@ -1,0 +1,122 @@
+{
+  "session": "physical-20261218-104329-624",
+  "source": "Local synchronized robot/Edge logs; software observations",
+  "exploration": {
+    "success": true,
+    "assignment_count": 12,
+    "assignment_states": {
+      "FAILED": 3,
+      "SUCCEEDED": 6,
+      "CANCELED": 3
+    }
+  },
+  "search": {
+    "success": true,
+    "required_target_ids": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "missing": [],
+    "all_targets_localized": true,
+    "assignment_count": 0
+  },
+  "map_saved": true,
+  "localization": [
+    {
+      "active_robots": [
+        "robot3"
+      ],
+      "backend": "slam",
+      "phase": "READY",
+      "ready": true,
+      "robots": [
+        "robot1",
+        "robot2",
+        "robot3",
+        "robot4"
+      ],
+      "sim_time": 1797587314.8118994,
+      "verified_robots": [
+        "robot3"
+      ]
+    }
+  ],
+  "rescue_activation": [
+    {
+      "active_robots": [
+        "robot1",
+        "robot3",
+        "robot4"
+      ],
+      "ready": true,
+      "unavailable_robots": {}
+    },
+    {
+      "active_robots": [
+        "robot1",
+        "robot3",
+        "robot4"
+      ],
+      "ready": true,
+      "unavailable_robots": {}
+    },
+    {
+      "active_robots": [
+        "robot1",
+        "robot3",
+        "robot4"
+      ],
+      "ready": true,
+      "unavailable_robots": {}
+    }
+  ],
+  "task2b_rounds": [
+    {
+      "round": 1,
+      "states": {
+        "target_5": "succeeded"
+      },
+      "success": true
+    },
+    {
+      "paused": true,
+      "reason": "",
+      "round": 2,
+      "states": {
+        "target_2": "running"
+      },
+      "success": false
+    },
+    {
+      "paused": true,
+      "reason": "",
+      "round": 3,
+      "states": {
+        "target_2": "running"
+      },
+      "success": false
+    },
+    {
+      "paused": true,
+      "reason": "",
+      "round": 4,
+      "states": {
+        "target_2": "running"
+      },
+      "success": false
+    }
+  ],
+  "final": {
+    "success": false,
+    "reason": "Mission canceled"
+  },
+  "provenance_sha256": {
+    "exploration-result.json": "429f9075f0a616e5056208af0a65e3558dae2448f77295b55457d7b06d65fd5c",
+    "target-search-result.json": "1958276c4bf2c5e060c73f6fa88727f07e21ffc07c213625ab96c551d3d95d71",
+    "mission-result.json": "57429bf7d69d61aa851442453beee8167b6f297584e31d9b31cd984713cce5eb",
+    "stage-save_map-result.json": "0125670fc5a59f66839e79c91211f4d18bee925457926fc23769b463305ff8e1"
+  }
+}

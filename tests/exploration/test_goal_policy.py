@@ -63,14 +63,14 @@ class GoalTrees(unittest.TestCase):
                         self.assertEqual(float(guard.get('distance_m')),.007)
                         self.assertEqual(guard.get('odom_frame'),'odom')
                         self.assertEqual(len(guard),1)
-                        self.assertIn(guard[0].tag,('BackUp','DriveOnHeading'))
+                        self.assertIn(guard[0].tag,('BackUp','FreshDriveOnHeading'))
                         self.assertNotIn(guard[0].get('server_name'),
                                          ('escape_occupied','escape_occupied_unchecked'))
                     for node in tree.iter():
                         if node.tag == 'Spin':
                             self.assertEqual(float(node.get('time_allowance')),8.)
                             self.assertEqual(node.get('spin_dist'),'{recovery_angle}')
-                        elif node.tag in ('BackUp','DriveOnHeading'):
+                        elif node.tag in ('BackUp','FreshDriveOnHeading'):
                             server=node.get('server_name','')
                             unchecked=server == 'escape_occupied_unchecked'
                             occupied=server == 'escape_occupied'
@@ -158,9 +158,9 @@ class GoalTrees(unittest.TestCase):
                 self.assertEqual(probe.find('ComputePathToPose').get('planner_id'), planner)
                 self.assertEqual(probe.find('ComputePathToPose').get('path'), '{recovery_probe_path}')
                 self.assertIsNotNone(probe.find('Inverter/PlannerStartOccupied'))
-                self.assertTrue(all(action.get('server_name') == 'escape_occupied_unchecked' for action in unchecked.iter('DriveOnHeading')))
+                self.assertTrue(all(action.get('server_name') == 'escape_occupied_unchecked' for action in unchecked.iter('FreshDriveOnHeading')))
                 self.assertTrue(all(action.get('server_name') != 'escape_occupied_unchecked'
-                                    for action in checked.iter('DriveOnHeading')))
+                                    for action in checked.iter('FreshDriveOnHeading')))
                 checked_guards = {condition.get('code') for condition in
                                   checked.findall('./Fallback[@name="CheckedRecoveryEligible"]//ScriptCondition')}
                 self.assertEqual('compute_path_error_code == 207 || compute_path_error_code == 208' in checked_guards,

@@ -12,10 +12,10 @@
 必须核对Ogre日志实际renderer，软件渲染结果不能冒充GPU结果。比较前还应核对依赖版本。
 
 R1使用独立 `edgeai-simulation-benchmark` 容器及同名镜像，仅构建机器人模型、仿真包。
-运行脚本为 `scripts/remote/simulation-benchmark.sh`，固定数据目录
-`/home/ypfree/edgeai-simulation-benchmark`。不挂载协调器或推理模型，不发布外网端口，
+运行脚本为 `scripts/remote/simulation-benchmark.sh`，数据目录为 R1 SSH 用户家目录下的
+`~/edgeai-simulation-benchmark`（可用 `EDGEAI_SIMULATION_BASE` 覆盖）。不挂载协调器或推理模型，不发布外网端口，
 容器网络为none（内部ROS只走回环）；CPU和内存不设人为上限。
-管理脚本部署在 `/home/ypfree/edgeai-simulation-benchmark/manage.sh`。
+使用前把该脚本上传到同一目录。
 通过SSH上传脚本和源码包后，root执行 `prepare` 准备，`run all <结果名>` 测试，
 `status`查询空间，`stop`停止空闲环境，`clean`删除该容器、镜像及目录。
 执行clean前先下载results；脚本不执行全局docker prune，不清理他人镜像或缓存。
@@ -48,11 +48,12 @@ RSS相加会重复计共享页。GPU显存和利用率是全卡数值，包含�
 例如在本机终端操作已准备的远端环境（sudo按服务器要求认证）：
 
 ```powershell
-ssh -t r1 "sudo bash /home/ypfree/edgeai-simulation-benchmark/manage.sh run all remote-all"
-scp -r r1:/home/ypfree/edgeai-simulation-benchmark/results ./runtime/r1-benchmark-results
-ssh -t r1 "sudo bash /home/ypfree/edgeai-simulation-benchmark/manage.sh stop"
+scp scripts/remote/simulation-benchmark.sh r1:edgeai-simulation-benchmark/
+ssh -t r1 "sudo bash ~/edgeai-simulation-benchmark/simulation-benchmark.sh run all remote-all"
+scp -r r1:edgeai-simulation-benchmark/results ./runtime/r1-benchmark-results
+ssh -t r1 "sudo bash ~/edgeai-simulation-benchmark/simulation-benchmark.sh stop"
 # 下载完结果后，才删除这个专用环境：
-ssh -t r1 "sudo bash /home/ypfree/edgeai-simulation-benchmark/manage.sh clean"
+ssh -t r1 "sudo bash ~/edgeai-simulation-benchmark/simulation-benchmark.sh clean"
 ```
 
 

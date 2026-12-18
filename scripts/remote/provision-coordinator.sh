@@ -4,7 +4,9 @@ set -euo pipefail
 [[ $EUID == 0 ]] || { echo 'Provision/Deploy requires sudo.' >&2; exit 1; }
 mode=${1:-provision}
 [[ $mode == provision || $mode == deploy ]] || exit 2
-home=/home/ypfree/edgeai-coordinator
+# Uploaded to <ssh-user-home>/edgeai-coordinator/scripts/ by R1-Coordinator.ps1.
+home=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+user_home=$(dirname "$home")
 container=edgeai-coordinator-dev
 docker inspect "$container" >/dev/null
 docker start "$container" >/dev/null
@@ -32,7 +34,7 @@ if [[ ! -f $home/run/coordinator.key ]]; then
 fi
 chown 1001:1001 "$home/run/coordinator.key"
 chmod 600 "$home/run/coordinator.key"
-docker exec "$container" bash -c 'mkdir -p /opt/edgeai/project /opt/edgeai/build /home/ypfree/edgeai-coordinator/run/logs /opt/edgeai/control; chown -R 1001:1001 /opt/edgeai /home/ypfree'
+docker exec "$container" bash -c 'mkdir -p /opt/edgeai/project /opt/edgeai/build "$1/edgeai-coordinator/run/logs" /opt/edgeai/control; chown -R 1001:1001 /opt/edgeai "$1"' _ "$user_home"
 if [[ -f $home/project.tar.gz ]]; then
     # Archive is generated from canonical local files; exclude runtime and build artifacts.
     docker cp "$home/project.tar.gz" "$container:/opt/edgeai/project.tar.gz"
@@ -46,11 +48,11 @@ if [[ -f $home/run/bridge.key ]]; then
 else
     echo 'Missing bridge.key; deploy the bridge credential before enabling HTTP Task2B.' >&2
 fi
-if [[ -f /home/ypfree/edgeai-inference/api.key ]]; then
-    docker exec "$container" mkdir -p /home/ypfree/edgeai-inference
-    docker cp /home/ypfree/edgeai-inference/api.key "$container:/home/ypfree/edgeai-inference/api.key"
-    docker exec "$container" bash -c 'chown -R 1001:1001 /home/ypfree/edgeai-inference; chmod 700 /home/ypfree/edgeai-inference; chmod 600 /home/ypfree/edgeai-inference/api.key'
+if [[ -f $user_home/edgeai-inference/api.key ]]; then
+    docker exec "$container" mkdir -p "$user_home/edgeai-inference"
+    docker cp "$user_home/edgeai-inference/api.key" "$container:$user_home/edgeai-inference/api.key"
+    docker exec "$container" bash -c 'chown -R 1001:1001 "$1"; chmod 700 "$1"; chmod 600 "$1/api.key"' _ "$user_home/edgeai-inference"
 fi
 docker exec "$container" bash -c 'chown 1001:1001 /opt/edgeai/control/*; chmod 600 /opt/edgeai/control/*.key; if test -f /opt/edgeai/control/supervisor.pid; then pid=$(cat /opt/edgeai/control/supervisor.pid); if test -r /proc/$pid/cmdline && grep -q coordinator_service.py /proc/$pid/cmdline; then kill -TERM "$pid"; for _ in {1..30}; do test -e /proc/$pid || break; sleep 1; done; test ! -e /proc/$pid; fi; fi'
-docker exec -d --user 1001:1001 -e HOME=/home/ypfree "$container" bash -c 'echo $$ > /opt/edgeai/control/supervisor.pid; exec python3 /opt/edgeai/control/coordinator_service.py --token-file /opt/edgeai/control/coordinator.key >> /opt/edgeai/control/supervisor.log 2>&1'
+docker exec -d --user 1001:1001 -e HOME="$user_home" "$container" bash -c 'echo $$ > /opt/edgeai/control/supervisor.pid; exec python3 /opt/edgeai/control/coordinator_service.py --token-file /opt/edgeai/control/coordinator.key >> /opt/edgeai/control/supervisor.log 2>&1'
 echo 'Coordinator supervisor provisioned on loopback:18990; use ordinary SSH coordinator_ctl.py.'

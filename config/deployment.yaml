@@ -1,12 +1,30 @@
-# Physical placement; simulation exercises the same per-robot owners.
+# How the fleet is wired together. Physical missions and simulations use the
+# same layout: each robot runs its own processes in its own ROS domain, and the
+# coordinator on the R1 edge node ties them together.
+#
+# The site's own DDS settings (CYCLONEDDS_URI, ROS_DISCOVERY_SERVER) are left
+# untouched. Every robot bridge and every monitor connects straight to the
+# router on R1; there is no relay through a laptop. Which images and costmaps
+# reach a monitor is chosen in its RViz configuration, not here.
+
 mode: distributed
-application_domain: 86
-robot_domains: {}  # Auto: configured fleet order uses application_domain, +2, +4, +6.
-bridge_mode: per_robot  # Also used in distributed simulation.
-coordinator_domain: 196
+bridge_mode: per_robot         # One Zenoh bridge per robot, in simulation too.
+
+application_domain: 86         # ROS domain of the first robot.
+robot_domains: {}              # Empty = automatic: robots in fleet order get 86, 88, 90, 92.
+coordinator_domain: 196        # ROS domain of the coordinator on R1.
 status_timeout_s: 5.0
-# Preserve the site's DDS configuration (CYCLONEDDS_URI / ROS_DISCOVERY_SERVER).
-# Every robot bridge connects to this existing R1 router; no laptop relay.
-r1_endpoint: tcp/130.237.11.123:18988
-# Monitoring connects to the same R1 router; routes follow DDS discovery and subscriptions.
-# Select images and costmap displays in the monitor/RViz configuration.
+
+# R1 edge node. This is the only place its address and ports are written down:
+# laptop entry points (PowerShell, Python, shell), robot bridges and the R1
+# services all read this block. To try another host for a single run, set
+# EDGEAI_R1_HOST instead of editing the file.
+#
+# Logins use the SSH alias `r1` from ~/.ssh/config. Files on R1 live in that
+# user's home directory (~/edgeai-coordinator, ~/edgeai-inference, ...).
+r1:
+  host: 130.237.11.123
+  bridge_port: 18988     # Zenoh router; robot bridges and monitors connect here.
+  service_port: 18989    # Authenticated HTTP: logs, operator commands, Task 2B console.
+  inference_port: 18080  # llama.cpp server, see R1-Inference.ps1.
+  desktop_port: 19000    # Browser view of the remote-simulation Gazebo (noVNC).

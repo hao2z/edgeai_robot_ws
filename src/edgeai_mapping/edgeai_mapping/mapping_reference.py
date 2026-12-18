@@ -27,6 +27,23 @@ class MappingReference:
         self.listener = TransformListener(self.buffer, node)
         self.dynamic = TransformBroadcaster(node)
         self.static = StaticTransformBroadcaster(node)
+        self.resumed = False
+        if config.get('resumed_from'):
+            from pathlib import Path
+            copied = Path(config['directory'])/'mission-reference.json'
+            if copied.is_file():
+                # The resumed map keeps the source session's frame. Recomputing
+                # from the relocalized primary pose treated wherever robot1 now
+                # stands as the mapping start and moved every Task 2B arena
+                # location (real test 2026-12-15: (0,1.5) -> 0.2 m off, 197 deg
+                # rotated with robot1 placed elsewhere). Odometry seeding is also
+                # skipped: the localizer owns map->odom for every robot here.
+                self.reference = json.loads(copied.read_text())
+                self.resumed = True
+                self.subscriptions = []
+                self.static.sendTransform(self.transform('map', 'arena', self.reference['arena_in_map']))
+                self.timer = None
+                return
         self.subscriptions = [node.create_subscription(Odometry, f'/{robot}/odom',
             lambda msg, r=robot: self.initial.setdefault(r, pose(msg.pose.pose)),
             qos_profile_sensor_data) for robot in config['fleet']['localization_robots']]
@@ -57,10 +74,14 @@ class MappingReference:
             origin = [tf.translation.x, tf.translation.y,
                       math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))]
             start = compose(origin, self.initial[primary])
-            compass = [start[0], start[1], start[2]-math.pi/2]
+            # arena_start_pose: primary's start in the arena frame (organizer
+            # frame on the competition day); default keeps the legacy frame
+            # with origin at the primary start and its heading as north.
+            anchor = self.config.get('arena_start_pose') or [0., 0., math.pi/2]
+            compass = compose(start, relative(anchor, [0., 0., 0.]))
             self.reference = dict(mapping_start_pose=start, initial_odoms=self.initial,
-                arena_in_map=compass,
-                compass_convention='x=east,y=north; primary initial heading=north')
+                arena_in_map=compass, arena_start_pose=list(anchor),
+                compass_convention='x=east,y=north; yaw CCW from +x')
             from pathlib import Path
             target = Path(self.config['directory'])/'mission-reference.json'
             temporary = target.with_suffix('.tmp')

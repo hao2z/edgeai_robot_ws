@@ -5,7 +5,7 @@ param(
     [ValidateRange(30,3600)][int]$Duration = 3600,
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$')][string]$Session = '',
     [string]$Distro = 'Ubuntu-24.04',
-    [string]$R1Address = '130.237.11.123',
+    [string]$R1Address = '',
     [switch]$Images,
     [switch]$Costmaps,
     [switch]$NoDeploy,
@@ -17,6 +17,8 @@ param(
     [switch]$Wait
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'scripts/deployment/r1-settings.ps1')  # R1 address/ports from config/deployment.yaml
+if (-not $R1Address) { $R1Address = $R1Settings.host }
 . "$PSScriptRoot/scripts/remote/r1-credential.ps1"
 $options = @('-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=10')
 if ($Action -eq 'SyncPrompt') {
@@ -24,7 +26,7 @@ if ($Action -eq 'SyncPrompt') {
     Sync-R1Prompt -SshOptions $options
     return
 }
-$remote = '/home/ypfree/edgeai-simulation-benchmark'
+$remote = '~/edgeai-simulation-benchmark'  # The R1 login shell (and scp) expands ~ to the SSH user's home.
 $local = Join-Path $PSScriptRoot 'runtime/remote-simulation'
 [void](New-Item -ItemType Directory -Force $local)
 function Check([string]$What) { if ($LASTEXITCODE -ne 0) { throw "$What failed (exit $LASTEXITCODE)." } }

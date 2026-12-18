@@ -1,0 +1,14 @@
+{
+  "source": "runtime/diagnostics/four-domain-rviz.png",
+  "session_from_window_title": "remote-20261211-four-domains-02",
+  "kind": "Original RViz screenshot from a four-robot simulation",
+  "sha256": "7ef1c612973776a71fad1dfa6d4ec79f2ce1b859783a2d3c6cf07c0e62f52196",
+  "processing": "Copied without image edits",
+  "visible_content": [
+    "Four robot models",
+    "Navigation path displays",
+    "Local obstacle costs",
+    "Target markers"
+  ],
+  "limitations": "Simulation capture. Does not depict the physical competition arena or establish task success."
+}

@@ -1,0 +1,18 @@
+# Final competition submission (organizer guide 2026-12-15).
+# Team label follows the running order; Placeholder booked Slot 3 (10:30-11:10).
+# Confirm at the 09:00 briefing and edit only this line if it differs.
+team: Team3
+# Organizer folder on the Edge Container (root-owned; published over root SSH).
+submission_root: /root/competition_submissions
+# Internal namespace -> official robot ID. robots.csv always lists all four.
+robot_ids:
+  robot2: R1_grumpy
+  robot1: R2_bashful
+  robot3: R3_dopey
+  robot4: R4_happy_wheels
+# Official start poses [x, y, yaw] in the arena frame (initial_poses.yaml).
+start_poses:
+  robot2: [0.4, 0.4, 0.0]
+  robot1: [1.2, 0.4, 0.0]
+  robot3: [0.4, 1.2, 0.0]
+  robot4: [1.2, 1.2, 0.0]

@@ -19,6 +19,7 @@
 #include "recovery_history.hpp"
 #include "recovery_tf_timing.hpp"
 #include "optional_peer_action.hpp"
+#include "fresh_drive_on_heading.hpp"
 #include "nav2_costmap_2d/footprint.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "nlohmann/json.hpp"
@@ -562,4 +563,9 @@ BT_REGISTER_NODES(factory)
   factory.registerNodeType<edgeai_navigation::PlannerStartOccupied>("PlannerStartOccupied");
   factory.registerNodeType<edgeai_navigation::SelectRecovery>("SelectRecovery");
   factory.registerNodeType<edgeai_navigation::RecoveryMotionProgress>("RecoveryMotionProgress");
+  // Default server "drive_on_heading"; escape nodes override it with server_name.
+  factory.registerBuilder<edgeai_navigation::FreshDriveOnHeading>("FreshDriveOnHeading",
+    [](const std::string & name, const BT::NodeConfiguration & config) {
+      return std::make_unique<edgeai_navigation::FreshDriveOnHeading>(name, "drive_on_heading", config);
+    });
 }

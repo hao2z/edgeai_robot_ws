@@ -205,7 +205,7 @@ def managed_trees(source, directory, namespace=""):
             if parent.tag == 'Spin':
                 parent.set('time_allowance',str(actions['rotation_time_allowance']))
 
-            elif parent.tag in ('BackUp','DriveOnHeading'):
+            elif parent.tag in ('BackUp','FreshDriveOnHeading'):
                 unchecked=parent.get('server_name') == 'escape_occupied_unchecked'
                 occupied=parent.get('server_name') == 'escape_occupied'
                 speed_key='unchecked_linear_speed' if unchecked else 'occupied_linear_speed' if occupied else 'ordinary_linear_speed'
@@ -218,7 +218,7 @@ def managed_trees(source, directory, namespace=""):
         # Occupied/unchecked servers already implement their own progress watchdog.
         for parent in list(tree.iter()):
             for index,child in enumerate(list(parent)):
-                if child.tag in ('BackUp','DriveOnHeading') and child.get('server_name','') not in (
+                if child.tag in ('BackUp','FreshDriveOnHeading') and child.get('server_name','') not in (
                         'escape_occupied','escape_occupied_unchecked'):
                     guard=ET.Element('RecoveryMotionProgress', robot_frame=robot_frame,
                         odom_frame=odom_frame, timeout_s=str(actions['no_progress_timeout_s']),

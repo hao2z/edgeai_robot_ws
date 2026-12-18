@@ -1,17 +1,20 @@
-# Gazebo world poses: four robots side by side, facing north in a clear starting area.
-# Physical spawn perturbations are collision-checked separately; task membership is unchanged.
+# Gazebo world poses, final-competition start layout (rulebook 2026-12): axle midpoints
+# 0.4/1.2 m from the arena inner lower-left corner, all facing east (+x).
+# arena_origin_world = that corner in Gazebo, so Task 2B uses the official arena frame
+# (x east, y north, origin at the corner) exactly as the physical real_test.yaml.
+# Rules: Stage 1 uses one explorer; all four localize and rescue in Stages 2/3.
 robot_count: 4
-mapping_robots: [robot1, robot2]
-search_robots: [robot1, robot2, robot3]
-rescue_robots: [robot1, robot2, robot3]
+arena_frame: organizer
+arena_origin_world: [-2.5, -2.5, 0.0]
+mapping_robots: [robot1]
+search_robots: [robot1]
+# Stage 2A rescues with robot1+robot4 (as real_test.yaml); robot2/robot3 localize and
+# stay on standby until the Stage 3 LLM enables or assigns them.
+rescue_robots: [robot1, robot4]
 # 建图完成门槛：原始 /map 已知栅格面积（m²），按本场地大小设定。
 min_known_area_m2: 20.0
 robots:
-  - name: robot1
-    pose: [-1.60, -1.95, 0.01, 0, 0, 1.5707963267948966]
-  - name: robot2
-    pose: [-0.85, -1.95, 0.01, 0, 0, 1.5707963267948966]
-  - name: robot3
-    pose: [-0.10, -1.95, 0.01, 0, 0, 1.5707963267948966]
-  - name: robot4
-    pose: [0.65, -1.95, 0.01, 0, 0, 1.5707963267948966]
+  - {name: robot1, pose: [-1.30, -2.10, 0.01, 0, 0, 0.0]}  # bashful R2, arena (1.2, 0.4)
+  - {name: robot2, pose: [-2.10, -2.10, 0.01, 0, 0, 0.0]}  # grumpy R1, arena (0.4, 0.4)
+  - {name: robot3, pose: [-2.10, -1.30, 0.01, 0, 0, 0.0]}  # dopey R3, arena (0.4, 1.2)
+  - {name: robot4, pose: [-1.30, -1.30, 0.01, 0, 0, 0.0]}  # happy R4, arena (1.2, 1.2)

@@ -1,0 +1,73 @@
+
+Arena Coordinate System andRobot Initialization Guide
+Student technical supplement  |  14 December 2026  |  Companion: initial_poses.yaml
+This guide defines the common coordinate convention for the final competition. The nominal arena size is updated to 5.4 × 5.4 m. The internal layout and target locations remain undisclosed before Stage 1. The organizers will confirm physical dimensions and placements at the venue.
+1. Common global frame
+The frame arena is a right-handed Cartesian frame on the floor. The origin is the inner lower-left corner in the official plan view; +X follows the bottom wall to the right, +Y follows the left wall upward in the plan view, and +Z points vertically upward. Yaw is measured counterclockwise from +X when viewed from above. Use meters and radians. Yaw 0 means forward along +X; π/2 means +Y.
+2. Initial robot poses
+Robot / start ID
+ROS domain
+X (m)
+Y (m)
+Yaw (rad)
+grumpy / R1
+5
+0.40
+0.40
+0.0
+bashful / R2
+0
+1.20
+0.40
+0.0
+dopey / R3
+3
+0.40
+1.20
+0.0
+happy-wheels / R4
+2
+1.20
+1.20
+0.0
+
+Figure 1. Nominal starting layout, viewed from above. Green dots are axle midpoints; arrows indicate forward direction. No internal arena geometry is disclosed.
+All four robots face +X. The organizers mark the axle midpoint positions on the floor. These poses apply only at the official start of Stage 1, not at subsequent stage transitions.
+
+3. Real robot reference point
+On the real robot, base_link is the midpoint of the two drive-wheel axes projected onto the floor, as implied by the differential-drive odometry implementation. The sensor end near the drive wheels is the front. The top plate is 0.375 m long and 0.265 m wide. The axle is approximately 0.100 m behind the front edge and 0.275 m ahead of the rear edge; it is approximately 0.0875 m forward of the plate center.
+The supplied simulation model places its base reference at the plate center, with the drive-wheel axis offset forward by approximately 0.0875 m. Do not assume identical pose reference points or sensor extrinsics between simulation and hardware. Use the actual robot TF tree. The plate alone is not a collision footprint: wheels and protruding components must be included in the team’s footprint and clearance settings.
+4. Initialization and global alignment
+Keep each robot stationary during initialization. The existing odometry node publishes /odom and odom → base_link. Its internal pose is initialized to zero on node restart. Use the supplied YAML as application configuration; it is not directly a ROS 2 parameter file. Each robot has its own ROS domain and local frame tree.
+For a general initial local pose, compute the rigid transform using the known initial arena pose and the inverse of the measured initial local pose:
+T_arena_odom = T_arena_base(0) × inverse(T_odom_base(0))T_arena_base(t) = T_arena_odom × T_odom_base(t)
+If the initial local pose is zero and the heading is zero, this reduces to x_arena = x_initial + x_odom, y_arena = y_initial + y_odom, yaw_arena = yaw_odom. Do not apply this offset twice.
+Option A — Odometry-only localization
+Apply the transform in your application or publish arena → odom. The following example is for Grumpy only, with a verified zero initial local pose and no SLAM/AMCL publisher of map → odom:
+cd ~/dd2419_wsenv ROS_DOMAIN_ID=5 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \  pixi run --frozen ros2 run tf2_ros static_transform_publisher \  --x 0.4 --y 0.4 --z 0 --roll 0 --pitch 0 --yaw 0 \  --frame-id arena --child-frame-id odom
+env ROS_DOMAIN_ID=5 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \  timeout 10s pixi run --frozen ros2 run tf2_ros tf2_echo arena base_link
+Expected initial translation: [0.400, 0.400, 0.000], yaw: 0. Stop the temporary static publisher with Ctrl+C before switching to a map-based TF architecture. Odometry-only localization accumulates drift.
+Option B — SLAM / map-based localization
+Use arena → map → odom → base_link, with SLAM or localization owning map → odom. Align the local map by T_arena_map = T_arena_base(0) × inverse(T_map_base(0)) using the pose when the map is initialized. If the map is already expressed in arena coordinates, the alignment is identity. Do not simultaneously publish arena → odom and map → odom. Teams may instead perform the equivalent transformation in software.
+
+5. Multi-robot mapping and navigation
+All submitted robot poses, target coordinates and maps must be expressed in the arena frame. Teams may use their own local coordinate frames internally and perform the necessary transformations when exporting their results. Each local map may have a different origin and orientation. For map fusion, transform each map and its occupancy-grid metadata into the common frame; do not simply overlay raster images or add initial offsets to already aligned poses.
+ROS domains isolate robots. When aggregating data at the Edge Node, keep robot identities associated with their poses and transforms. If bridging TF trees into one domain, use unique robot-specific frame names for local frames to avoid collisions. The organizers do not prescribe a mapping, localization or navigation algorithm.
+6. Stage transitions and reference-map recovery
+At the end of Stage 1, stop and retain the actual robot poses, maps and target estimates. Freeze and submit the required results before any authorized recovery. Do not reset the robots to the initial poses or overwrite the frozen submission. The initial_poses.yaml file is not a source of current poses after motion.
+If an organizer-provided reference occupancy map is authorized, it will be aligned with the arena frame. Teams may load it as their map frame and initialize AMCL or another localization method using the estimated or organizer-approved CURRENT robot pose in that frame. A supplied map does not by itself establish the robots’ positions. Verify localization before resuming autonomous operation. If the pose is invalid, request approved localization recovery.
+Retain Stage 2 ending poses and historical rescue records for Stage 3. If an odometry node must be restarted, re-establish global localization using the current physical pose under the approved recovery procedure; never silently reuse the original Stage 1 start pose. Recovery does not alter previous-stage evaluation records.
+6A. Organizer and student responsibilities
+Organizers: Define and physically mark the arena origin, axes and four starting positions; place each robot at its designated start before Stage 1; and confirm any final on-site adjustments. The organizers do not guarantee a permanent arena-to-odom or arena-to-map TF publisher.
+Teams: Use initial_poses.yaml to associate each robot with its correct start pose and ROS domain. Integrate the initial pose into their own localization or navigation system, maintain a consistent global alignment, and express submitted results in arena coordinates. Ensure that each TF child frame has only one authoritative publisher. Do not apply initial offsets twice.
+6B. Pose continuity between competition stages
+The nominal poses in initial_poses.yaml apply only at the official start of Stage 1. Stage 1 to Stage 2 and Stage 2 to Stage 3 transitions do not automatically reset robot positions, odometry, maps or localization. Teams must retain the actual current robot poses and required task records across stage transitions.
+If localization is lost, odometry is restarted or an organizer-authorized reference map is loaded, teams must re-establish global localization using the current physical robot pose under the approved procedure. Never reuse a Stage 1 starting pose as the current pose after the robot has moved. The reference map and other confidential task materials are not part of the student preparation package.
+7. Pre-competition readiness checks
+Load initial_poses.yaml and associate each robot with its correct start ID and ROS domain.
+Verify initial /odom and TF, and confirm the estimated arena pose matches the designated start.
+Confirm that each robot moves in the expected global direction and that headings and units are consistent.
+Check map and target transformations, including map origin and image orientation.
+Verify that the system can retain current poses across stages and load a compatible reference map if required.
+Check the full physical collision footprint and ensure only one TF authority publishes each child frame.
+

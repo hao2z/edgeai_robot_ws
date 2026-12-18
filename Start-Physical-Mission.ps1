@@ -88,6 +88,18 @@ if (-not $SkipPreflight) {
         if ($LASTEXITCODE -ne 0) { throw 'Preflight failed; nothing was deployed or started. Fix the listed problems or use -SkipPreflight.' }
     }
 }
+# A new mission replaces whatever task R1 is still running. The local record
+# already names the new session, so Stop-Physical-Mission without -Session
+# could no longer reach the old one; ask R1 which session is active instead.
+Invoke-Step 'stop-previous' {
+    $statusLine = @(& "$PSScriptRoot/R1-Coordinator.ps1" Status | Where-Object { "$_".TrimStart().StartsWith('{') })[-1]
+    if (-not $statusLine) { throw 'Cannot read R1 coordinator status.' }
+    $active = "$statusLine" | ConvertFrom-Json
+    if ($active.running -and $active.session -and $active.session -ne $session) {
+        Write-Output "    Stopping active R1 session $($active.session) (hardware is kept)."
+        & "$PSScriptRoot/Stop-Physical-Mission.ps1" -Session $active.session -Robots $robots -Distro $Distro
+    }
+}
 if (-not $NoDeploy) {
     Invoke-Step 'deploy' { & "$PSScriptRoot/Deploy-Physical-Mission.ps1" -Robots $robots -Distro $Distro }
 }

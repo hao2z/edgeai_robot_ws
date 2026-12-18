@@ -1,6 +1,6 @@
 {
-  "robot1": {"name": "bashful", "username": "bashful", "host": "192.168.137.254", "domain": 0},
-  "robot2": {"name": "grumpy", "username": "grumpy", "host": "192.168.137.228", "domain": 5},
-  "robot3": {"name": "dopey", "username": "dopey", "host": "192.168.137.108", "domain": 3},
-  "robot4": {"name": "happy", "username": "happy-wheels", "host": "192.168.137.208", "domain": 2}
+  "robot1": {"name": "bashful", "username": "bashful", "host": "10.37.101.81", "domain": 0},
+  "robot2": {"name": "grumpy", "username": "grumpy", "host": "10.37.101.205", "domain": 5},
+  "robot3": {"name": "dopey", "username": "dopey", "host": "10.37.101.198", "domain": 3},
+  "robot4": {"name": "happy", "username": "happy-wheels", "host": "10.37.101.49", "domain": 2}
 }

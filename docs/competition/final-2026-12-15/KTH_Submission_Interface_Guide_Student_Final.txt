@@ -1,0 +1,58 @@
+
+Submission Interface Guide
+Student version • Simplified file submission • Updated after Stage 1–3 and recovery transfer verification, 15 Dec 2026
+1. Purpose and stage-end rules
+At the official end of each stage, safely stop all robots, freeze the stage evidence, export the actual files from the designated Edge Container, and notify the organizer. Incomplete runs must also be submitted. No student Team ID, private token, HTTP submission client, or submission server is needed.
+Exporting/transferring frozen data may be triggered manually. Do not edit results, rerun mapping, or post-process to improve the frozen evidence after the end signal. The organizer confirms receipt and separately authorizes any recovery and the next-stage start. A file transfer is not proof of task success.
+2. Submission location
+The organizer prepares the shared Edge Container folders. The labels Team1–Team4 identify the currently assigned team in the competition running order; the organizer confirms each team’s label before its run. They are folder names, not software credentials.
+/root/competition_submissions/Team1/stage_1//root/competition_submissions/Team1/stage_2//root/competition_submissions/Team1/stage_3/# Same layout for Team2, Team3, Team4
+Students must export the required files into their assigned team/stage folder on the Edge Container. Do not modify another team’s folder. No ZIP is required for the standard path. Ask the organizer if the export path is inaccessible.
+3. Required stage files
+Stage
+Files
+What they record
+1 — Exploration (6 min)
+map.pgm; map.yaml; targets.csv; robots.csv
+Occupancy map; target estimates; final poses/status of all 4 robots
+2 — Rescue (8 min)
+task_allocation.csv; rescue_results.csv; robots.csv
+Actual planner assignments; verified attempt results; final poses/status
+3 — LLM rescue (8 min)
+instructions.json; llm_outputs.json; task_updates.json; rescue_results.csv; robots.csv
+Original instructions; actual LLM outputs/updates; execution results; final poses/status
+4. Required formats
+File
+CSV header / required JSON record fields
+targets.csv
+target_id,marker_id,target_type,x,y,robots_required
+robots.csv
+robot_id,x,y,yaw,status
+task_allocation.csv
+task_id,target_id,robot_ids,time_s,action
+rescue_results.csv
+task_id,target_id,robot_ids,status,completion_time_s
+instructions.json
+instruction_id, time_s, text
+llm_outputs.json
+instruction_id, time_s, output
+task_updates.json
+instruction_id, task_id, time_s, action, requirements, robot_ids
+CSV must be UTF-8 with headers. JSON files are UTF-8 arrays. Use valid finite numeric values, meters, radians, and the specified global arena frame. robot_ids is a JSON array encoded as a CSV field when necessary. Stage times are nonnegative seconds from that stage’s official start. Keep recorded approved pauses separate.
+Use official robot IDs R1_grumpy, R2_bashful, R3_dopey, R4_happy_wheels consistently in every robot_id and robot_ids field (corresponding to YAML start IDs R1–R4). robots.csv should include all four rows. If a pose is unavailable, leave x/y/yaw empty and report a truthful status. Do not invent unavailable data. Recommended status values: robots.csv — stopped, failed, pose_unavailable; rescue_results.csv — completed, incomplete, failed.
+For Stage 1, use a readable P2/P5 PGM. map.yaml must reference map.pgm (or ./map.pgm) and include valid resolution, origin, negate and occupancy thresholds. The map.yaml origin gives the map origin pose [x, y, yaw] in arena; it need not be [0, 0, 0]. All submitted maps, robot poses and target coordinates must be expressed in arena. Only include actually detected targets. For unfinished tasks leave completion_time_s blank. Stage 3 instruction text must be unchanged and LLM output must reflect the actual execution; create distinct Stage 3 task IDs.
+5. How to submit
+1. Wait for the official end signal; stop the robots safely and freeze files before any recovery.
+2. Export actual stage files into your assigned folder on the Edge Container; check they are readable and do not contain old test data.
+3. Tell the organizer your team label and stage, and explicitly report any missing or incomplete artifacts.
+4. The organizer copies the folder to the Organizer Laptop using SCP and checks the received files.
+5. Wait for the organizer’s receipt confirmation and next-stage authorization. Do not restart tasks based on transfer success alone.
+6. Incomplete stages and recovery
+If there are no detection or task rows, submit header-only CSV or [] JSON as appropriate. For a missing map or another unavailable file, keep and submit every genuine artifact that exists and explicitly report the missing item. Do not substitute organizer reference maps into the Stage 1 submission.
+Recovery assets (such as an approved reference map or selected target information) are provided separately by the organizer after the preceding stage is frozen and received. Keep recovery data outside the submission evidence folders. A recovered map does not physically reposition a robot or reset its pose; relocalization or movement requires organizer approval. Stage 2 history must remain unchanged when preparing Stage 3.
+7. Pre-competition checklist
+Prepare exporters for all required stage files. Before the official run, test that your actual student application (using its normal user account) can create, write, read and remove a temporary test file in your assigned Edge Container submission folder. Remove the test file after verification. If the test fails, notify the organizer before the run.
+Confirm your team’s assigned Team1–Team4 label with the organizer; this is only a naming convention.
+Check exports with mock data before the official run. Remove mock evidence from the official stage folders before their use.
+Do not use the former submission.py pack/submit/fetch/remote-status commands, HTTP 8090, or Team Tokens.
+Status (15 December 2026): Synthetic Stage 1 (4 files), Stage 2 (3 files), and Stage 3 (5 files) were transferred from Edge Container to Organizer Laptop with matching SHA-256 hashes. Synthetic Stage 2 recovery files were transferred in the reverse direction with matching hashes. Production student exporters, actual robot recovery, R1 network, and multi-team changeover have not been verified. The Rulebook’s L0–L3 judging policy is unchanged.

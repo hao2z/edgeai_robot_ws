@@ -44,7 +44,8 @@ def main():
             request['archive'] = base64.b64encode(args.snapshot.read_bytes()).decode('ascii')
         else:
             parser.error('stage requires --snapshot or --bootstrap-file')
-    token = Path('/home/ypfree/edgeai-coordinator/run/coordinator.key').read_text().strip()
+    # Installed as <home>/edgeai-coordinator/scripts/coordinator_ctl.py by R1-Coordinator.ps1.
+    token = (Path(__file__).resolve().parents[1]/'run/coordinator.key').read_text().strip()
     call = Request('http://127.0.0.1:18990/control', json.dumps(request).encode(),
                    headers={'Authorization': 'Bearer '+token, 'Content-Type': 'application/json'})
     try:

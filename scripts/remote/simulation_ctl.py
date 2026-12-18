@@ -49,7 +49,7 @@ def start_gateways(address, ports=(), reset=True):
         (BASE/'results'/'monitor-gateways.json').write_text(json.dumps(records))
 
 CONTAINER='edgeai-simulation-benchmark'
-BASE=Path('/home/ypfree/edgeai-simulation-benchmark')
+BASE=Path(__file__).resolve().parent  # Uploaded to <ssh-user-home>/edgeai-simulation-benchmark/.
 ROOT='/opt/edgeai/project'
 
 

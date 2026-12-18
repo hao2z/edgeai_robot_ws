@@ -4,12 +4,15 @@ param(
     [string]$Prompt,
     [string]$RequestFile,
     [ValidateRange(1,12288)][int]$MaxTokens = 8192,
-    [ValidatePattern('^https?://[A-Za-z0-9.-]+(:[0-9]+)?/?$')][string]$R1Url = 'http://130.237.11.123:18080',
-    [ValidatePattern('^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$')][string]$ListenAddress = '130.237.11.123',
+    [ValidatePattern('^(https?://[A-Za-z0-9.-]+(:[0-9]+)?/?)?$')][string]$R1Url = '',
+    [ValidatePattern('^((?:[0-9]{1,3}\.){3}[0-9]{1,3})?$')][string]$ListenAddress = '',
     [switch]$Raw
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'scripts/deployment/r1-settings.ps1')  # R1 address/ports from config/deployment.yaml
+if (-not $ListenAddress) { $ListenAddress = $R1Settings.host }
+if (-not $R1Url) { $R1Url = "http://$($R1Settings.host):$($R1Settings.inference_port)" }
 $sshOptions = @('-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=8')
 $remote = 'bash ~/edgeai-inference/r1-llama.sh'
 

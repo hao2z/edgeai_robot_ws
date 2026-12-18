@@ -5,12 +5,19 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 
 from bridge_config import REMOTE_CYCLONEDDS_URI
 
 ROOT = Path('/opt/edgeai/project')
 RESULTS = Path('/opt/edgeai/results')
+
+
+def r1_endpoint():
+    sys.path.insert(0, str(ROOT/'scripts/deployment'))
+    import deployment_settings
+    return deployment_settings.load(ROOT)['r1_endpoint']
 
 
 def run(a):
@@ -21,7 +28,7 @@ def run(a):
                EDGEAI_COORDINATOR_HOST='r1', EDGEAI_SESSION_DIR=str(directory),
                EDGEAI_DEPLOYMENT_MODE='distributed',
                EDGEAI_BRIDGE_BINARY='/opt/edgeai/monitor-bin/zenoh-bridge-ros2dds',
-               EDGEAI_R1_ENDPOINT='tcp/130.237.11.123:18988',
+               EDGEAI_R1_ENDPOINT=r1_endpoint(),
                EDGEAI_BRIDGE_TOKEN_FILE=str(RESULTS/'monitor.key'),
                EDGEAI_R1_CONTROL_URL=os.environ['EDGEAI_R1_CONTROL_URL'],
                EDGEAI_R1_CONTROL_KEY='/opt/edgeai/control/coordinator.key',

@@ -224,18 +224,23 @@ class ArenaFrame(unittest.TestCase):
         context = dict(robots=dict(robot1=dict(pose=dict(status='available', x=3., y=1., yaw=0.))))
         self.assertIsNone(console.allocation_context(context)['robots']['robot1']['position'])
 
-    def test_physical_primary_robot_defines_the_arena_frame(self):
+    def test_physical_primary_pose_anchors_the_official_arena(self):
         import yaml
         from scripts.deployment.physical_config import load
         scene = yaml.safe_load((ROOT/'config/arenas/real_test.yaml').read_text(encoding='utf-8'))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/'scene.yaml'
-            catalogue = (ROOT/'config/arenas'/scene['targets_file']).resolve()
-            scene['targets_file'] = str(catalogue)
-            scene['robots'][0]['pose'] = [0., 0., 0., 0., 0., 0.]  # Old ROS convention.
+            scene['targets_file'] = str((ROOT/'config/arenas'/scene['targets_file']).resolve())
+            # Any combination; omitted poses use the organizer starts (bashful R2, dopey R3).
+            scene.update(mapping_robots=['robot1'], search_robots=['robot1'], rescue_robots=['robot1', 'robot3'],
+                         robots=[{'name': 'robot1'}, {'name': 'robot3'}])
             path.write_text(yaml.safe_dump(scene))
-            with self.assertRaisesRegex(ValueError, 'defines the arena frame'):
-                load(path, ROOT)
+            config = load(path, ROOT)
+        self.assertEqual(config['arena_start_pose'], [1.2, 0.4, 0.0])
+        relative = config['fleet']['robots']['robot3']['initial_relative_pose']
+        self.assertEqual([round(v, 6) for v in relative], [-0.8, 0.8, 0.0])
+        self.assertEqual(config['submission']['robot_ids']['robot1'], 'R2_bashful')
+        self.assertEqual(config['submission']['targets']['5'], dict(target_id='C2', type='cooperative'))
 
 
 

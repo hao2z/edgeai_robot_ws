@@ -120,10 +120,17 @@ class LiveInstructions:
                         entry['goal']['cooperative']=True
                         context['cooperative_goals'][robot]=entry['goal']
                         if robot not in self.pending:context['cooperative_arrivals'].add(robot)
-                if context['cooperative_id'] is None:
+                ready=all(int(str(d).removeprefix('target_')) in self.completed_target_ids()
+                          for d in task.get('requires_success',[]))
+                if context['cooperative_id'] is None and ready:
                     # Initialize the deadline/target once, then preserve the retained slots.
                     self.cooperative_ids.append(marker)
                     with self.target_context(marker):self.start_cooperative_target(self.now())
+                elif not ready and marker not in reinforced:
+                    # "Then"-ordered work waits for its prerequisite, even when this
+                    # target was already selected (sim 2026-12-16: target 1 started
+                    # with robot1/robot4 before its prerequisite target 3).
+                    context['cooperative_id']=None
         self.cooperative_ids=[t['target_id'] for t in tasks if t['kind']=='cooperative'
             and t['target_id'] not in self.completed_target_ids() and t['target_id'] not in self.skipped
             and self.cooperative_targets[t['target_id']]['cooperative_id'] is None]
